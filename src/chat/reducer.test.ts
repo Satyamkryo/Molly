@@ -104,6 +104,58 @@ describe("chat reducer delivery invariants", () => {
     expect(state.draft).toBe("");
   });
 
+  it("updates the job card stage in place and shows the final message on it", () => {
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "draft_changed",
+      text: "still typing my answer",
+    });
+    state = chatReducer(state, {
+      type: "delivery",
+      event: {
+        conversationId: "ws",
+        jobId: "job-7",
+        kind: { kind: "jobStarted", stage: "3D generation running in background" },
+      },
+    });
+    const before = state.items.findIndex((i) => i.type === "job");
+    expect(before).toBeGreaterThanOrEqual(0);
+
+    // Review stages update the same card in place.
+    state = chatReducer(state, {
+      type: "delivery",
+      event: {
+        conversationId: "ws",
+        jobId: "job-7",
+        kind: { kind: "progress", stage: "Checking the result" },
+      },
+    });
+    expect(state.items.findIndex((i) => i.type === "job")).toBe(before);
+    let job = state.items[before];
+    expect(job?.type === "job" && job.stage).toBe("Checking the result");
+    expect(job?.type === "job" && job.message).toBeNull();
+
+    // Completion carries the plain matched/mismatched wording.
+    state = chatReducer(state, {
+      type: "delivery",
+      event: {
+        conversationId: "ws",
+        jobId: "job-7",
+        kind: {
+          kind: "completed",
+          versionId: "v7",
+          opensPodium: true,
+          message:
+            "Here is your chest. This is the closest version I made. It matched: curved lid. Still different: the bands are missing.",
+        },
+      },
+    });
+    job = state.items[before];
+    expect(job?.type === "job" && job.done).toBe(true);
+    expect(job?.type === "job" && job.message).toContain("bands are missing");
+    expect(state.draft).toBe("still typing my answer");
+    expect(state.podiumOpen).toBe(true);
+  });
+
   it("opens the podium only when a completed event is delivered", () => {
     let state: ChatState = chatReducer(initialChatState, {
       type: "delivery",

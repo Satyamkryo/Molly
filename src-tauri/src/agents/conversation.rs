@@ -30,6 +30,11 @@ use super::delivery::{
     ReplyOutcome,
 };
 use super::persona::OutputFilter;
+use super::review::{
+    closest_candidate, decision_after, final_message, fix_request, regenerate_request,
+    validate_candidate, AttemptDecision, CandidateRecord, CreatorReviewer, ReviewOutcome,
+    ReviewTempDir, Reviewer, ViewRenderer, WgpuViewRenderer, MAX_ATTEMPTS,
+};
 use super::roles::{
     artist_instruction, creator_instruction, main_chat_brief_instruction,
     main_chat_system_messages, parse_artist_output, parse_creator_output, parse_main_chat_proposal,
@@ -38,10 +43,10 @@ use super::roles::{
 };
 use super::scheduler::{estimate_tokens, LlmScheduler, RolePriority, TokenScope};
 use crate::clock::Clock;
-use crate::inspector::inspect_glb_bytes;
 use crate::jobs::JobEngine;
+use crate::render::offscreen::ReviewView;
 use crate::service_protocol::{MollyServiceClient, ServiceCapabilities, SubmitJobRequest};
-use crate::store::{ImageCard, NewVersion, Store};
+use crate::store::{AssetVersion, ImageCard, NewVersion, Store};
 use crate::tools::stub::ProgressCallback;
 use crate::tools::ToolManifest;
 
@@ -122,6 +127,9 @@ pub struct PreparedGeneration {
     pub frozen_brief: Brief,
     pub prompt: String,
     pub path: GenerationPath,
+    /// Whether the service reported edit support (targeted-fix
+    /// attempts use it; generation-only services reword instead).
+    pub supports_edit: bool,
     /// Set only on the image path: the exact user-approved version.
     pub approved_image_version_id: Option<String>,
     /// Base64 of the approved image, image path only.
@@ -144,6 +152,10 @@ pub enum ConfirmOutcome {
 pub struct ExecutedGeneration {
     pub job_id: String,
     pub version_id: String,
+    /// Plain final wording delivered with the result.
+    pub message: String,
+    /// Generation attempts made during the run.
+    pub attempts: usize,
 }
 
 /// Backend that turns a prepared prompt/image into GLB bytes:
@@ -1001,6 +1013,7 @@ impl ConversationCore {
             workspace_id: workspace_id.to_string(),
             frozen_brief,
             prompt,
+            supports_edit: capabilities.supports_edit,
             path,
             approved_image_version_id: approved_id,
             image_base64,
@@ -1047,10 +1060,10 @@ impl ConversationCore {
         Ok(output.prompt)
     }
 
-    /// Executes a prepared generation as a durable job: the frozen
-    /// brief travels in the job params, progress feeds the delivery
-    /// queue as in-place updates, and completion/error release at
-    /// the delivery boundary like every other job event.
+    /// Executes a prepared generation as a durable job: one
+    /// attempt, no Creator review. Kept for callers and tests that
+    /// run without a chat model; the app uses
+    /// [`Self::execute_generation_reviewed`].
     pub async fn execute_generation(
         &self,
         prepared: &PreparedGeneration,
@@ -1060,8 +1073,56 @@ impl ConversationCore {
         cancel_registry: Option<crate::tools::CancelRegistry>,
         sink: &DeliverySink,
     ) -> Result<ExecutedGeneration, String> {
+        self.execute_generation_reviewed(
+            prepared,
+            engine,
+            backend,
+            cancelled,
+            cancel_registry,
+            sink,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Builds the production Creator reviewer when a chat model is
+    /// configured, else `None` (the single-attempt path then runs).
+    pub fn available_reviewer(&self) -> Option<Arc<dyn Reviewer>> {
+        self.provider().map(|(provider, _model)| {
+            Arc::new(CreatorReviewer {
+                provider,
+                scheduler: self.scheduler.clone(),
+                store: self.store.clone(),
+            }) as Arc<dyn Reviewer>
+        })
+    }
+
+    /// Runs a prepared generation as one durable job with the
+    /// Milestone 4 review loop inside it: at most three generation
+    /// attempts under the job's lease, each valid candidate
+    /// rendered to six temporary views and reviewed by Creator
+    /// (scheduler Creator priority; stage names only reach the
+    /// images or internal prompts in the transcript). An exact
+    /// match stops immediately; otherwise the closest valid
+    /// candidate is delivered with plain wording about any
+    /// mismatch. Temporary images are deleted on delivery, cancel
+    /// and failure alike (the guard drops on every return path).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_generation_reviewed(
+        &self,
+        prepared: &PreparedGeneration,
+        engine: &JobEngine,
+        backend: &dyn ModelBackend,
+        cancelled: &Arc<AtomicBool>,
+        cancel_registry: Option<crate::tools::CancelRegistry>,
+        sink: &DeliverySink,
+        reviewer: Option<Arc<dyn Reviewer>>,
+        renderer: Option<Arc<dyn ViewRenderer>>,
+    ) -> Result<ExecutedGeneration, String> {
         let workspace_id = prepared.workspace_id.clone();
-        let params = serde_json::json!({
+        let brief = prepared.frozen_brief.clone();
+        let base_params = serde_json::json!({
             "prompt": prepared.prompt,
             "path": prepared.path.name(),
             "brief": prepared.frozen_brief,
@@ -1071,7 +1132,7 @@ impl ConversationCore {
             .submit(
                 &workspace_id,
                 "generate",
-                &params.to_string(),
+                &base_params.to_string(),
                 prepared.approved_image_version_id.as_deref(),
             )
             .map_err(|e| e.to_string())?;
@@ -1143,57 +1204,169 @@ impl ConversationCore {
                 }
             });
 
-        let engine_for_hook = engine.clone();
-        let job_for_hook = job.id.clone();
-        let token_for_hook = claim.lease_token.clone();
-        let on_unknown: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let _ = engine_for_hook.mark_submission_unknown(
-                &job_for_hook,
-                &token_for_hook,
-                Some(&job_for_hook),
-            );
-        });
+        let cancel_message = "That generation was cancelled, so nothing from it \
+                              was saved over your earlier work."
+            .to_string();
 
-        let (prompt_arg, image_arg) = match prepared.path {
-            GenerationPath::TextTo3d => (Some(prepared.prompt.clone()), None),
-            GenerationPath::ImageRequired => (None, prepared.image_base64.clone()),
-        };
-        let params_json = params.to_string();
-        let outcome = backend
-            .generate_model(
-                prompt_arg,
-                image_arg,
-                &job.id,
-                params,
-                cancelled,
-                &progress,
-                &on_unknown,
-            )
-            .await;
-
-        match outcome {
-            Ok(bytes) => {
-                if !engine.heartbeat(&job.id, &claim.lease_token, 1_800_000) {
-                    let message = "That generation was cancelled, so nothing from it \
-                                   was saved over your earlier work."
-                        .to_string();
+        // Temporary review images for this run (reviewed path only).
+        // The guard's Drop deletes them on every exit path.
+        let temp_dir = if reviewer.is_some() {
+            match ReviewTempDir::create(self.store.root(), &job.id) {
+                Ok(dir) => Some(dir),
+                Err(error) => {
+                    let _ = engine.fail(&job.id, &claim.lease_token, &error, false);
                     self.deliver_event(
                         DeliveryEvent::for_job(
                             &workspace_id,
                             &job.id,
                             DeliveryKind::Error {
-                                message: message.clone(),
+                                message: error.clone(),
                             },
                         ),
                         sink,
                     );
-                    return Err(message);
+                    return Err(error);
                 }
-                let traits = match inspect_glb_bytes(&bytes) {
-                    Ok(traits) => traits,
-                    Err(error) => {
-                        let message =
-                            format!("that service sent back a model Molly could not read: {error}");
+            }
+        } else {
+            None
+        };
+        let renderer: Option<Arc<dyn ViewRenderer>> =
+            if reviewer.is_some() {
+                Some(renderer.unwrap_or_else(|| {
+                    Arc::new(WgpuViewRenderer::default()) as Arc<dyn ViewRenderer>
+                }))
+            } else {
+                None
+            };
+
+        // The approved reference as a data URL for the reviewer
+        // (image path only; the exact approved version, re-read
+        // from the store here, never a chat-supplied substitute).
+        let approved_ref_data_url: Option<String> = prepared
+            .approved_image_version_id
+            .as_ref()
+            .and_then(|version_id| {
+                let version = self.store.get_version(version_id).ok().flatten()?;
+                let bytes = self.store.read_blob(&version.blob_hash).ok()?;
+                Some(format!(
+                    "data:{};base64,{}",
+                    version.mime,
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                ))
+            });
+
+        let asset_name = if brief.title.trim().is_empty() {
+            "Model".to_string()
+        } else {
+            brief.title.trim().to_string()
+        };
+        let use_image = matches!(prepared.path, GenerationPath::ImageRequired);
+        let mut asset_id: Option<String> = None;
+        let mut candidates: Vec<CandidateRecord> = Vec::new();
+        let mut invalid_attempts = 0usize;
+        let mut submissions = 0usize;
+        let mut current_prompt: Option<String> = if use_image {
+            None
+        } else {
+            Some(prepared.prompt.clone())
+        };
+        let mut extra_params = serde_json::json!({});
+
+        for attempt in 1..=MAX_ATTEMPTS {
+            if cancelled.load(Ordering::SeqCst) {
+                let _ = engine.cancel(&job.id);
+                self.deliver_event(
+                    DeliveryEvent::for_job(
+                        &workspace_id,
+                        &job.id,
+                        DeliveryKind::Error {
+                            message: cancel_message.clone(),
+                        },
+                    ),
+                    sink,
+                );
+                return Err(cancel_message);
+            }
+            if !engine.heartbeat(&job.id, &claim.lease_token, 1_800_000) {
+                self.deliver_event(
+                    DeliveryEvent::for_job(
+                        &workspace_id,
+                        &job.id,
+                        DeliveryKind::Error {
+                            message: cancel_message.clone(),
+                        },
+                    ),
+                    sink,
+                );
+                return Err(cancel_message);
+            }
+            submissions += 1;
+
+            // Attempt 1 keeps the durable job id as its external id
+            // (the crash-recovery resolve-by-id anchor); retries
+            // get their own ids, so a retry can never be mistaken
+            // for a resubmission of the first attempt.
+            let external_id = if attempt == 1 {
+                job.id.clone()
+            } else {
+                format!("{}-attempt-{attempt}", job.id)
+            };
+            let engine_for_hook = engine.clone();
+            let job_for_hook = job.id.clone();
+            let token_for_hook = claim.lease_token.clone();
+            let ext_for_hook = external_id.clone();
+            let on_unknown: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = engine_for_hook.mark_submission_unknown(
+                    &job_for_hook,
+                    &token_for_hook,
+                    Some(&ext_for_hook),
+                );
+            });
+
+            let mut params = base_params.clone();
+            if let Some(object) = params.as_object_mut() {
+                if let Some(extra) = extra_params.as_object() {
+                    for (key, value) in extra {
+                        object.insert(key.clone(), value.clone());
+                    }
+                }
+                object.insert("attempt".to_string(), serde_json::json!(attempt));
+            }
+            let prompt_arg = if use_image {
+                None
+            } else {
+                current_prompt.clone()
+            };
+            let outcome = backend
+                .generate_model(
+                    prompt_arg,
+                    prepared.image_base64.clone(),
+                    &external_id,
+                    params.clone(),
+                    cancelled,
+                    &progress,
+                    &on_unknown,
+                )
+                .await;
+            let bytes = match outcome {
+                Ok(bytes) => bytes,
+                Err(message) => {
+                    if cancelled.load(Ordering::SeqCst) {
+                        let _ = engine.cancel(&job.id);
+                        self.deliver_event(
+                            DeliveryEvent::for_job(
+                                &workspace_id,
+                                &job.id,
+                                DeliveryKind::Error {
+                                    message: cancel_message.clone(),
+                                },
+                            ),
+                            sink,
+                        );
+                        return Err(cancel_message);
+                    }
+                    if candidates.is_empty() {
                         let _ = engine.fail(&job.id, &claim.lease_token, &message, false);
                         self.deliver_event(
                             DeliveryEvent::for_job(
@@ -1207,73 +1380,315 @@ impl ConversationCore {
                         );
                         return Err(message);
                     }
-                };
-                let name = if prepared.frozen_brief.title.trim().is_empty() {
-                    "Model".to_string()
-                } else {
-                    prepared.frozen_brief.title.trim().to_string()
-                };
-                let asset = self
-                    .store
-                    .create_asset(&workspace_id, &name)
-                    .map_err(|e| e.to_string())?;
-                let hash = self.store.store_blob(&bytes).map_err(|e| e.to_string())?;
-                let version = self
-                    .store
-                    .create_version(NewVersion {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        asset_id: asset.id.clone(),
-                        workspace_id: workspace_id.clone(),
-                        parent_version_id: None,
-                        blob_hash: hash,
-                        kind: "glb".to_string(),
-                        mime: "model/gltf-binary".to_string(),
-                        tool_id: "generate".to_string(),
-                        job_id: Some(job.id.clone()),
-                        params_json: params_json.clone(),
-                        traits,
-                        byte_len: bytes.len() as i64,
-                        created_at_ms: crate::clock::system_now_ms(),
-                    })
-                    .map_err(|e| e.to_string())?;
-                engine
-                    .complete(&job.id, &claim.lease_token, Some(&version.id))
-                    .map_err(|e| e.to_string())?;
-                self.deliver_event(
-                    DeliveryEvent::for_job(
-                        &workspace_id,
-                        &job.id,
-                        DeliveryKind::Completed {
-                            version_id: Some(version.id.clone()),
-                            opens_podium: true,
-                        },
-                    ),
-                    sink,
-                );
-                Ok(ExecutedGeneration {
-                    job_id: job.id.clone(),
-                    version_id: version.id,
-                })
-            }
-            Err(message) => {
+                    // A later attempt failed at the service but an
+                    // earlier valid candidate exists: deliver it.
+                    break;
+                }
+            };
+
+            // Discard late results after a cancel or lease loss:
+            // the heartbeat check is the lease validation, and a
+            // cancelled job can never appear as a success.
+            if cancelled.load(Ordering::SeqCst)
+                || !engine.heartbeat(&job.id, &claim.lease_token, 1_800_000)
+            {
                 if cancelled.load(Ordering::SeqCst) {
                     let _ = engine.cancel(&job.id);
-                } else {
-                    let _ = engine.fail(&job.id, &claim.lease_token, &message, false);
                 }
                 self.deliver_event(
                     DeliveryEvent::for_job(
                         &workspace_id,
                         &job.id,
                         DeliveryKind::Error {
-                            message: message.clone(),
+                            message: cancel_message.clone(),
                         },
                     ),
                     sink,
                 );
-                Err(message)
+                return Err(cancel_message);
+            }
+
+            let traits = match validate_candidate(&bytes) {
+                Ok(traits) => traits,
+                Err(reason) => {
+                    invalid_attempts += 1;
+                    if reviewer.is_none() {
+                        let message = format!(
+                            "that service sent back a model Molly could not read: {reason}"
+                        );
+                        let _ = engine.fail(&job.id, &claim.lease_token, &message, false);
+                        self.deliver_event(
+                            DeliveryEvent::for_job(
+                                &workspace_id,
+                                &job.id,
+                                DeliveryKind::Error {
+                                    message: message.clone(),
+                                },
+                            ),
+                            sink,
+                        );
+                        return Err(message);
+                    }
+                    eprintln!(
+                        "review loop: attempt {attempt} produced an unusable model: {reason}"
+                    );
+                    continue;
+                }
+            };
+
+            // Persist the candidate as a new immutable version.
+            // The asset is created once per run; later candidates
+            // are versions of it, chained to their predecessor.
+            let asset_id_value = match &asset_id {
+                Some(id) => id.clone(),
+                None => {
+                    let asset = self
+                        .store
+                        .create_asset(&workspace_id, &asset_name)
+                        .map_err(|e| e.to_string())?;
+                    asset_id = Some(asset.id.clone());
+                    asset.id
+                }
+            };
+            let hash = self.store.store_blob(&bytes).map_err(|e| e.to_string())?;
+            let parent_version_id = candidates.last().map(|c| c.version_id.clone());
+            let version = self
+                .store
+                .create_version(NewVersion {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    asset_id: asset_id_value,
+                    workspace_id: workspace_id.clone(),
+                    parent_version_id,
+                    blob_hash: hash,
+                    kind: "glb".to_string(),
+                    mime: "model/gltf-binary".to_string(),
+                    tool_id: "generate".to_string(),
+                    job_id: Some(job.id.clone()),
+                    params_json: params.to_string(),
+                    traits,
+                    byte_len: bytes.len() as i64,
+                    created_at_ms: crate::clock::system_now_ms(),
+                })
+                .map_err(|e| e.to_string())?;
+
+            let mut record = CandidateRecord {
+                version_id: version.id.clone(),
+                attempt,
+                review: None,
+            };
+            if reviewer.is_none() {
+                candidates.push(record);
+                break;
+            }
+
+            let (review_outcome, render_failed) = self
+                .review_candidate_step(
+                    &job.id,
+                    &workspace_id,
+                    &brief,
+                    &version,
+                    renderer.as_ref().expect("renderer with reviewer"),
+                    reviewer.as_ref().expect("reviewer"),
+                    temp_dir.as_ref(),
+                    approved_ref_data_url.as_deref(),
+                    sink,
+                )
+                .await;
+            record.review = review_outcome.clone();
+            let candidate_version_id = record.version_id.clone();
+            candidates.push(record);
+
+            if render_failed {
+                // The checking step itself cannot run (for example
+                // no GPU adapter): deliver the best valid candidate
+                // unchecked rather than burning further attempts.
+                break;
+            }
+            match decision_after(attempt, MAX_ATTEMPTS, review_outcome.as_ref()) {
+                AttemptDecision::Deliver => break,
+                AttemptDecision::RetryFix => {
+                    let next = fix_request(
+                        &prepared.prompt,
+                        &brief,
+                        review_outcome.as_ref().expect("fix needs a review"),
+                        prepared.supports_edit,
+                        &candidate_version_id,
+                        use_image,
+                    );
+                    current_prompt = next.prompt;
+                    extra_params = next.params;
+                    self.deliver_event(
+                        DeliveryEvent::for_job(
+                            &workspace_id,
+                            &job.id,
+                            DeliveryKind::Progress {
+                                stage: "Trying a refinement".to_string(),
+                                percent: None,
+                            },
+                        ),
+                        sink,
+                    );
+                }
+                AttemptDecision::RetryRegenerate => {
+                    let next = regenerate_request(&brief, review_outcome.as_ref(), use_image);
+                    current_prompt = next.prompt;
+                    extra_params = next.params;
+                    self.deliver_event(
+                        DeliveryEvent::for_job(
+                            &workspace_id,
+                            &job.id,
+                            DeliveryKind::Progress {
+                                stage: "Trying a fresh approach".to_string(),
+                                percent: None,
+                            },
+                        ),
+                        sink,
+                    );
+                }
             }
         }
+
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = engine.cancel(&job.id);
+            self.deliver_event(
+                DeliveryEvent::for_job(
+                    &workspace_id,
+                    &job.id,
+                    DeliveryKind::Error {
+                        message: cancel_message.clone(),
+                    },
+                ),
+                sink,
+            );
+            return Err(cancel_message);
+        }
+
+        let Some(selected) = closest_candidate(&candidates).cloned() else {
+            let message = if invalid_attempts > 0 {
+                "None of the models that came back could be opened, so I haven't \
+                 saved a finished model. Your brief is saved — please try Make it again."
+                    .to_string()
+            } else {
+                "I couldn't make a model that could be opened and checked. \
+                 Your brief is saved — please try Make it again."
+                    .to_string()
+            };
+            let _ = engine.fail(&job.id, &claim.lease_token, &message, false);
+            self.deliver_event(
+                DeliveryEvent::for_job(
+                    &workspace_id,
+                    &job.id,
+                    DeliveryKind::Error {
+                        message: message.clone(),
+                    },
+                ),
+                sink,
+            );
+            return Err(message);
+        };
+
+        let message = final_message(&brief, &selected);
+        if engine
+            .complete(&job.id, &claim.lease_token, Some(&selected.version_id))
+            .is_err()
+        {
+            self.deliver_event(
+                DeliveryEvent::for_job(
+                    &workspace_id,
+                    &job.id,
+                    DeliveryKind::Error {
+                        message: cancel_message.clone(),
+                    },
+                ),
+                sink,
+            );
+            return Err(cancel_message);
+        }
+        self.deliver_event(
+            DeliveryEvent::for_job(
+                &workspace_id,
+                &job.id,
+                DeliveryKind::Completed {
+                    version_id: Some(selected.version_id.clone()),
+                    opens_podium: true,
+                    message: Some(message.clone()),
+                },
+            ),
+            sink,
+        );
+        Ok(ExecutedGeneration {
+            job_id: job.id.clone(),
+            version_id: selected.version_id,
+            message,
+            attempts: submissions,
+        })
+    }
+
+    /// One checking step: stage progress, render the six views
+    /// into the temporary folder, review from the copies on disk,
+    /// then delete the images. Returns the verdict (None =
+    /// unreviewable) and whether rendering itself failed.
+    #[allow(clippy::too_many_arguments)]
+    async fn review_candidate_step(
+        &self,
+        job_id: &str,
+        workspace_id: &str,
+        brief: &Brief,
+        version: &AssetVersion,
+        renderer: &Arc<dyn ViewRenderer>,
+        reviewer: &Arc<dyn Reviewer>,
+        temp_dir: Option<&ReviewTempDir>,
+        approved_ref_data_url: Option<&str>,
+        sink: &DeliverySink,
+    ) -> (Option<ReviewOutcome>, bool) {
+        self.deliver_event(
+            DeliveryEvent::for_job(
+                workspace_id,
+                job_id,
+                DeliveryKind::Progress {
+                    stage: "Checking the result".to_string(),
+                    percent: None,
+                },
+            ),
+            sink,
+        );
+        let views = match renderer.render_views(&self.store, version).await {
+            Ok(views) => views,
+            Err(error) => {
+                eprintln!("review loop: could not render views for checking: {error}");
+                return (None, true);
+            }
+        };
+        // Store the temporary images, then review from the copies
+        // on disk (the files the cleanup rules actually govern).
+        let views_for_review: Vec<(ReviewView, Vec<u8>)> = match temp_dir {
+            Some(dir) => match dir.write_views(&views) {
+                Ok(paths) => views
+                    .iter()
+                    .zip(paths.iter())
+                    .map(|(view, path)| match std::fs::read(path) {
+                        Ok(bytes) => (view.0, bytes),
+                        Err(_) => view.clone(),
+                    })
+                    .collect(),
+                Err(_) => views.clone(),
+            },
+            None => views.clone(),
+        };
+        let outcome = reviewer
+            .review_candidate(
+                workspace_id,
+                job_id,
+                brief,
+                &views_for_review,
+                approved_ref_data_url,
+            )
+            .await
+            .ok();
+        if let Some(dir) = temp_dir {
+            dir.clear_files();
+        }
+        (outcome, false)
     }
 }
 
@@ -2091,6 +2506,657 @@ mod tests {
             "a cancelled job leaves no version"
         );
         assert_eq!(harness.count("delivery:error:"), 1);
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    // ---- Milestone 4 review-loop tests (scripted backend/reviewer) ----
+
+    use crate::agents::review::{
+        ChecklistEntry, MustHaveStatus, ReviewOutcome, Reviewer, ViewRenderer,
+    };
+    use crate::render::offscreen::ReviewView;
+    use std::collections::VecDeque;
+
+    type ScriptedResults = Arc<Mutex<VecDeque<Result<Vec<u8>, String>>>>;
+    type RecordedPrompts = Arc<Mutex<Vec<(Option<String>, serde_json::Value)>>>;
+
+    #[derive(Clone)]
+    struct ScriptedBackend {
+        results: ScriptedResults,
+        prompts: RecordedPrompts,
+    }
+
+    impl ScriptedBackend {
+        fn new(results: Vec<Result<Vec<u8>, String>>) -> Self {
+            ScriptedBackend {
+                results: Arc::new(Mutex::new(results.into())),
+                prompts: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+        fn submissions(&self) -> usize {
+            self.prompts.lock().expect("prompts").len()
+        }
+        fn prompt_at(&self, index: usize) -> String {
+            self.prompts.lock().expect("prompts")[index]
+                .0
+                .clone()
+                .unwrap_or_default()
+        }
+    }
+
+    #[async_trait]
+    impl ModelBackend for ScriptedBackend {
+        async fn generate_model(
+            &self,
+            prompt: Option<String>,
+            _image_base64: Option<String>,
+            _external_id: &str,
+            params: serde_json::Value,
+            _cancelled: &AtomicBool,
+            _progress: &ProgressCallback,
+            _on_submission_unknown: &Arc<dyn Fn() + Send + Sync>,
+        ) -> Result<Vec<u8>, String> {
+            self.prompts.lock().expect("prompts").push((prompt, params));
+            self.results
+                .lock()
+                .expect("results")
+                .pop_front()
+                .unwrap_or_else(|| Err("no scripted result left".to_string()))
+        }
+    }
+
+    #[derive(Clone)]
+    struct ScriptedReviewer {
+        outcomes: Arc<Mutex<VecDeque<Result<ReviewOutcome, String>>>>,
+        calls: Arc<Mutex<usize>>,
+        /// Whether all six temp images existed during each review.
+        temp_seen: Arc<Mutex<Vec<bool>>>,
+        store_root: PathBuf,
+        flip_cancel: Option<Arc<AtomicBool>>,
+    }
+
+    #[async_trait]
+    impl Reviewer for ScriptedReviewer {
+        async fn review_candidate(
+            &self,
+            _workspace_id: &str,
+            job_id: &str,
+            _brief: &Brief,
+            views: &[(ReviewView, Vec<u8>)],
+            _approved_reference_data_url: Option<&str>,
+        ) -> Result<ReviewOutcome, String> {
+            *self.calls.lock().expect("calls") += 1;
+            let dir = self.store_root.join("tmp").join("review").join(job_id);
+            let all_present = views.len() == 6
+                && ReviewView::ALL
+                    .iter()
+                    .all(|v| dir.join(v.file_name()).exists());
+            self.temp_seen.lock().expect("temp_seen").push(all_present);
+            if let Some(flag) = &self.flip_cancel {
+                flag.store(true, Ordering::SeqCst);
+            }
+            self.outcomes
+                .lock()
+                .expect("outcomes")
+                .pop_front()
+                .unwrap_or_else(|| Err("no scripted review left".to_string()))
+        }
+    }
+
+    struct FakeRenderer;
+
+    #[async_trait]
+    impl ViewRenderer for FakeRenderer {
+        async fn render_views(
+            &self,
+            _store: &Store,
+            _version: &AssetVersion,
+        ) -> Result<Vec<(ReviewView, Vec<u8>)>, String> {
+            // One tiny real PNG per view (distinctness is the real
+            // renderer's job; the loop tests only need six views).
+            let mut png: Vec<u8> = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut png, 2, 2);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+                writer
+                    .write_image_data(&[200u8, 30, 30, 255].repeat(4))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(ReviewView::ALL.iter().map(|v| (*v, png.clone())).collect())
+        }
+    }
+
+    struct FailingRenderer;
+
+    #[async_trait]
+    impl ViewRenderer for FailingRenderer {
+        async fn render_views(
+            &self,
+            _store: &Store,
+            _version: &AssetVersion,
+        ) -> Result<Vec<(ReviewView, Vec<u8>)>, String> {
+            Err("no GPU adapter for offscreen render: none available".to_string())
+        }
+    }
+
+    fn two_must_have_brief() -> Brief {
+        Brief {
+            must_haves: vec!["curved lid".to_string(), "iron bands".to_string()],
+            ..test_brief()
+        }
+    }
+
+    fn outcome(brief: &Brief, met: &[bool], discrepancies: &[&str], score: i64) -> ReviewOutcome {
+        ReviewOutcome {
+            checklist: brief
+                .must_haves
+                .iter()
+                .enumerate()
+                .map(|(i, must_have)| ChecklistEntry {
+                    must_have: must_have.clone(),
+                    status: if met.get(i).copied().unwrap_or(false) {
+                        MustHaveStatus::Met
+                    } else {
+                        MustHaveStatus::Unmet
+                    },
+                    note: "scripted".to_string(),
+                })
+                .collect(),
+            discrepancies: discrepancies.iter().map(|s| s.to_string()).collect(),
+            score,
+        }
+    }
+
+    fn prepared_literal(
+        workspace_id: &str,
+        brief: Brief,
+        supports_edit: bool,
+    ) -> PreparedGeneration {
+        PreparedGeneration {
+            workspace_id: workspace_id.to_string(),
+            frozen_brief: brief,
+            prompt: "a worn treasure chest".to_string(),
+            supports_edit,
+            path: GenerationPath::TextTo3d,
+            approved_image_version_id: None,
+            image_base64: None,
+        }
+    }
+
+    fn event_sink() -> (DeliverySink, Arc<Mutex<Vec<DeliveryEvent>>>) {
+        let events: Arc<Mutex<Vec<DeliveryEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        (
+            Arc::new(move |event: DeliveryEvent| {
+                captured.lock().expect("events").push(event);
+            }),
+            events,
+        )
+    }
+
+    fn stages_of(events: &[DeliveryEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                DeliveryKind::Progress { stage, .. } => Some(stage.clone()),
+                DeliveryKind::JobStarted { stage } => Some(stage.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn cube(scale: f32) -> Vec<u8> {
+        crate::tools::stub::build_cube_glb(scale)
+    }
+
+    #[tokio::test]
+    async fn three_nonexact_candidates_deliver_only_the_closest() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, _sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let brief = two_must_have_brief();
+        let engine = JobEngine::with_system_clock(harness.store.clone());
+        let backend = ScriptedBackend::new(vec![Ok(cube(1.0)), Ok(cube(1.1)), Ok(cube(0.9))]);
+        let reviewer = ScriptedReviewer {
+            outcomes: Arc::new(Mutex::new(
+                vec![
+                    // Attempt 1: far (70), one must-have met.
+                    Ok(outcome(
+                        &brief,
+                        &[true, false],
+                        &["the bands are missing"],
+                        70,
+                    )),
+                    // Attempt 2: good (85), both must-haves met, one discrepancy.
+                    Ok(outcome(
+                        &brief,
+                        &[true, true],
+                        &["the lid paint is slightly off"],
+                        85,
+                    )),
+                    // Attempt 3: highest score, but no must-haves met.
+                    Ok(outcome(
+                        &brief,
+                        &[false, false],
+                        &["it reads as a flat box"],
+                        95,
+                    )),
+                ]
+                .into(),
+            )),
+            calls: Arc::new(Mutex::new(0)),
+            temp_seen: Arc::new(Mutex::new(Vec::new())),
+            store_root: harness.root.clone(),
+            flip_cancel: None,
+        };
+        let temp_seen = reviewer.temp_seen.clone();
+        let (sink, events) = event_sink();
+        let prepared = prepared_literal(&harness.workspace_id, brief.clone(), false);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let executed = harness
+            .core
+            .execute_generation_reviewed(
+                &prepared,
+                &engine,
+                &backend,
+                &cancelled,
+                None,
+                &sink,
+                Some(Arc::new(reviewer)),
+                Some(Arc::new(FakeRenderer)),
+            )
+            .await
+            .expect("reviewed run(delivers closest)");
+
+        assert_eq!(
+            backend.submissions(),
+            3,
+            "three attempts including the first"
+        );
+        // Closest = attempt 2 (both must-haves met beats attempt 3's score).
+        let bundles = harness
+            .store
+            .list_assets_with_versions(&harness.workspace_id)
+            .expect("bundles");
+        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles[0].versions.len(), 3);
+        assert_eq!(executed.version_id, bundles[0].versions[1].id);
+        assert_eq!(executed.attempts, 3);
+        let job = engine.get(&executed.job_id).expect("job").expect("job row");
+        assert_eq!(
+            job.result_version_id.as_deref(),
+            Some(executed.version_id.as_str())
+        );
+        assert!(
+            executed.message.contains("lid paint is slightly off"),
+            "message: {}",
+            executed.message
+        );
+        assert!(
+            executed.message.contains("closest"),
+            "message: {}",
+            executed.message
+        );
+        assert!(
+            !executed.message.contains("matches your brief"),
+            "message: {}",
+            executed.message
+        );
+
+        // Stage names only, via the delivery queue; temp images
+        // existed during every review and are gone afterwards.
+        let stages = stages_of(&events.lock().expect("events"));
+        assert!(
+            stages.iter().any(|s| s == "Checking the result"),
+            "{stages:?}"
+        );
+        assert!(
+            stages.iter().any(|s| s == "Trying a fresh approach"),
+            "{stages:?}"
+        );
+        assert!(
+            stages.iter().any(|s| s == "Trying a refinement"),
+            "{stages:?}"
+        );
+        assert_eq!(
+            *temp_seen.lock().expect("temp_seen"),
+            vec![true, true, true]
+        );
+        assert!(
+            !harness
+                .root
+                .join("tmp")
+                .join("review")
+                .join(&executed.job_id)
+                .exists(),
+            "no review images remain after delivery"
+        );
+        // Attempt prompts vary to fix the mismatch, retaining style.
+        assert!(
+            backend.prompt_at(1).contains("bands are missing"),
+            "attempt2 prompt: {}",
+            backend.prompt_at(1)
+        );
+        assert!(
+            backend.prompt_at(1).contains("stylised"),
+            "attempt2 keeps style: {}",
+            backend.prompt_at(1)
+        );
+        assert!(
+            backend.prompt_at(2).contains("lid paint is slightly off"),
+            "attempt3 prompt: {}",
+            backend.prompt_at(2)
+        );
+        // Exactly one completion delivery, for the closest version.
+        let completion_count = events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter(|e| matches!(e.kind, DeliveryKind::Completed { .. }))
+            .count();
+        assert_eq!(completion_count, 1);
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn exact_first_candidate_means_no_second_submission() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, _sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let brief = two_must_have_brief();
+        let engine = JobEngine::with_system_clock(harness.store.clone());
+        let backend = ScriptedBackend::new(vec![Ok(cube(1.0)), Ok(cube(1.1))]);
+        let reviewer = ScriptedReviewer {
+            outcomes: Arc::new(Mutex::new(
+                vec![Ok(outcome(&brief, &[true, true], &[], 96))].into(),
+            )),
+            calls: Arc::new(Mutex::new(0)),
+            temp_seen: Arc::new(Mutex::new(Vec::new())),
+            store_root: harness.root.clone(),
+            flip_cancel: None,
+        };
+        let (sink, events) = event_sink();
+        let prepared = prepared_literal(&harness.workspace_id, brief, false);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let executed = harness
+            .core
+            .execute_generation_reviewed(
+                &prepared,
+                &engine,
+                &backend,
+                &cancelled,
+                None,
+                &sink,
+                Some(Arc::new(reviewer)),
+                Some(Arc::new(FakeRenderer)),
+            )
+            .await
+            .expect("exact first candidate");
+        assert_eq!(backend.submissions(), 1, "exact stops immediately");
+        assert_eq!(executed.attempts, 1);
+        assert!(
+            executed.message.contains("matches your brief"),
+            "message: {}",
+            executed.message
+        );
+        assert!(
+            !harness
+                .root
+                .join("tmp")
+                .join("review")
+                .join(&executed.job_id)
+                .exists(),
+            "no review images remain after delivery"
+        );
+        let _ = events;
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_review_cleans_up_without_a_success() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, _sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let brief = two_must_have_brief();
+        let engine = JobEngine::with_system_clock(harness.store.clone());
+        let backend = ScriptedBackend::new(vec![Ok(cube(1.0)), Ok(cube(1.1))]);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let reviewer = ScriptedReviewer {
+            outcomes: Arc::new(Mutex::new(
+                vec![Ok(outcome(&brief, &[true, true], &["paint off"], 85))].into(),
+            )),
+            calls: Arc::new(Mutex::new(0)),
+            temp_seen: Arc::new(Mutex::new(Vec::new())),
+            store_root: harness.root.clone(),
+            flip_cancel: Some(cancelled.clone()),
+        };
+        let (sink, events) = event_sink();
+        let prepared = prepared_literal(&harness.workspace_id, brief, false);
+        let outcome = harness
+            .core
+            .execute_generation_reviewed(
+                &prepared,
+                &engine,
+                &backend,
+                &cancelled,
+                None,
+                &sink,
+                Some(Arc::new(reviewer)),
+                Some(Arc::new(FakeRenderer)),
+            )
+            .await;
+        assert!(outcome.is_err(), "cancelled run must not succeed");
+        assert_eq!(
+            backend.submissions(),
+            1,
+            "no second submission after cancel"
+        );
+        let events = events.lock().expect("events");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.kind, DeliveryKind::Completed { .. })),
+            "a cancelled job never appears as a success"
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.kind, DeliveryKind::Error { .. })));
+        let finding_job = events
+            .iter()
+            .find_map(|e| e.job_id.clone())
+            .expect("job id");
+        assert!(
+            !harness
+                .root
+                .join("tmp")
+                .join("review")
+                .join(&finding_job)
+                .exists(),
+            "no review images remain after cancel"
+        );
+        let job = engine.get(&finding_job).expect("job").expect("job row");
+        assert_eq!(job.status.as_str(), "cancelled");
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn no_valid_candidate_delivers_an_error_and_cleans_up() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, _sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let brief = two_must_have_brief();
+        let engine = JobEngine::with_system_clock(harness.store.clone());
+        let backend = ScriptedBackend::new(vec![
+            Ok(b"not a glb".to_vec()),
+            Ok(b"also not a glb".to_vec()),
+            Ok(Vec::new()),
+        ]);
+        let reviewer = ScriptedReviewer {
+            outcomes: Arc::new(Mutex::new(VecDeque::new())),
+            calls: Arc::new(Mutex::new(0)),
+            temp_seen: Arc::new(Mutex::new(Vec::new())),
+            store_root: harness.root.clone(),
+            flip_cancel: None,
+        };
+        let calls = reviewer.calls.clone();
+        let (sink, events) = event_sink();
+        let prepared = prepared_literal(&harness.workspace_id, brief, false);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let outcome = harness
+            .core
+            .execute_generation_reviewed(
+                &prepared,
+                &engine,
+                &backend,
+                &cancelled,
+                None,
+                &sink,
+                Some(Arc::new(reviewer)),
+                Some(Arc::new(FakeRenderer)),
+            )
+            .await;
+        assert!(outcome.is_err(), "no valid candidate must be an error");
+        assert_eq!(backend.submissions(), 3);
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            0,
+            "invalid candidates are never reviewed"
+        );
+        let events = events.lock().expect("events");
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.kind, DeliveryKind::Error { .. })));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e.kind, DeliveryKind::Completed { .. })));
+        let job_id = events
+            .iter()
+            .find_map(|e| e.job_id.clone())
+            .expect("job id");
+        assert!(
+            !harness
+                .root
+                .join("tmp")
+                .join("review")
+                .join(&job_id)
+                .exists(),
+            "no review images remain after failure"
+        );
+        let job = engine.get(&job_id).expect("job").expect("job row");
+        assert_eq!(job.status.as_str(), "failed");
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn unreviewable_candidates_never_pass_and_loop_is_bounded() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, _sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let brief = two_must_have_brief();
+        let engine = JobEngine::with_system_clock(harness.store.clone());
+        let backend = ScriptedBackend::new(vec![Ok(cube(1.0)), Ok(cube(1.1)), Ok(cube(0.9))]);
+        let reviewer = ScriptedReviewer {
+            outcomes: Arc::new(Mutex::new(
+                vec![
+                    Err("unreviewable".to_string()),
+                    Err("unreviewable".to_string()),
+                    Err("unreviewable".to_string()),
+                ]
+                .into(),
+            )),
+            calls: Arc::new(Mutex::new(0)),
+            temp_seen: Arc::new(Mutex::new(Vec::new())),
+            store_root: harness.root.clone(),
+            flip_cancel: None,
+        };
+        let (sink, _events) = event_sink();
+        let prepared = prepared_literal(&harness.workspace_id, brief, false);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let executed = harness
+            .core
+            .execute_generation_reviewed(
+                &prepared,
+                &engine,
+                &backend,
+                &cancelled,
+                None,
+                &sink,
+                Some(Arc::new(reviewer)),
+                Some(Arc::new(FakeRenderer)),
+            )
+            .await
+            .expect("delivers closest unreviewable, honestly worded");
+        assert_eq!(backend.submissions(), 3);
+        // All unreviewable tie: earliest attempt is closest.
+        let bundles = harness
+            .store
+            .list_assets_with_versions(&harness.workspace_id)
+            .expect("bundles");
+        assert_eq!(executed.version_id, bundles[0].versions[0].id);
+        assert!(
+            executed.message.contains("couldn't check it properly"),
+            "message: {}",
+            executed.message
+        );
+        assert!(
+            !executed.message.contains("matches your brief"),
+            "message: {}",
+            executed.message
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn renderer_failure_delivers_first_valid_unchecked() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, _sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let brief = two_must_have_brief();
+        let engine = JobEngine::with_system_clock(harness.store.clone());
+        let backend = ScriptedBackend::new(vec![Ok(cube(1.0)), Ok(cube(1.1))]);
+        let reviewer = ScriptedReviewer {
+            outcomes: Arc::new(Mutex::new(
+                vec![Ok(outcome(&brief, &[true, true], &[], 99))].into(),
+            )),
+            calls: Arc::new(Mutex::new(0)),
+            temp_seen: Arc::new(Mutex::new(Vec::new())),
+            store_root: harness.root.clone(),
+            flip_cancel: None,
+        };
+        let calls = reviewer.calls.clone();
+        let (sink, _events) = event_sink();
+        let prepared = prepared_literal(&harness.workspace_id, brief, false);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let executed = harness
+            .core
+            .execute_generation_reviewed(
+                &prepared,
+                &engine,
+                &backend,
+                &cancelled,
+                None,
+                &sink,
+                Some(Arc::new(reviewer)),
+                Some(Arc::new(FailingRenderer)),
+            )
+            .await
+            .expect("valid candidate delivered unchecked when rendering cannot run");
+        assert_eq!(
+            backend.submissions(),
+            1,
+            "no further attempts when checking cannot run"
+        );
+        assert_eq!(*calls.lock().expect("calls"), 0);
+        assert!(
+            executed.message.contains("couldn't check it properly"),
+            "message: {}",
+            executed.message
+        );
+        assert!(
+            !harness
+                .root
+                .join("tmp")
+                .join("review")
+                .join(&executed.job_id)
+                .exists(),
+            "no review images remain after failure to check"
+        );
         let _ = std::fs::remove_dir_all(&harness.root);
     }
 }

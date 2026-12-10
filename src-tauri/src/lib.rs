@@ -1019,15 +1019,23 @@ async fn confirm_generation(
             tokio::spawn(async move {
                 let cancelled = Arc::new(AtomicBool::new(false));
                 // Errors reach the user as delivery events; the spawn
-                // result itself has nowhere useful to go.
+                // result itself has nowhere useful to go. With a chat
+                // model configured, Creator reviews each candidate
+                // (Milestone 4); without one, the single-attempt path
+                // runs and the delivered model is honestly unchecked.
+                let reviewer = core.available_reviewer();
+                let renderer: Option<Arc<dyn agents::review::ViewRenderer>> =
+                    Some(Arc::new(agents::review::WgpuViewRenderer::default()));
                 let _ = core
-                    .execute_generation(
+                    .execute_generation_reviewed(
                         &prepared,
                         &engine,
                         backend.as_ref(),
                         &cancelled,
                         Some(cancels),
                         &sink,
+                        reviewer,
+                        renderer,
                     )
                     .await;
             });
@@ -1282,6 +1290,16 @@ pub fn run() {
                     "job recovery: {} interrupted job(s) marked for recovery",
                     recovered.len()
                 );
+            }
+            // Crash recovery for review images: sweep any temporary
+            // six-view pictures left by an interrupted run. Real
+            // asset blobs live elsewhere and are untouched.
+            match agents::review::sweep_review_temp(store.root()) {
+                Ok(0) => {}
+                Ok(count) => {
+                    eprintln!("review cleanup: swept {count} leftover temporary picture folder(s)")
+                }
+                Err(error) => eprintln!("review cleanup failed: {error}"),
             }
             let secrets: Arc<dyn SecretStore> = Arc::new(secrets::KeyringSecretStore::default());
             let budget = store

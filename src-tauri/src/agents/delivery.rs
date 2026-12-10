@@ -40,12 +40,16 @@ pub enum DeliveryKind {
     #[serde(rename_all = "camelCase")]
     JobStarted { stage: String },
     /// 3D generation finished; `opens_podium` is honoured by the UI
-    /// only when this event is actually delivered.
+    /// only when this event is actually delivered. `message` is the
+    /// plain final wording (what matched/mismatched) shown on the
+    /// job card.
     #[serde(rename_all = "camelCase")]
     Completed {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version_id: Option<String>,
         opens_podium: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     /// A generation or image job failed (plain-language message).
     #[serde(rename_all = "camelCase")]
@@ -418,6 +422,7 @@ mod tests {
                 DeliveryKind::Completed {
                     version_id: Some("v9".to_string()),
                     opens_podium: true,
+                    message: None,
                 },
             ),
             three_d_error("ws"),

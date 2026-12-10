@@ -563,7 +563,7 @@ export default function App() {
               {item.error
                 ? item.error
                 : item.done
-                  ? "Your model is ready"
+                  ? (item.message ?? "Your model is ready")
                   : "3D generation running in background"}
               {!item.done && item.percent !== null ? ` · ${item.percent}%` : ""}
               {!item.done ? ` · ${item.stage}` : ""}

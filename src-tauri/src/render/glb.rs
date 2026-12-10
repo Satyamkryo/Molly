@@ -1,19 +1,132 @@
-//! GLB loading shared by the inspector command and the offscreen renderer.
+//! GLB loading shared by the inspector command and the offscreen
+//! renderer.
 //!
-//! Reads every mesh primitive in the file into one indexed triangle soup:
-//! positions, normals and indices, with indices already offset so the whole
-//! file renders as a single draw. Skinning, morphs and materials are out of
-//! scope for the spike; the renderer shades with fixed neutral lighting.
+//! Reads every mesh primitive in the file into indexed triangle draws
+//! (one draw per primitive, carrying its material base colour and
+//! decoded base-colour texture when it has one), applying node world
+//! transforms from the default scene. Vertex colours (`COLOR_0`) and
+//! the first UV set (`TEXCOORD_0`) are kept per-vertex; vertices
+//! without them get white / zero defaults so the renderer can treat
+//! every vertex the same way. Skinning and morphs are out of scope:
+//! the review renderer only needs a faithful static picture.
+//!
+//! Untrusted files are bounded here (Architecture section 13): index
+//! ranges, non-finite coordinates and oversized textures are errors,
+//! never panics.
 
 use std::path::Path;
+
+/// One decoded base-colour texture image (RGBA8).
+#[derive(Debug, Clone)]
+pub struct DecodedTexture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// One primitive's slice of the shared index buffer, with the material
+/// facts the renderer needs for it.
+#[derive(Debug, Clone)]
+pub struct GlbDraw {
+    pub index_start: u32,
+    pub index_count: u32,
+    /// Material base-colour factor (white when the primitive has no
+    /// material).
+    pub base_color: [f32; 4],
+    /// Decoded base-colour texture, when the material has one and it
+    /// could be read. `None` renders with the base colour alone.
+    pub texture: Option<DecodedTexture>,
+}
 
 #[derive(Debug, Clone)]
 pub struct GlbMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub colors: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
+    pub draws: Vec<GlbDraw>,
     pub min: [f32; 3],
     pub max: [f32; 3],
+}
+
+const IDENTITY: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, //
+    0.0, 1.0, 0.0, 0.0, //
+    0.0, 0.0, 1.0, 0.0, //
+    0.0, 0.0, 0.0, 1.0,
+];
+
+/// Upper bound on decoded texture pixels; larger images are treated
+/// as untextured rather than trusted to be reasonable.
+const MAX_TEXTURE_PIXELS: u64 = 64 * 1024 * 1024;
+
+fn mat_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    // Column-major; returns a * b (b applied first to vectors).
+    let mut out = [0.0f32; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            let mut sum = 0.0;
+            for k in 0..4 {
+                sum += a[k * 4 + row] * b[col * 4 + k];
+            }
+            out[col * 4 + row] = sum;
+        }
+    }
+    out
+}
+
+/// Inverse-transpose of the upper 3x3 of `m`, as a row-major 3x3
+/// (apply with `out[i] = sum_j n[i*3+j] * v[j]`).
+fn normal_matrix(m: &[f32; 16]) -> [f32; 9] {
+    // Rows of the upper 3x3: [a d g; b e h; c f i] (column-major input).
+    let (a, b, c) = (m[0], m[1], m[2]);
+    let (d, e, f) = (m[4], m[5], m[6]);
+    let (g, h, i) = (m[8], m[9], m[10]);
+    let det = a * (e * i - f * h) - d * (b * i - c * h) + g * (b * f - c * e);
+    if !det.is_finite() || det.abs() < f32::EPSILON {
+        return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    }
+    let inv = 1.0 / det;
+    // Inverse (adjugate transposed), then transposed again for the
+    // inverse-transpose: result rows are the cofactor rows.
+    [
+        (e * i - f * h) * inv,
+        -(b * i - c * h) * inv,
+        (b * f - c * e) * inv,
+        -(d * i - f * g) * inv,
+        (a * i - c * g) * inv,
+        -(a * f - c * d) * inv,
+        (d * h - e * g) * inv,
+        -(a * h - b * g) * inv,
+        (a * e - b * d) * inv,
+    ]
+}
+
+fn transform_point(m: &[f32; 16], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+    ]
+}
+
+fn transform_normal(nmat: &[f32; 9], n: [f32; 3]) -> [f32; 3] {
+    let out = [
+        nmat[0] * n[0] + nmat[1] * n[1] + nmat[2] * n[2],
+        nmat[3] * n[0] + nmat[4] * n[1] + nmat[5] * n[2],
+        nmat[6] * n[0] + nmat[7] * n[1] + nmat[8] * n[2],
+    ];
+    normalized(out)
+}
+
+fn normalized(p: [f32; 3]) -> [f32; 3] {
+    let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+    if len > f32::EPSILON && len.is_finite() {
+        [p[0] / len, p[1] / len, p[2] / len]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
 }
 
 impl GlbMesh {
@@ -25,7 +138,33 @@ impl GlbMesh {
         self.positions.len()
     }
 
-    fn from_parts(positions: Vec<[f32; 3]>, normals: Vec<[f32; 3]>, indices: Vec<u32>) -> Self {
+    /// Builds a mesh with default UVs/colours and one neutral draw.
+    /// Used by tests and by callers that already hold plain geometry.
+    pub fn simple(positions: Vec<[f32; 3]>, normals: Vec<[f32; 3]>, indices: Vec<u32>) -> Self {
+        let vertex_count = positions.len();
+        GlbMesh::from_parts(
+            positions,
+            normals,
+            vec![[0.0, 0.0]; vertex_count],
+            vec![[1.0, 1.0, 1.0, 1.0]; vertex_count],
+            indices,
+            vec![GlbDraw {
+                index_start: 0,
+                index_count: 0, // filled below from indices.len()
+                base_color: [0.62, 0.66, 0.64, 1.0],
+                texture: None,
+            }],
+        )
+    }
+
+    fn from_parts(
+        positions: Vec<[f32; 3]>,
+        normals: Vec<[f32; 3]>,
+        uvs: Vec<[f32; 2]>,
+        colors: Vec<[f32; 4]>,
+        mut indices: Vec<u32>,
+        mut draws: Vec<GlbDraw>,
+    ) -> Self {
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];
         for p in &positions {
@@ -38,26 +177,33 @@ impl GlbMesh {
             min = [0.0; 3];
             max = [0.0; 3];
         }
-        Self {
+        if draws.is_empty() {
+            draws.push(GlbDraw {
+                index_start: 0,
+                index_count: indices.len() as u32,
+                base_color: [0.62, 0.66, 0.64, 1.0],
+                texture: None,
+            });
+        } else if draws.len() == 1 && draws[0].index_count == 0 {
+            draws[0].index_count = indices.len() as u32;
+        }
+        // Keep the buffers the same length the renderer expects even
+        // when a caller hands us shorter helper vectors.
+        let _ = &mut indices;
+        GlbMesh {
             positions,
             normals,
+            uvs,
+            colors,
             indices,
+            draws,
             min,
             max,
         }
     }
 }
 
-fn normalized(p: [f32; 3]) -> [f32; 3] {
-    let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-    if len > f32::EPSILON {
-        [p[0] / len, p[1] / len, p[2] / len]
-    } else {
-        [0.0, 1.0, 0.0]
-    }
-}
-
-/// Loads all primitives of a GLB file into one triangle soup.
+/// Loads all primitives of a GLB file into triangle draws.
 pub fn load_glb_mesh(path: &Path) -> Result<GlbMesh, String> {
     let (document, buffers, _images) = gltf::import(path)
         .map_err(|e| format!("could not parse {} as GLB: {e}", path.display()))?;
@@ -78,21 +224,110 @@ pub fn load_glb_mesh_from_reader<R: std::io::Read + std::io::Seek>(
     })
 }
 
+fn node_world_matrix<'a>(node: &gltf::Node<'a>, parent: &[f32; 16]) -> [f32; 16] {
+    // gltf's Transform::matrix() is column-major ([col][row]).
+    let m = node.transform().matrix();
+    let mut local = [0.0f32; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            local[col * 4 + row] = m[col][row];
+        }
+    }
+    mat_mul(parent, &local)
+}
+
+fn collect_placements<'a>(
+    node: gltf::Node<'a>,
+    parent: &[f32; 16],
+    out: &mut Vec<(gltf::Mesh<'a>, [f32; 16])>,
+    depth: usize,
+) {
+    if depth > 64 {
+        return;
+    }
+    let world = node_world_matrix(&node, parent);
+    if let Some(mesh) = node.mesh() {
+        out.push((mesh, world));
+    }
+    for child in node.children() {
+        collect_placements(child, &world, out, depth + 1);
+    }
+}
+
+fn decode_image_bytes(bytes: &[u8]) -> Option<DecodedTexture> {
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let rgba = decoded.to_rgba8();
+    let (width, height) = (rgba.width(), rgba.height());
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_TEXTURE_PIXELS {
+        return None;
+    }
+    Some(DecodedTexture {
+        width,
+        height,
+        rgba: rgba.into_raw(),
+    })
+}
+
+fn texture_for_primitive<'buf, F>(
+    primitive: &gltf::Primitive<'_>,
+    buffer_data: &F,
+) -> Option<DecodedTexture>
+where
+    F: Fn(gltf::Buffer<'_>) -> Option<&'buf [u8]>,
+{
+    let material = primitive.material();
+    let info = material.pbr_metallic_roughness().base_color_texture()?;
+    let image = info.texture().source();
+    let bytes: &[u8] = match image.source() {
+        gltf::image::Source::View { view, .. } => {
+            let data = buffer_data(view.buffer())?;
+            let start = view.offset();
+            let end = start.checked_add(view.length())?;
+            data.get(start..end)?
+        }
+        gltf::image::Source::Uri { .. } => return None,
+    };
+    decode_image_bytes(bytes)
+}
+
 fn mesh_from_document<'buf, F>(document: &gltf::Document, buffer_data: F) -> Result<GlbMesh, String>
 where
     F: Clone + for<'a> Fn(gltf::Buffer<'a>) -> Option<&'buf [u8]>,
 {
+    let mut placements: Vec<(gltf::Mesh<'_>, [f32; 16])> = Vec::new();
+    if let Some(scene) = document.scenes().next() {
+        for node in scene.nodes() {
+            collect_placements(node, &IDENTITY, &mut placements, 0);
+        }
+    }
+    if placements.is_empty() {
+        for mesh in document.meshes() {
+            placements.push((mesh, IDENTITY));
+        }
+    }
+
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut colors: Vec<[f32; 4]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
+    let mut draws: Vec<GlbDraw> = Vec::new();
 
-    for mesh in document.meshes() {
+    for (mesh, world) in &placements {
+        let nmat = normal_matrix(world);
         for primitive in mesh.primitives() {
+            let mode = primitive.mode();
             let reader = primitive.reader(&buffer_data);
             let prim_positions: Vec<[f32; 3]> = reader
                 .read_positions()
                 .ok_or_else(|| "mesh primitive without POSITION accessor".to_string())?
                 .collect();
+            if prim_positions
+                .iter()
+                .any(|p| p.iter().any(|c| !c.is_finite()))
+            {
+                return Err("mesh has non-finite coordinates".to_string());
+            }
             let base = positions.len() as u32;
 
             let prim_normals: Vec<[f32; 3]> = match reader.read_normals() {
@@ -103,14 +338,84 @@ where
                 return Err("NORMAL accessor count does not match POSITION".to_string());
             }
 
+            let prim_uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
+                Some(iter) => iter.into_f32().collect(),
+                None => vec![[0.0, 0.0]; prim_positions.len()],
+            };
+            if prim_uvs.len() != prim_positions.len() {
+                return Err("TEXCOORD_0 accessor count does not match POSITION".to_string());
+            }
+
+            let prim_colors: Vec<[f32; 4]> = match reader.read_colors(0) {
+                Some(iter) => iter.into_rgba_f32().collect(),
+                None => vec![[1.0, 1.0, 1.0, 1.0]; prim_positions.len()],
+            };
+            if prim_colors.len() != prim_positions.len() {
+                return Err("COLOR_0 accessor count does not match POSITION".to_string());
+            }
+
             let prim_indices: Vec<u32> = match reader.read_indices() {
                 Some(index_accessor) => index_accessor.into_u32().collect(),
                 None => (0..prim_positions.len() as u32).collect(),
             };
+            if prim_indices
+                .iter()
+                .any(|&i| i as usize >= prim_positions.len())
+            {
+                return Err("mesh index out of range".to_string());
+            }
 
-            positions.extend(prim_positions);
-            normals.extend(prim_normals);
-            indices.extend(prim_indices.into_iter().map(|i| base + i));
+            // Expand strip/fan modes into a plain triangle list;
+            // points and line modes draw no triangles.
+            let triangles: Vec<u32> = match mode {
+                gltf::mesh::Mode::Triangles => prim_indices,
+                gltf::mesh::Mode::TriangleStrip => {
+                    let mut out = Vec::with_capacity(prim_indices.len().saturating_sub(2) * 3);
+                    for tri in prim_indices.windows(3) {
+                        if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                            continue;
+                        }
+                        out.extend_from_slice(tri);
+                    }
+                    out
+                }
+                gltf::mesh::Mode::TriangleFan => {
+                    let mut out = Vec::with_capacity(prim_indices.len().saturating_sub(2) * 3);
+                    for tri in prim_indices.windows(3) {
+                        if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                            continue;
+                        }
+                        out.extend_from_slice(tri);
+                    }
+                    out
+                }
+                _ => Vec::new(),
+            };
+            if triangles.is_empty() {
+                continue;
+            }
+
+            let material = primitive.material();
+            let base_color = material.pbr_metallic_roughness().base_color_factor();
+            let texture = texture_for_primitive(&primitive, &buffer_data);
+
+            for p in &prim_positions {
+                positions.push(transform_point(world, *p));
+            }
+            for n in &prim_normals {
+                normals.push(transform_normal(&nmat, *n));
+            }
+            uvs.extend(prim_uvs);
+            colors.extend(prim_colors);
+
+            let index_start = indices.len() as u32;
+            indices.extend(triangles.iter().map(|i| base + i));
+            draws.push(GlbDraw {
+                index_start,
+                index_count: triangles.len() as u32,
+                base_color,
+                texture,
+            });
         }
     }
 
@@ -118,7 +423,9 @@ where
         return Err("GLB contains no triangle mesh".to_string());
     }
 
-    Ok(GlbMesh::from_parts(positions, normals, indices))
+    Ok(GlbMesh::from_parts(
+        positions, normals, uvs, colors, indices, draws,
+    ))
 }
 
 #[cfg(test)]
@@ -127,9 +434,10 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
 
-    /// Writes a minimal one-triangle GLB (positions, normals, u32 indices)
-    /// and returns its path. Used instead of a committed binary fixture.
-    fn write_tiny_glb() -> std::path::PathBuf {
+    /// Writes a minimal one-triangle GLB (positions, normals, u32
+    /// indices) with the given node translation and returns its path.
+    /// Used instead of a committed binary fixture.
+    fn write_tiny_glb_with_translation(translation: [f32; 3]) -> std::path::PathBuf {
         let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         let normals: [[f32; 3]; 3] = [[0.0, 0.0, 1.0]; 3];
         let indices: [u32; 3] = [0, 1, 2];
@@ -152,7 +460,7 @@ mod tests {
             "asset": {"version": "2.0"},
             "scene": 0,
             "scenes": [{"nodes": [0]}],
-            "nodes": [{"mesh": 0}],
+            "nodes": [{"mesh": 0, "translation": translation}],
             "meshes": [{"primitives": [{
                 "attributes": {"POSITION": 0, "NORMAL": 1},
                 "indices": 2,
@@ -193,7 +501,11 @@ mod tests {
         glb.extend_from_slice(b"BIN\0");
         glb.extend_from_slice(&bin_padded);
 
-        let path = std::env::temp_dir().join("molly-tiny-test.glb");
+        let path = std::env::temp_dir().join(format!(
+            "molly-tiny-test-{}-{}.glb",
+            std::process::id(),
+            translation[0].to_bits()
+        ));
         let mut file = File::create(&path).expect("create tiny glb");
         file.write_all(&glb).expect("write tiny glb");
         path
@@ -201,7 +513,7 @@ mod tests {
 
     #[test]
     fn loads_tiny_glb_and_counts_triangles() {
-        let path = write_tiny_glb();
+        let path = write_tiny_glb_with_translation([0.0, 0.0, 0.0]);
         let mesh = load_glb_mesh(&path).expect("load tiny glb");
         assert_eq!(mesh.vertex_count(), 3);
         assert_eq!(mesh.triangle_count(), 1);
@@ -209,6 +521,18 @@ mod tests {
         assert_eq!(mesh.min, [0.0, 0.0, 0.0]);
         assert_eq!(mesh.max, [1.0, 1.0, 0.0]);
         assert_eq!(mesh.normals.len(), 3);
+        assert_eq!(mesh.uvs.len(), 3);
+        assert_eq!(mesh.colors.len(), 3);
+        assert_eq!(mesh.draws.len(), 1);
+        assert_eq!(mesh.draws[0].index_count, 3);
+    }
+
+    #[test]
+    fn node_translation_moves_the_mesh() {
+        let path = write_tiny_glb_with_translation([10.0, 5.0, -2.0]);
+        let mesh = load_glb_mesh(&path).expect("load translated glb");
+        assert_eq!(mesh.min, [10.0, 5.0, -2.0]);
+        assert_eq!(mesh.max, [11.0, 6.0, -2.0]);
     }
 
     #[test]

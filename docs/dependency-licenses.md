@@ -9,7 +9,8 @@ closed-source release stays possible.
 Direct dependencies:
 
 - Rust: `tauri`, `tauri-plugin-dialog`, `tauri-build`, `serde`,
-  `serde_json`, `tokio`, `async-trait`, `gltf`, `wgpu`, `png`, `base64`,
+  `serde_json`, `tokio`, `async-trait`, `gltf`, `image` (png/jpeg only,
+  for review-renderer textures), `wgpu`, `png`, `base64`,
   `bytemuck`, `rusqlite` (bundled SQLite), `keyring` (with the
   `windows-native` feature), `sha2`, `uuid`, `reqwest` (rustls only,
   no native TLS), plus `windows-sys` on Windows and `pollster`,

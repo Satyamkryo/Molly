@@ -2436,6 +2436,7 @@ dependencies = [
  "bytemuck",
  "futures-util",
  "gltf",
+ "image",
  "keyring",
  "png 0.17.16",
  "pollster",

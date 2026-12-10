@@ -35,7 +35,7 @@ export interface Region {
 export type DeliveryKind =
   | { kind: "progress"; stage: string; percent?: number }
   | { kind: "jobStarted"; stage: string }
-  | { kind: "completed"; versionId?: string; opensPodium: boolean }
+  | { kind: "completed"; versionId?: string; opensPodium: boolean; message?: string }
   | { kind: "error"; message: string }
   | { kind: "cardStarted"; stage: string; percent?: number }
   | { kind: "cardMoved"; versionId?: string }
@@ -75,6 +75,8 @@ export type ChatItem =
       done: boolean;
       error: string | null;
       versionId: string | null;
+      /** Plain final wording (what matched/mismatched), when done. */
+      message: string | null;
     }
   | { type: "notice"; id: string; text: string; settingsAction: boolean };
 
@@ -216,6 +218,7 @@ function applyDelivery(
             done: false,
             error: null,
             versionId: null,
+            message: null,
           },
         ],
       };
@@ -228,6 +231,7 @@ function applyDelivery(
               done: true,
               stage: "Your model is ready",
               versionId: kind.versionId ?? item.versionId,
+              message: kind.message ?? item.message,
             }
           : item,
       );
