@@ -53,8 +53,7 @@ pub fn inspect_glb_bytes(bytes: &[u8]) -> Result<AssetTraits, String> {
         ..Default::default()
     };
 
-    let parsed = gltf::Gltf::from_slice(bytes)
-        .map_err(|e| format!("invalid GLB document: {e}"))?;
+    let parsed = gltf::Gltf::from_slice(bytes).map_err(|e| format!("invalid GLB document: {e}"))?;
     let document = &parsed.document;
 
     traits.has_texture = document.textures().next().is_some()
@@ -65,15 +64,14 @@ pub fn inspect_glb_bytes(bytes: &[u8]) -> Result<AssetTraits, String> {
         });
 
     traits.has_uv = document.meshes().any(|mesh| {
-        mesh.primitives()
-            .any(|p| {
-                p.attributes()
-                    .any(|(semantic, _)| semantic == gltf::Semantic::TexCoords(0))
-            })
+        mesh.primitives().any(|p| {
+            p.attributes()
+                .any(|(semantic, _)| semantic == gltf::Semantic::TexCoords(0))
+        })
     });
 
-    traits.has_rig_or_skin = document.skins().next().is_some()
-        || document.nodes().any(|node| node.skin().is_some());
+    traits.has_rig_or_skin =
+        document.skins().next().is_some() || document.nodes().any(|node| node.skin().is_some());
 
     let mut names: Vec<String> = Vec::new();
     let mut push_name = |name: Option<&str>| {
@@ -98,8 +96,8 @@ pub fn inspect_glb_bytes(bytes: &[u8]) -> Result<AssetTraits, String> {
 
 /// Computes traits for a GLB file on disk.
 pub fn inspect_glb_file(path: &Path) -> Result<AssetTraits, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
     inspect_glb_bytes(&bytes)
 }
 
@@ -115,7 +113,7 @@ mod tests {
         let uvs: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
         let indices: [u32; 3] = [0, 1, 2];
         let mut bin: Vec<u8> = Vec::new();
-        for v in positions.iter().chain(std::iter::repeat(&[0.0f32; 3]).take(0)) {
+        for v in &positions {
             for x in v {
                 bin.extend_from_slice(&x.to_le_bytes());
             }
@@ -157,7 +155,7 @@ mod tests {
         .expect("serialize flagged glb json");
         bin.extend_from_slice(&[0u8; 4]);
         let mut json_bytes = json.into_bytes();
-        while json_bytes.len() % 4 != 0 {
+        while !json_bytes.len().is_multiple_of(4) {
             json_bytes.push(b' ');
         }
         let total = 12 + 8 + json_bytes.len() + 8 + bin.len();

@@ -10,7 +10,9 @@ Direct dependencies:
 
 - Rust: `tauri`, `tauri-plugin-dialog`, `tauri-build`, `serde`,
   `serde_json`, `tokio`, `async-trait`, `gltf`, `wgpu`, `png`, `base64`,
-  `bytemuck`, plus `windows-sys` on Windows and `pollster` for tests.
+  `bytemuck`, `rusqlite` (bundled SQLite), `keyring` (with the
+  `windows-native` feature), `sha2`, `uuid`, plus `windows-sys` on
+  Windows and `pollster` for tests.
 - npm: `react`, `react-dom`, `three`, `@react-three/fiber`,
   `@react-three/drei`, `@tauri-apps/api`, `@tauri-apps/plugin-dialog`;
   dev: `vite`, `@vitejs/plugin-react`, `typescript`, `@types/three`,
@@ -35,11 +37,12 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 - Packages with no licence metadata at all:
   - webgl-constants 1.1.1
 
-## Rust crates (498)
+## Rust crates (526)
 
 | Package | Version | License |
 |---|---|---|
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
+| ahash | 0.8.17 | MIT OR Apache-2.0 |
 | aho-corasick | 1.1.5 | Unlicense OR MIT |
 | alloc-no-stdlib | 3.0.0 | BSD-3-Clause |
 | alloc-stdlib | 0.3.0 | BSD-3-Clause |
@@ -64,6 +67,7 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | bitflags | 1.3.2 | MIT/Apache-2.0 |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 |
 | block | 0.1.6 | MIT |
+| block-buffer | 0.10.4 | MIT OR Apache-2.0 |
 | block-buffer | 0.12.2 | MIT OR Apache-2.0 |
 | block2 | 0.6.2 | MIT |
 | brotli | 9.1.5 | BSD-3-Clause AND MIT |
@@ -99,10 +103,12 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | core-graphics | 0.25.0 | MIT OR Apache-2.0 |
 | core-graphics-types | 0.1.3 | MIT OR Apache-2.0 |
 | core-graphics-types | 0.2.0 | MIT OR Apache-2.0 |
+| cpufeatures | 0.2.17 | MIT OR Apache-2.0 |
 | cpufeatures | 0.3.2 | MIT OR Apache-2.0 |
 | crc32fast | 1.5.6 | MIT OR Apache-2.0 |
 | crossbeam-channel | 0.5.17 | MIT OR Apache-2.0 |
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 |
+| crypto-common | 0.1.7 | MIT OR Apache-2.0 |
 | crypto-common | 0.2.2 | MIT OR Apache-2.0 |
 | cssparser | 0.38.0 | MPL-2.0 |
 | cssparser-macros | 0.7.1 | MPL-2.0 |
@@ -114,6 +120,7 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | deranged | 0.5.9 | MIT OR Apache-2.0 |
 | derive_more | 2.1.1 | MIT |
 | derive_more-impl | 2.1.1 | MIT |
+| digest | 0.10.7 | MIT OR Apache-2.0 |
 | digest | 0.11.3 | MIT OR Apache-2.0 |
 | dirs | 7.0.0 | MIT OR Apache-2.0 |
 | dirs-sys | 0.5.0 | MIT OR Apache-2.0 |
@@ -134,6 +141,8 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | erased-serde | 0.4.11 | MIT OR Apache-2.0 |
 | event-listener | 5.4.2 | Apache-2.0 OR MIT |
 | event-listener-strategy | 0.5.4 | Apache-2.0 OR MIT |
+| fallible-iterator | 0.3.0 | MIT/Apache-2.0 |
+| fallible-streaming-iterator | 0.1.9 | MIT/Apache-2.0 |
 | fastrand | 2.5.0 | Apache-2.0 OR MIT |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 |
 | field-offset | 0.3.6 | MIT OR Apache-2.0 |
@@ -161,6 +170,7 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | gdkwayland-sys | 0.19.0 | MIT |
 | gdkx11 | 0.19.0 | MIT |
 | gdkx11-sys | 0.19.0 | MIT |
+| generic-array | 0.14.7 | MIT |
 | getrandom | 0.3.4 | MIT OR Apache-2.0 |
 | getrandom | 0.4.4 | MIT OR Apache-2.0 |
 | gio | 0.22.11 | MIT |
@@ -185,8 +195,10 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | gtk-sys | 0.19.0 | MIT |
 | gtk3-macros | 0.19.0 | MIT |
 | hashbrown | 0.12.3 | MIT OR Apache-2.0 |
+| hashbrown | 0.14.5 | MIT OR Apache-2.0 |
 | hashbrown | 0.15.5 | MIT OR Apache-2.0 |
 | hashbrown | 0.17.2 | MIT OR Apache-2.0 |
+| hashlink | 0.9.1 | MIT OR Apache-2.0 |
 | heck | 0.5.0 | MIT OR Apache-2.0 |
 | hex | 0.4.3 | MIT OR Apache-2.0 |
 | hexf-parse | 0.2.1 | CC0-1.0 |
@@ -239,6 +251,7 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | json-patch | 5.0.0 | MIT/Apache-2.0 |
 | jsonptr | 0.8.2 | MIT OR Apache-2.0 |
 | keyboard-types | 0.8.3 | MIT OR Apache-2.0 |
+| keyring | 3.6.3 | MIT OR Apache-2.0 |
 | khronos-egl | 6.0.0 | MIT/Apache-2.0 |
 | khronos_api | 3.1.0 | Apache-2.0 |
 | lazy_static | 1.5.1 | MIT OR Apache-2.0 |
@@ -249,6 +262,7 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | libloading | 0.8.9 | ISC |
 | libloading | 0.9.1 | ISC |
 | libredox | 0.1.25 | MIT |
+| libsqlite3-sys | 0.30.1 | MIT |
 | link-section | 0.19.4 | Apache-2.0 OR MIT |
 | litemap | 0.8.3 | Unicode-3.0 |
 | litrs | 1.1.0 | MIT OR Apache-2.0 |
@@ -342,6 +356,7 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | renderdoc-sys | 1.1.0 | MIT OR Apache-2.0 |
 | reqwest | 0.13.5 | MIT OR Apache-2.0 |
 | rfd | 0.18.0 | MIT |
+| rusqlite | 0.32.1 | MIT |
 | rustc-hash | 1.1.0 | Apache-2.0/MIT |
 | rustc-hash | 2.1.4 | Apache-2.0 OR MIT |
 | rustc_version | 0.4.1 | MIT OR Apache-2.0 |
@@ -367,6 +382,7 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | serialize-to-javascript | 0.1.2 | MIT OR Apache-2.0 |
 | serialize-to-javascript-impl | 0.1.2 | MIT OR Apache-2.0 |
 | servo_arc | 0.5.0 | MIT OR Apache-2.0 |
+| sha2 | 0.10.9 | MIT OR Apache-2.0 |
 | sha2 | 0.11.3 | MIT OR Apache-2.0 |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
 | simd-adler32 | 0.3.10 | MIT |
@@ -447,6 +463,7 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | utf8_iter | 1.1.0 | Apache-2.0 OR MIT |
 | utf_types | 1.0.0 | Apache-2.0 OR MIT |
 | uuid | 1.29.3 | Apache-2.0 OR MIT |
+| vcpkg | 0.2.15 | MIT/Apache-2.0 |
 | version-compare | 0.2.1 | MIT |
 | version_check | 0.9.5 | MIT/Apache-2.0 |
 | vswhom | 0.1.0 | MIT |
@@ -498,26 +515,36 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | windows-sys | 0.101.0 | MIT OR Apache-2.0 |
 | windows-sys | 0.45.0 | MIT OR Apache-2.0 |
 | windows-sys | 0.59.0 | MIT OR Apache-2.0 |
+| windows-sys | 0.60.2 | MIT OR Apache-2.0 |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 |
 | windows-targets | 0.42.2 | MIT OR Apache-2.0 |
 | windows-targets | 0.52.6 | MIT OR Apache-2.0 |
+| windows-targets | 0.53.5 | MIT OR Apache-2.0 |
 | windows-threading | 0.2.1 | MIT OR Apache-2.0 |
 | windows-version | 0.1.7 | MIT OR Apache-2.0 |
 | windows_aarch64_gnullvm | 0.42.2 | MIT OR Apache-2.0 |
 | windows_aarch64_gnullvm | 0.52.6 | MIT OR Apache-2.0 |
+| windows_aarch64_gnullvm | 0.53.1 | MIT OR Apache-2.0 |
 | windows_aarch64_msvc | 0.42.2 | MIT OR Apache-2.0 |
 | windows_aarch64_msvc | 0.52.6 | MIT OR Apache-2.0 |
+| windows_aarch64_msvc | 0.53.1 | MIT OR Apache-2.0 |
 | windows_i686_gnu | 0.42.2 | MIT OR Apache-2.0 |
 | windows_i686_gnu | 0.52.6 | MIT OR Apache-2.0 |
+| windows_i686_gnu | 0.53.1 | MIT OR Apache-2.0 |
 | windows_i686_gnullvm | 0.52.6 | MIT OR Apache-2.0 |
+| windows_i686_gnullvm | 0.53.1 | MIT OR Apache-2.0 |
 | windows_i686_msvc | 0.42.2 | MIT OR Apache-2.0 |
 | windows_i686_msvc | 0.52.6 | MIT OR Apache-2.0 |
+| windows_i686_msvc | 0.53.1 | MIT OR Apache-2.0 |
 | windows_x86_64_gnu | 0.42.2 | MIT OR Apache-2.0 |
 | windows_x86_64_gnu | 0.52.6 | MIT OR Apache-2.0 |
+| windows_x86_64_gnu | 0.53.1 | MIT OR Apache-2.0 |
 | windows_x86_64_gnullvm | 0.42.2 | MIT OR Apache-2.0 |
 | windows_x86_64_gnullvm | 0.52.6 | MIT OR Apache-2.0 |
+| windows_x86_64_gnullvm | 0.53.1 | MIT OR Apache-2.0 |
 | windows_x86_64_msvc | 0.42.2 | MIT OR Apache-2.0 |
 | windows_x86_64_msvc | 0.52.6 | MIT OR Apache-2.0 |
+| windows_x86_64_msvc | 0.53.1 | MIT OR Apache-2.0 |
 | winnow | 1.0.5 | MIT |
 | winreg | 0.56.0 | MIT |
 | wit-bindgen | 0.57.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
@@ -528,8 +555,11 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | xml-rs | 0.8.29 | MIT |
 | yoke | 0.8.4 | Unicode-3.0 |
 | yoke-derive | 0.8.4 | Unicode-3.0 |
+| zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
+| zerocopy-derive | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | zerofrom | 0.1.8 | Unicode-3.0 |
 | zerofrom-derive | 0.1.8 | Unicode-3.0 |
+| zeroize | 1.9.2 | Apache-2.0 OR MIT |
 | zerotrie | 0.2.5 | Unicode-3.0 |
 | zerovec | 0.11.9 | Unicode-3.0 |
 | zerovec-derive | 0.11.7 | Unicode-3.0 |

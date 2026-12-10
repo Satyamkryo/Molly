@@ -1,4 +1,4 @@
-/* Milestone 0 spike styles. Colors, spacing and radii only via design tokens.
+/* Milestone 1 styles. Colors, spacing and radii only via design tokens.
    No borders or rules anywhere (see AGENTS.md). */
 
 * {
@@ -146,6 +146,100 @@ button.primary {
 button.primary:hover:not(:disabled) {
   background: var(--accent);
   opacity: 0.88;
+}
+
+/* Workspace, generate and asset list */
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.field label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.field textarea,
+.field input,
+.field select {
+  width: 100%;
+  background: var(--surface);
+  color: var(--ink);
+  border: none;
+  outline: none;
+  border-radius: var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.row {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.assets {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding-right: var(--space-2);
+}
+
+.asset-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
+}
+
+.asset-name {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.version-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.version-meta {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.version-label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.version-meta .subtitle {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.version-actions {
+  display: flex;
+  gap: var(--space-2);
+  flex-shrink: 0;
 }
 
 /* Viewer column */

@@ -67,12 +67,14 @@ fn choose_and_create(
             format!("{stem}-{attempt}.{ext}")
         };
         let candidate = dest_dir.join(&file_name);
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
             Ok(file) => return Ok((candidate, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(format!("could not create {}: {e}", candidate.display()))
-            }
+            Err(e) => return Err(format!("could not create {}: {e}", candidate.display())),
         }
     }
     Err(format!(
@@ -262,16 +264,16 @@ mod tests {
         .expect("generate");
         let version = outcome.version.expect("version");
 
-        let first = export_version(&store, &version.id, Some(downloads.clone()))
-            .expect("first export");
+        let first =
+            export_version(&store, &version.id, Some(downloads.clone())).expect("first export");
         let first_path = PathBuf::from(&first.path);
         assert!(first_path.exists());
         let first_bytes = std::fs::read(&first_path).expect("read first");
         assert_eq!(hash_bytes(&first_bytes), version.blob_hash);
 
         // The second export picks a suffixed name instead of overwriting.
-        let second = export_version(&store, &version.id, Some(downloads.clone()))
-            .expect("second export");
+        let second =
+            export_version(&store, &version.id, Some(downloads.clone())).expect("second export");
         let second_path = PathBuf::from(&second.path);
         assert_ne!(first_path, second_path);
         assert_eq!(std::fs::read(&first_path).expect("reread"), first_bytes);

@@ -202,7 +202,9 @@ impl JobEngine {
             .store
             .get_job(job_id)
             .map_err(|e| JobError::Store(e.to_string()))?;
-        row.as_ref().map(Job::from).ok_or_else(|| JobError::NotFound(job_id.to_string()))
+        row.as_ref()
+            .map(Job::from)
+            .ok_or_else(|| JobError::NotFound(job_id.to_string()))
     }
 
     fn save(&self, job: &Job) -> Result<()> {
@@ -495,7 +497,10 @@ mod tests {
         let job = engine
             .submit(&workspace_id, "generate", "{}", None)
             .expect("submit");
-        let claim = engine.claim(&job.id, 5_000).expect("claim").expect("claimed");
+        let claim = engine
+            .claim(&job.id, 5_000)
+            .expect("claim")
+            .expect("claimed");
         assert_eq!(claim.job.attempt, 1);
 
         clock.advance_ms(5_001);
@@ -519,7 +524,10 @@ mod tests {
         let job = engine
             .submit(&workspace_id, "generate", "{}", None)
             .expect("submit");
-        let first = engine.claim(&job.id, 60_000).expect("claim").expect("claimed");
+        let first = engine
+            .claim(&job.id, 60_000)
+            .expect("claim")
+            .expect("claimed");
         engine.cancel(&job.id).expect("cancel");
 
         let stale = engine.complete(&job.id, &first.lease_token, Some("v-late"));
@@ -533,7 +541,9 @@ mod tests {
             .submit(&workspace_id, "generate", "{}", None)
             .expect("submit 2");
         let claim_a = engine.claim(&job2.id, 60_000).expect("claim").expect("a");
-        engine.fail(&job2.id, &claim_a.lease_token, "boom", false).expect("fail");
+        engine
+            .fail(&job2.id, &claim_a.lease_token, "boom", false)
+            .expect("fail");
         let superseded = engine.complete(&job2.id, &claim_a.lease_token, Some("v"));
         assert!(matches!(superseded, Err(JobError::StaleToken(_))));
         let _ = std::fs::remove_dir_all(&root);
@@ -558,7 +568,10 @@ mod tests {
         let local = engine
             .submit(&workspace_id, "generate", "{}", None)
             .expect("submit local");
-        engine.claim(&local.id, 60_000).expect("claim").expect("claimed");
+        engine
+            .claim(&local.id, 60_000)
+            .expect("claim")
+            .expect("claimed");
 
         let recovered = engine.recover_on_startup().expect("recover");
         assert_eq!(recovered.len(), 2);
@@ -575,10 +588,7 @@ mod tests {
         // Explicit resolution requeues it.
         let resolved = engine.resolve_recovery(&unknown.id, true).expect("resolve");
         assert_eq!(resolved.status, JobStatus::Pending);
-        assert!(engine
-            .claim(&unknown.id, 60_000)
-            .expect("claim")
-            .is_some());
+        assert!(engine.claim(&unknown.id, 60_000).expect("claim").is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -593,7 +603,10 @@ mod tests {
         let job = engine
             .submit(&workspace_id, "generate", "{}", None)
             .expect("submit");
-        let claim = engine.claim(&job.id, 60_000).expect("claim").expect("claimed");
+        let claim = engine
+            .claim(&job.id, 60_000)
+            .expect("claim")
+            .expect("claimed");
         let failed = engine
             .fail(&job.id, &claim.lease_token, "temporary", true)
             .expect("fail retryable");
@@ -605,7 +618,10 @@ mod tests {
         clock.advance_ms(999);
         assert!(engine.claim(&job.id, 60_000).expect("claim").is_none());
         clock.advance_ms(1);
-        let retry = engine.claim(&job.id, 60_000).expect("claim").expect("retry claimed");
+        let retry = engine
+            .claim(&job.id, 60_000)
+            .expect("claim")
+            .expect("retry claimed");
         assert_eq!(retry.job.attempt, 2);
 
         // Exhausting attempts fails terminally.
@@ -614,7 +630,10 @@ mod tests {
             .expect("fail 2");
         assert_eq!(failed2.status, JobStatus::Pending);
         clock.advance_ms(2_000);
-        let third = engine.claim(&job.id, 60_000).expect("claim").expect("third");
+        let third = engine
+            .claim(&job.id, 60_000)
+            .expect("claim")
+            .expect("third");
         let failed3 = engine
             .fail(&job.id, &third.lease_token, "again", true)
             .expect("fail 3");
@@ -628,17 +647,26 @@ mod tests {
         let job = engine
             .submit(&workspace_id, "generate", "{}", None)
             .expect("submit");
-        let claim = engine.claim(&job.id, 1_000).expect("claim").expect("claimed");
+        let claim = engine
+            .claim(&job.id, 1_000)
+            .expect("claim")
+            .expect("claimed");
         clock.advance_ms(500);
         assert!(engine.heartbeat(&job.id, &claim.lease_token, 1_000));
         clock.advance_ms(600); // inside the extended lease
         let done = engine.complete(&job.id, &claim.lease_token, Some("v1"));
-        assert!(done.is_ok(), "heartbeat-extended lease must accept the result");
+        assert!(
+            done.is_ok(),
+            "heartbeat-extended lease must accept the result"
+        );
 
         let job2 = engine
             .submit(&workspace_id, "generate", "{}", None)
             .expect("submit 2");
-        engine.claim(&job2.id, 1_000).expect("claim").expect("claimed");
+        engine
+            .claim(&job2.id, 1_000)
+            .expect("claim")
+            .expect("claimed");
         clock.advance_ms(2_000);
         let reaped = engine.reap_expired_leases().expect("reap");
         assert_eq!(reaped.len(), 1);

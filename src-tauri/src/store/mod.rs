@@ -35,7 +35,10 @@ use crate::inspector::AssetTraits;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("migrations/0001_initial.sql")),
-    (2, include_str!("migrations/0002_indexes_and_immutability.sql")),
+    (
+        2,
+        include_str!("migrations/0002_indexes_and_immutability.sql"),
+    ),
 ];
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -423,10 +426,7 @@ impl Store {
             .map_err(StoreError::from)
     }
 
-    pub fn list_assets_with_versions(
-        &self,
-        workspace_id: &str,
-    ) -> Result<Vec<AssetWithVersions>> {
+    pub fn list_assets_with_versions(&self, workspace_id: &str) -> Result<Vec<AssetWithVersions>> {
         let mut out = Vec::new();
         for asset in self.list_assets(workspace_id)? {
             let versions = self.list_versions(&asset.id)?;
@@ -479,14 +479,14 @@ impl Store {
     pub fn create_version(&self, new_version: NewVersion) -> Result<AssetVersion> {
         // The writer returns the row with the assigned version number;
         // the path is filled in below the same way reads fill it.
-        self.send(move |reply| Request::CreateVersion {
-            new_version,
-            reply,
-        })
-        .map(|mut version| {
-            version.path = self.blob_path(&version.blob_hash).to_string_lossy().into_owned();
-            version
-        })
+        self.send(move |reply| Request::CreateVersion { new_version, reply })
+            .map(|mut version| {
+                version.path = self
+                    .blob_path(&version.blob_hash)
+                    .to_string_lossy()
+                    .into_owned();
+                version
+            })
     }
 
     // -- Blobs ----------------------------------------------------------
@@ -836,10 +836,7 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                     .map_err(StoreError::from);
                 let _ = reply.send(result);
             }
-            Request::CreateVersion {
-                new_version,
-                reply,
-            } => {
+            Request::CreateVersion { new_version, reply } => {
                 let result = create_version_in_writer(&conn, &new_version);
                 let _ = reply.send(result);
             }
@@ -1057,7 +1054,10 @@ mod tests {
         assert_eq!(v2.parent_version_id.as_deref(), Some(v1.id.as_str()));
 
         // The first version still points at its original bytes.
-        let still = store.get_version(&v1.id).expect("get v1").expect("v1 exists");
+        let still = store
+            .get_version(&v1.id)
+            .expect("get v1")
+            .expect("v1 exists");
         assert_eq!(still.blob_hash, hash1);
         assert_eq!(store.read_blob(&hash1).expect("read"), b"first-bytes");
 
@@ -1105,7 +1105,9 @@ mod tests {
                 let asset = store
                     .create_asset(&workspace.id, "Box")
                     .expect("create asset");
-                let hash = store.store_blob(format!("bytes-{i}").as_bytes()).expect("blob");
+                let hash = store
+                    .store_blob(format!("bytes-{i}").as_bytes())
+                    .expect("blob");
                 store
                     .create_version(new_version(&asset.id, &workspace.id, &hash, 7))
                     .expect("create version");

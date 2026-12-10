@@ -22,19 +22,13 @@ pub fn downloads_folder() -> Result<PathBuf, String> {
 #[cfg(windows)]
 fn windows_downloads_folder() -> Result<PathBuf, String> {
     use std::ptr;
+    use windows_sys::core::PWSTR;
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath};
-    use windows_sys::core::PWSTR;
 
     let mut path_ptr: PWSTR = ptr::null_mut();
-    let hr = unsafe {
-        SHGetKnownFolderPath(
-            &FOLDERID_Downloads,
-            0,
-            ptr::null_mut(),
-            &mut path_ptr,
-        )
-    };
+    let hr =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, 0, ptr::null_mut(), &mut path_ptr) };
     if hr < 0 {
         return Err(format!(
             "could not locate the Downloads folder (HRESULT {hr:#010x})"

@@ -24,7 +24,7 @@ Read before building. If code and docs disagree, stop and flag it; do not guess.
 - Tauri 2 app, Rust core (jobs, store, tools, agents, offscreen renderer), React + TypeScript UI.
 - Viewer: three.js through react-three-fiber.
 - Windows first. Keep platform-specific code behind a `platform` module.
-- Repo layout (Milestone 0): `src/` React UI (`src/design-system/` holds copies of the generated tokens — refresh from `design/design-system/` when they change; `src/agents/` chat client, `src/viewer/` three.js viewer), `src-tauri/` Rust core (`src/lib.rs` commands, `src/agents/chat_stream`, `src/render/glb` + `src/render/offscreen`, `src/platform/`), `scripts/` helpers, `docs/` reports and licence inventory, `generated/` git-ignored big test fixtures. Specs stay in `doc/`.
+- Repo layout: `src/` React UI (`src/design-system/` holds copies of the generated tokens — refresh from `design/design-system/` when they change; `src/agents/` chat client, `src/viewer/` three.js viewer), `src-tauri/` Rust core (`src/lib.rs` commands, `src/clock` time seam, `src/store/` SQLite + blob store with numbered `migrations/`, `src/secrets.rs` credential store, `src/jobs/` durable job engine with leases, `src/tools/` registry + generate/export tools, `src/inspector/` GLB traits, `src/agents/chat_stream`, `src/render/glb` + `src/render/offscreen`, `src/platform/` incl. `downloads`), `scripts/` helpers, `docs/` reports and licence inventory, `generated/` git-ignored big test fixtures. Specs stay in `doc/`. Local data lives under `%USERPROFILE%\.molly` (override with `MOLLY_HOME`); exports default to the Downloads known folder (override with `MOLLY_EXPORT_DIR`).
 
 ## Commands
 
@@ -37,7 +37,9 @@ Milestone 0 sets these (Rust may need `%USERPROFILE%\.cargo\bin` added to PATH; 
 - Frontend build (typecheck + Vite): `npm run build`
 - Typecheck / lint (lint is currently the strict TypeScript check): `npm run typecheck`, `npm run lint`
 - Rust tests: `cargo test --manifest-path src-tauri/Cargo.toml`
-- Format Rust: `cargo fmt --manifest-path src-tauri/Cargo.toml`
+- Rust lint: `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`
+- Real Credential Manager smoke test (ignored by default, cleans up after itself): `cargo test --manifest-path src-tauri/Cargo.toml secrets:: -- --ignored`
+- Format Rust: `cargo fmt --manifest-path src-tauri/Cargo.toml` (check with `-- --check`)
 - Regenerate the 1M+ triangle test GLB: `py scripts/generate_test_glb.py`
 - Regenerate app icons: `py scripts/generate_icons.py`
 - Regenerate the licence inventory: `py scripts/list_licenses.py` (see `docs/dependency-licenses.md`)

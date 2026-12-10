@@ -294,21 +294,28 @@ async fn run_generate(
     let engine = state.engine.clone();
     let registry = state.registry.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        tools::run_generate(&store, &engine, &registry, &workspace_id, &prompt, name.as_deref())
-            .map(|outcome| -> std::result::Result<GenerateOutcome, String> {
-                let asset = outcome
-                    .asset
-                    .ok_or_else(|| "generate did not report its asset".to_string())?;
-                let version = outcome
-                    .version
-                    .ok_or_else(|| "generate did not produce a new version".to_string())?;
-                Ok(GenerateOutcome {
-                    job: JobDto::from(&outcome.job),
-                    asset,
-                    version,
-                })
+        tools::run_generate(
+            &store,
+            &engine,
+            &registry,
+            &workspace_id,
+            &prompt,
+            name.as_deref(),
+        )
+        .map(|outcome| -> std::result::Result<GenerateOutcome, String> {
+            let asset = outcome
+                .asset
+                .ok_or_else(|| "generate did not report its asset".to_string())?;
+            let version = outcome
+                .version
+                .ok_or_else(|| "generate did not produce a new version".to_string())?;
+            Ok(GenerateOutcome {
+                job: JobDto::from(&outcome.job),
+                asset,
+                version,
             })
-            .map_err(|e| e.to_string())?
+        })
+        .map_err(|e| e.to_string())?
     })
     .await
     .map_err(|e| e.to_string())?
@@ -419,8 +426,7 @@ mod tests {
     #[test]
     fn acceptance_workspace_generate_reopen_export() {
         let root = std::env::temp_dir().join(format!("molly-m1-acc-{}", uuid::Uuid::new_v4()));
-        let downloads =
-            std::env::temp_dir().join(format!("molly-m1-dl-{}", uuid::Uuid::new_v4()));
+        let downloads = std::env::temp_dir().join(format!("molly-m1-dl-{}", uuid::Uuid::new_v4()));
 
         let (workspace_id, version_id, blob_hash) = {
             let store = Store::open(root.clone()).expect("open store");
@@ -441,7 +447,11 @@ mod tests {
             .expect("run generate");
             let version = outcome.version.expect("generated version");
             assert_eq!(outcome.job.status.as_str(), "succeeded");
-            (workspace.id.clone(), version.id.clone(), version.blob_hash.clone())
+            (
+                workspace.id.clone(),
+                version.id.clone(),
+                version.blob_hash.clone(),
+            )
             // store, engine and registry drop here: the store closes.
         };
 

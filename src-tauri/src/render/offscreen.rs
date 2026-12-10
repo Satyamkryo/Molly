@@ -488,7 +488,9 @@ mod tests {
                 // The shaded triangle is mid-grey, clearly brighter than
                 // the near-black clear colour.
                 let bright = pixels
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .filter(|px| px[0] > 60 && px[1] > 60 && px[2] > 60)
                     .count();
                 assert!(

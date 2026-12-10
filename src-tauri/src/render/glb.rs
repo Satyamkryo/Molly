@@ -88,7 +88,7 @@ where
 
     for mesh in document.meshes() {
         for primitive in mesh.primitives() {
-            let reader = primitive.reader(|buffer| buffer_data(buffer));
+            let reader = primitive.reader(&buffer_data);
             let prim_positions: Vec<[f32; 3]> = reader
                 .read_positions()
                 .ok_or_else(|| "mesh primitive without POSITION accessor".to_string())?
@@ -175,11 +175,11 @@ mod tests {
 
         let mut glb: Vec<u8> = Vec::new();
         let mut json_padded = json.into_bytes();
-        while json_padded.len() % 4 != 0 {
+        while !json_padded.len().is_multiple_of(4) {
             json_padded.push(b' ');
         }
         let mut bin_padded = bin;
-        while bin_padded.len() % 4 != 0 {
+        while !bin_padded.len().is_multiple_of(4) {
             bin_padded.push(0);
         }
         let total_len = 12 + 8 + json_padded.len() + 8 + bin_padded.len();

@@ -96,7 +96,9 @@ Direct dependencies:
 
 - Rust: `tauri`, `tauri-plugin-dialog`, `tauri-build`, `serde`,
   `serde_json`, `tokio`, `async-trait`, `gltf`, `wgpu`, `png`, `base64`,
-  `bytemuck`, plus `windows-sys` on Windows and `pollster` for tests.
+  `bytemuck`, `rusqlite` (bundled SQLite), `keyring` (with the
+  `windows-native` feature), `sha2`, `uuid`, plus `windows-sys` on
+  Windows and `pollster` for tests.
 - npm: `react`, `react-dom`, `three`, `@react-three/fiber`,
   `@react-three/drei`, `@tauri-apps/api`, `@tauri-apps/plugin-dialog`;
   dev: `vite`, `@vitejs/plugin-react`, `typescript`, `@types/three`,

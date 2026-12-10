@@ -468,7 +468,10 @@ mod tests {
         }
         assert!(registry.get("generate").is_some());
         assert!(registry.get("export").is_some());
-        assert!(registry.user_visible_manifests().iter().all(|m| !m.internal));
+        assert!(registry
+            .user_visible_manifests()
+            .iter()
+            .all(|m| !m.internal));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -491,20 +494,40 @@ mod tests {
         assert!(version.traits.has_named_parts);
         assert!(!version.traits.has_uv);
         assert_eq!(outcome.job.status.as_str(), "succeeded");
-        assert_eq!(outcome.job.result_version_id.as_deref(), Some(version.id.as_str()));
+        assert_eq!(
+            outcome.job.result_version_id.as_deref(),
+            Some(version.id.as_str())
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn generate_is_deterministic_for_the_same_prompt() {
         let (store, engine, registry, workspace_id, root) = setup();
-        let first = run_generate(&store, &engine, &registry, &workspace_id, "a cup", Some("Cup"))
-            .expect("first");
-        let second = run_generate(&store, &engine, &registry, &workspace_id, "a cup", Some("Cup"))
-            .expect("second");
+        let first = run_generate(
+            &store,
+            &engine,
+            &registry,
+            &workspace_id,
+            "a cup",
+            Some("Cup"),
+        )
+        .expect("first");
+        let second = run_generate(
+            &store,
+            &engine,
+            &registry,
+            &workspace_id,
+            "a cup",
+            Some("Cup"),
+        )
+        .expect("second");
         let v1 = first.version.expect("v1");
         let v2 = second.version.expect("v2");
-        assert_eq!(v1.blob_hash, v2.blob_hash, "same prompt must give the same bytes");
+        assert_eq!(
+            v1.blob_hash, v2.blob_hash,
+            "same prompt must give the same bytes"
+        );
         assert_ne!(v1.id, v2.id, "each run is still a distinct version row");
         let _ = std::fs::remove_dir_all(&root);
     }

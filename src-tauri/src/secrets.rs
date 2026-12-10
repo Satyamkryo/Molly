@@ -158,7 +158,9 @@ mod tests {
     fn fake_store_round_trips_and_deletes() {
         let store = MemorySecretStore::default();
         assert_eq!(store.get_secret("missing").expect("get"), None);
-        store.set_secret("provider-key", "s3cr3t-value").expect("set");
+        store
+            .set_secret("provider-key", "s3cr3t-value")
+            .expect("set");
         assert_eq!(
             store.get_secret("provider-key").expect("get"),
             Some("s3cr3t-value".to_string())

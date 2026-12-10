@@ -26,7 +26,7 @@ png = "0.17"
 base64 = "0.22"
 bytemuck = { version = "1", features = ["derive"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-keyring = "3"
+keyring = { version = "3", features = ["windows-native"] }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 
