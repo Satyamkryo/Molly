@@ -1,0 +1,1146 @@
+//! Local store: SQLite (WAL) plus content-hash blob files under one
+//! root folder (Architecture section 10.1).
+//!
+//! Layout under the root:
+//!
+//! ```text
+//! <root>/molly.db            SQLite database (WAL)
+//! <root>/assets/<hash>/blob.glb   immutable blobs, named by SHA-256 hash
+//! <root>/tmp/review/         temporary review images (swept at start)
+//! <root>/logs/
+//! ```
+//!
+//! All writes go through a single dedicated writer thread that owns the
+//! write connection; reads open their own short-lived connections in WAL
+//! mode. Asset versions are insert-only rows (enforced by triggers in
+//! migration 2) — a new write always creates a new version.
+//!
+//! The root defaults to `%USERPROFILE%\.molly` and can be overridden by
+//! the `MOLLY_HOME` environment variable or by passing a path to
+//! [`Store::open`] (tests always pass an explicit temporary path).
+
+use std::fmt;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::clock::system_now_ms;
+use crate::inspector::AssetTraits;
+
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("migrations/0001_initial.sql")),
+    (2, include_str!("migrations/0002_indexes_and_immutability.sql")),
+];
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    Database(String),
+    Io(String),
+    NotFound(String),
+    WriterGone,
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::Database(detail) => write!(f, "store database error: {detail}"),
+            StoreError::Io(detail) => write!(f, "store file error: {detail}"),
+            StoreError::NotFound(what) => write!(f, "{what} not found"),
+            StoreError::WriterGone => write!(f, "store writer stopped"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        StoreError::Database(error.to_string())
+    }
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(error: std::io::Error) -> Self {
+        StoreError::Io(error.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Workspace {
+    pub id: String,
+    pub title: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Asset {
+    pub id: String,
+    pub workspace_id: String,
+    pub name: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetVersion {
+    pub id: String,
+    pub asset_id: String,
+    pub workspace_id: String,
+    pub version_number: i64,
+    pub parent_version_id: Option<String>,
+    pub blob_hash: String,
+    pub kind: String,
+    pub mime: String,
+    pub tool_id: String,
+    pub job_id: Option<String>,
+    pub params_json: String,
+    pub traits: AssetTraits,
+    pub byte_len: i64,
+    pub created_at_ms: i64,
+    /// Absolute blob path on disk, filled in when read from the store.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetWithVersions {
+    pub asset: Asset,
+    pub versions: Vec<AssetVersion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportRecord {
+    pub id: String,
+    pub version_id: String,
+    pub path: String,
+    pub byte_len: i64,
+    pub created_at_ms: i64,
+}
+
+/// The persisted shape of a job. The job engine owns the semantics
+/// (statuses, leases); the store just holds rows.
+#[derive(Debug, Clone)]
+pub struct JobRow {
+    pub id: String,
+    pub workspace_id: String,
+    pub tool_id: String,
+    pub status: String,
+    pub lease_token: Option<String>,
+    pub lease_expires_at: Option<i64>,
+    pub input_version_id: Option<String>,
+    pub result_version_id: Option<String>,
+    pub submission_unknown: bool,
+    pub external_job_id: Option<String>,
+    pub attempt: i64,
+    pub max_attempts: i64,
+    pub next_retry_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub params_json: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Default store root: `MOLLY_HOME` if set, else `%USERPROFILE%\.molly`.
+pub fn default_root() -> PathBuf {
+    if let Ok(override_path) = std::env::var("MOLLY_HOME") {
+        if !override_path.trim().is_empty() {
+            return PathBuf::from(override_path);
+        }
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".molly")
+}
+
+/// SHA-256 of `bytes` as lowercase hex — the blob identity.
+pub fn hash_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+enum Request {
+    CreateWorkspace {
+        id: String,
+        title: String,
+        now_ms: i64,
+        reply: SyncSender<Result<Workspace>>,
+    },
+    CreateAsset {
+        id: String,
+        workspace_id: String,
+        name: String,
+        now_ms: i64,
+        reply: SyncSender<Result<Asset>>,
+    },
+    InsertBlobRow {
+        hash: String,
+        byte_len: i64,
+        now_ms: i64,
+        reply: SyncSender<Result<()>>,
+    },
+    CreateVersion {
+        new_version: NewVersion,
+        reply: SyncSender<Result<AssetVersion>>,
+    },
+    InsertJob {
+        row: JobRow,
+        reply: SyncSender<Result<()>>,
+    },
+    UpdateJob {
+        row: JobRow,
+        reply: SyncSender<Result<()>>,
+    },
+    InsertExport {
+        id: String,
+        version_id: String,
+        path: String,
+        byte_len: i64,
+        now_ms: i64,
+        reply: SyncSender<Result<ExportRecord>>,
+    },
+    InsertUsage {
+        workspace_id: Option<String>,
+        job_id: Option<String>,
+        tool_id: Option<String>,
+        kind: String,
+        amount: i64,
+        unit: String,
+        now_ms: i64,
+        reply: SyncSender<Result<()>>,
+    },
+}
+
+/// Everything needed to append a new version row except the id and the
+/// per-asset version number, which the writer assigns in its transaction.
+#[derive(Debug, Clone)]
+pub struct NewVersion {
+    pub id: String,
+    pub asset_id: String,
+    pub workspace_id: String,
+    pub parent_version_id: Option<String>,
+    pub blob_hash: String,
+    pub kind: String,
+    pub mime: String,
+    pub tool_id: String,
+    pub job_id: Option<String>,
+    pub params_json: String,
+    pub traits: AssetTraits,
+    pub byte_len: i64,
+    pub created_at_ms: i64,
+}
+
+/// Handle to the store. Cloning is cheap; all clones talk to the same
+/// single writer thread.
+#[derive(Clone)]
+pub struct Store {
+    root: PathBuf,
+    writer: SyncSender<Request>,
+    blob_lock: Arc<Mutex<()>>,
+}
+
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Store")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Store {
+    /// Opens (creating if needed) the store at `root`, runs pending
+    /// migrations, and starts the single writer thread.
+    pub fn open(root: PathBuf) -> Result<Store> {
+        fs::create_dir_all(root.join("assets"))?;
+        fs::create_dir_all(root.join("tmp").join("review"))?;
+        fs::create_dir_all(root.join("logs"))?;
+
+        let db_path = root.join("molly.db");
+        let (ready_tx, ready_rx) = sync_channel::<Result<()>>(1);
+        let (tx, rx) = sync_channel::<Request>(128);
+        std::thread::Builder::new()
+            .name("molly-store-writer".to_string())
+            .spawn(move || writer_loop(db_path, rx, ready_tx))
+            .map_err(StoreError::from)?;
+        ready_rx.recv().map_err(|_| StoreError::WriterGone)??;
+
+        Ok(Store {
+            root,
+            writer: tx,
+            blob_lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    /// Opens the store at [`default_root`].
+    pub fn open_default() -> Result<Store> {
+        Store::open(default_root())
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.root.join("molly.db")
+    }
+
+    /// Absolute path of the blob file for `hash`.
+    pub fn blob_path(&self, hash: &str) -> PathBuf {
+        self.root.join("assets").join(hash).join("blob.glb")
+    }
+
+    /// Opens a short-lived read connection (WAL allows concurrent
+    /// readers while the writer thread works).
+    pub fn open_read_connection(&self) -> Result<Connection> {
+        let conn = Connection::open(self.db_path())?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(conn)
+    }
+
+    fn send<T>(&self, request: impl FnOnce(SyncSender<Result<T>>) -> Request) -> Result<T> {
+        let (reply_tx, reply_rx) = sync_channel::<Result<T>>(1);
+        self.writer
+            .send(request(reply_tx))
+            .map_err(|_| StoreError::WriterGone)?;
+        reply_rx.recv().map_err(|_| StoreError::WriterGone)?
+    }
+
+    // -- Workspaces ----------------------------------------------------
+
+    pub fn create_workspace(&self, title: &str) -> Result<Workspace> {
+        let now_ms = system_now_ms();
+        let id = uuid::Uuid::new_v4().to_string();
+        let title = title.to_string();
+        self.send(move |reply| Request::CreateWorkspace {
+            id,
+            title,
+            now_ms,
+            reply,
+        })
+    }
+
+    pub fn list_workspaces(&self) -> Result<Vec<Workspace>> {
+        let conn = self.open_read_connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, title, created_at, updated_at FROM workspaces \
+             ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Workspace {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                created_at_ms: row.get(2)?,
+                updated_at_ms: row.get(3)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn get_workspace(&self, id: &str) -> Result<Option<Workspace>> {
+        let conn = self.open_read_connection()?;
+        conn.query_row(
+            "SELECT id, title, created_at, updated_at FROM workspaces WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(Workspace {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    created_at_ms: row.get(2)?,
+                    updated_at_ms: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    // -- Assets and versions -------------------------------------------
+
+    pub fn create_asset(&self, workspace_id: &str, name: &str) -> Result<Asset> {
+        let now_ms = system_now_ms();
+        let id = uuid::Uuid::new_v4().to_string();
+        let workspace_id = workspace_id.to_string();
+        let name = name.to_string();
+        self.send(move |reply| Request::CreateAsset {
+            id,
+            workspace_id,
+            name,
+            now_ms,
+            reply,
+        })
+    }
+
+    pub fn get_asset(&self, id: &str) -> Result<Option<Asset>> {
+        let conn = self.open_read_connection()?;
+        conn.query_row(
+            "SELECT id, workspace_id, name, created_at FROM assets WHERE id = ?1",
+            params![id],
+            row_to_asset,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_assets(&self, workspace_id: &str) -> Result<Vec<Asset>> {
+        let conn = self.open_read_connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, workspace_id, name, created_at FROM assets \
+             WHERE workspace_id = ?1 ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![workspace_id], row_to_asset)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn list_versions(&self, asset_id: &str) -> Result<Vec<AssetVersion>> {
+        let conn = self.open_read_connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, asset_id, workspace_id, version_number, parent_version_id, \
+             blob_hash, kind, mime, tool_id, job_id, params_json, traits_json, \
+             byte_len, created_at FROM asset_versions \
+             WHERE asset_id = ?1 ORDER BY version_number",
+        )?;
+        let rows = stmt.query_map(params![asset_id], |row| self.row_to_version(row))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn list_assets_with_versions(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<AssetWithVersions>> {
+        let mut out = Vec::new();
+        for asset in self.list_assets(workspace_id)? {
+            let versions = self.list_versions(&asset.id)?;
+            out.push(AssetWithVersions { asset, versions });
+        }
+        Ok(out)
+    }
+
+    pub fn get_version(&self, id: &str) -> Result<Option<AssetVersion>> {
+        let conn = self.open_read_connection()?;
+        match conn.query_row(
+            "SELECT id, asset_id, workspace_id, version_number, parent_version_id, \
+             blob_hash, kind, mime, tool_id, job_id, params_json, traits_json, \
+             byte_len, created_at FROM asset_versions WHERE id = ?1",
+            params![id],
+            |row| self.row_to_version(row),
+        ) {
+            Ok(version) => Ok(Some(version)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(StoreError::from(e)),
+        }
+    }
+
+    fn row_to_version(&self, row: &rusqlite::Row<'_>) -> rusqlite::Result<AssetVersion> {
+        let blob_hash: String = row.get(5)?;
+        let traits_json: String = row.get(11)?;
+        let traits: AssetTraits = serde_json::from_str(&traits_json).unwrap_or_default();
+        Ok(AssetVersion {
+            id: row.get(0)?,
+            asset_id: row.get(1)?,
+            workspace_id: row.get(2)?,
+            version_number: row.get(3)?,
+            parent_version_id: row.get(4)?,
+            kind: row.get(6)?,
+            mime: row.get(7)?,
+            tool_id: row.get(8)?,
+            job_id: row.get(9)?,
+            params_json: row.get(10)?,
+            traits,
+            byte_len: row.get(12)?,
+            created_at_ms: row.get(13)?,
+            path: self.blob_path(&blob_hash).to_string_lossy().into_owned(),
+            blob_hash,
+        })
+    }
+
+    /// Appends a new immutable version row. The per-asset version number
+    /// is assigned inside the writer transaction, so concurrent writers
+    /// can never collide or overwrite.
+    pub fn create_version(&self, new_version: NewVersion) -> Result<AssetVersion> {
+        // The writer returns the row with the assigned version number;
+        // the path is filled in below the same way reads fill it.
+        self.send(move |reply| Request::CreateVersion {
+            new_version,
+            reply,
+        })
+        .map(|mut version| {
+            version.path = self.blob_path(&version.blob_hash).to_string_lossy().into_owned();
+            version
+        })
+    }
+
+    // -- Blobs ----------------------------------------------------------
+
+    /// Stores `bytes` as a content-hash blob (deduplicated) and returns
+    /// the hash. Existing blob files are never rewritten.
+    pub fn store_blob(&self, bytes: &[u8]) -> Result<String> {
+        let hash = hash_bytes(bytes);
+        let _guard = self.blob_lock.lock().expect("blob lock poisoned");
+        let dir = self.root.join("assets").join(&hash);
+        let final_path = dir.join("blob.glb");
+        if !final_path.exists() {
+            fs::create_dir_all(&dir)?;
+            let tmp_path = dir.join(format!(".blob-{}.tmp", uuid::Uuid::new_v4()));
+            {
+                let mut file = fs::File::create(&tmp_path)?;
+                file.write_all(bytes)?;
+            }
+            match fs::rename(&tmp_path, &final_path) {
+                Ok(()) => {}
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    // Another writer may have landed the same blob; the
+                    // lock makes that unlikely, but never overwrite.
+                    if !final_path.exists() {
+                        return Err(StoreError::Io(e.to_string()));
+                    }
+                }
+            }
+        }
+        let now_ms = system_now_ms();
+        let byte_len = bytes.len() as i64;
+        let hash_for_request = hash.clone();
+        self.send(move |reply| Request::InsertBlobRow {
+            hash: hash_for_request,
+            byte_len,
+            now_ms,
+            reply,
+        })?;
+        Ok(hash)
+    }
+
+    pub fn read_blob(&self, hash: &str) -> Result<Vec<u8>> {
+        fs::read(self.blob_path(hash)).map_err(StoreError::from)
+    }
+
+    pub fn blob_exists(&self, hash: &str) -> bool {
+        self.blob_path(hash).exists()
+    }
+
+    pub fn blob_count(&self) -> Result<i64> {
+        let conn = self.open_read_connection()?;
+        conn.query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0))
+            .map_err(StoreError::from)
+    }
+
+    // -- Jobs ------------------------------------------------------------
+
+    pub fn insert_job(&self, row: JobRow) -> Result<()> {
+        self.send(move |reply| Request::InsertJob { row, reply })
+    }
+
+    pub fn update_job(&self, row: &JobRow) -> Result<()> {
+        let row = row.clone();
+        self.send(move |reply| Request::UpdateJob { row, reply })
+    }
+
+    pub fn get_job(&self, id: &str) -> Result<Option<JobRow>> {
+        let conn = self.open_read_connection()?;
+        conn.query_row(
+            "SELECT id, workspace_id, tool_id, status, lease_token, \
+             lease_expires_at, input_version_id, result_version_id, \
+             submission_unknown, external_job_id, attempt, max_attempts, \
+             next_retry_at, last_error, params_json, created_at, updated_at \
+             FROM jobs WHERE id = ?1",
+            params![id],
+            row_to_job,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_jobs_by_status(&self, status: &str) -> Result<Vec<JobRow>> {
+        let conn = self.open_read_connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, workspace_id, tool_id, status, lease_token, \
+             lease_expires_at, input_version_id, result_version_id, \
+             submission_unknown, external_job_id, attempt, max_attempts, \
+             next_retry_at, last_error, params_json, created_at, updated_at \
+             FROM jobs WHERE status = ?1 ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![status], row_to_job)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    // -- Exports and usage ------------------------------------------------
+
+    pub fn record_export(
+        &self,
+        version_id: &str,
+        path: &Path,
+        byte_len: i64,
+    ) -> Result<ExportRecord> {
+        let now_ms = system_now_ms();
+        let id = uuid::Uuid::new_v4().to_string();
+        let version_id = version_id.to_string();
+        let path = path.to_string_lossy().into_owned();
+        self.send(move |reply| Request::InsertExport {
+            id,
+            version_id,
+            path,
+            byte_len,
+            now_ms,
+            reply,
+        })
+    }
+
+    pub fn list_exports(&self, version_id: &str) -> Result<Vec<ExportRecord>> {
+        let conn = self.open_read_connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, version_id, path, byte_len, created_at FROM exports \
+             WHERE version_id = ?1 ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![version_id], |row| {
+            Ok(ExportRecord {
+                id: row.get(0)?,
+                version_id: row.get(1)?,
+                path: row.get(2)?,
+                byte_len: row.get(3)?,
+                created_at_ms: row.get(4)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_usage(
+        &self,
+        workspace_id: Option<&str>,
+        job_id: Option<&str>,
+        tool_id: Option<&str>,
+        kind: &str,
+        amount: i64,
+        unit: &str,
+    ) -> Result<()> {
+        let now_ms = system_now_ms();
+        self.send(move |reply| Request::InsertUsage {
+            workspace_id: workspace_id.map(str::to_string),
+            job_id: job_id.map(str::to_string),
+            tool_id: tool_id.map(str::to_string),
+            kind: kind.to_string(),
+            amount,
+            unit: unit.to_string(),
+            now_ms,
+            reply,
+        })
+    }
+
+    /// Current schema version (`PRAGMA user_version`).
+    pub fn schema_version(&self) -> Result<i64> {
+        let conn = self.open_read_connection()?;
+        conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(StoreError::from)
+    }
+}
+
+fn row_to_asset(row: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
+    Ok(Asset {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        name: row.get(2)?,
+        created_at_ms: row.get(3)?,
+    })
+}
+
+fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
+    Ok(JobRow {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        tool_id: row.get(2)?,
+        status: row.get(3)?,
+        lease_token: row.get(4)?,
+        lease_expires_at: row.get(5)?,
+        input_version_id: row.get(6)?,
+        result_version_id: row.get(7)?,
+        submission_unknown: row.get::<_, i64>(8)? != 0,
+        external_job_id: row.get(9)?,
+        attempt: row.get(10)?,
+        max_attempts: row.get(11)?,
+        next_retry_at: row.get(12)?,
+        last_error: row.get(13)?,
+        params_json: row.get(14)?,
+        created_at_ms: row.get(15)?,
+        updated_at_ms: row.get(16)?,
+    })
+}
+
+fn log_change(
+    conn: &Connection,
+    entity: &str,
+    entity_id: &str,
+    op: &str,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO change_log (entity, entity_id, op, created_at) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![entity, entity_id, op, now_ms],
+    )?;
+    Ok(())
+}
+
+fn insert_job_row(conn: &Connection, row: &JobRow, op: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO jobs (id, workspace_id, tool_id, status, lease_token, \
+         lease_expires_at, input_version_id, result_version_id, \
+         submission_unknown, external_job_id, attempt, max_attempts, \
+         next_retry_at, last_error, params_json, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        params![
+            row.id,
+            row.workspace_id,
+            row.tool_id,
+            row.status,
+            row.lease_token,
+            row.lease_expires_at,
+            row.input_version_id,
+            row.result_version_id,
+            i64::from(row.submission_unknown),
+            row.external_job_id,
+            row.attempt,
+            row.max_attempts,
+            row.next_retry_at,
+            row.last_error,
+            row.params_json,
+            row.created_at_ms,
+            row.updated_at_ms,
+        ],
+    )?;
+    log_change(conn, "job", &row.id, op, row.updated_at_ms)?;
+    Ok(())
+}
+
+fn update_job_row(conn: &Connection, row: &JobRow) -> Result<()> {
+    let changed = conn.execute(
+        "UPDATE jobs SET status = ?2, lease_token = ?3, lease_expires_at = ?4, \
+         result_version_id = ?5, submission_unknown = ?6, external_job_id = ?7, \
+         attempt = ?8, next_retry_at = ?9, last_error = ?10, updated_at = ?11 \
+         WHERE id = ?1",
+        params![
+            row.id,
+            row.status,
+            row.lease_token,
+            row.lease_expires_at,
+            row.result_version_id,
+            i64::from(row.submission_unknown),
+            row.external_job_id,
+            row.attempt,
+            row.next_retry_at,
+            row.last_error,
+            row.updated_at_ms,
+        ],
+    )?;
+    if changed == 0 {
+        return Err(StoreError::NotFound(format!("job {}", row.id)));
+    }
+    log_change(conn, "job", &row.id, "update", row.updated_at_ms)?;
+    Ok(())
+}
+
+fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result<()>>) {
+    let mut conn = match open_writer_connection(&db_path) {
+        Ok(conn) => conn,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    if let Err(e) = run_migrations(&mut conn) {
+        let _ = ready.send(Err(e));
+        return;
+    }
+    let _ = ready.send(Ok(()));
+
+    while let Ok(request) = rx.recv() {
+        match request {
+            Request::CreateWorkspace {
+                id,
+                title,
+                now_ms,
+                reply,
+            } => {
+                let result = conn
+                    .execute(
+                        "INSERT INTO workspaces (id, title, created_at, updated_at) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![id, title, now_ms, now_ms],
+                    )
+                    .and_then(|_| log_change(&conn, "workspace", &id, "create", now_ms))
+                    .map(|()| Workspace {
+                        id: id.clone(),
+                        title: title.clone(),
+                        created_at_ms: now_ms,
+                        updated_at_ms: now_ms,
+                    })
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
+            Request::CreateAsset {
+                id,
+                workspace_id,
+                name,
+                now_ms,
+                reply,
+            } => {
+                let result = conn
+                    .execute(
+                        "INSERT INTO assets (id, workspace_id, name, created_at) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![id, workspace_id, name, now_ms],
+                    )
+                    .and_then(|_| log_change(&conn, "asset", &id, "create", now_ms))
+                    .map(|()| Asset {
+                        id: id.clone(),
+                        workspace_id: workspace_id.clone(),
+                        name: name.clone(),
+                        created_at_ms: now_ms,
+                    })
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
+            Request::InsertBlobRow {
+                hash,
+                byte_len,
+                now_ms,
+                reply,
+            } => {
+                let result = conn
+                    .execute(
+                        "INSERT OR IGNORE INTO blobs (hash, byte_len, created_at) \
+                         VALUES (?1, ?2, ?3)",
+                        params![hash, byte_len, now_ms],
+                    )
+                    .map(|_| ())
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
+            Request::CreateVersion {
+                new_version,
+                reply,
+            } => {
+                let result = create_version_in_writer(&conn, &new_version);
+                let _ = reply.send(result);
+            }
+            Request::InsertJob { row, reply } => {
+                let result = insert_job_row(&conn, &row, "create");
+                let _ = reply.send(result);
+            }
+            Request::UpdateJob { row, reply } => {
+                let result = update_job_row(&conn, &row);
+                let _ = reply.send(result);
+            }
+            Request::InsertExport {
+                id,
+                version_id,
+                path,
+                byte_len,
+                now_ms,
+                reply,
+            } => {
+                let result = conn
+                    .execute(
+                        "INSERT INTO exports (id, version_id, path, byte_len, created_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![id, version_id, path, byte_len, now_ms],
+                    )
+                    .and_then(|_| log_change(&conn, "export", &id, "create", now_ms))
+                    .map(|()| ExportRecord {
+                        id: id.clone(),
+                        version_id: version_id.clone(),
+                        path: path.clone(),
+                        byte_len,
+                        created_at_ms: now_ms,
+                    })
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
+            Request::InsertUsage {
+                workspace_id,
+                job_id,
+                tool_id,
+                kind,
+                amount,
+                unit,
+                now_ms,
+                reply,
+            } => {
+                let result = conn
+                    .execute(
+                        "INSERT INTO usage (workspace_id, job_id, tool_id, kind, amount, unit, created_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![workspace_id, job_id, tool_id, kind, amount, unit, now_ms],
+                    )
+                    .map(|_| ())
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
+        }
+    }
+}
+
+fn create_version_in_writer(conn: &Connection, new: &NewVersion) -> Result<AssetVersion> {
+    let traits_json =
+        serde_json::to_string(&new.traits).map_err(|e| StoreError::Database(e.to_string()))?;
+    conn.execute(
+        "INSERT INTO asset_versions (id, asset_id, workspace_id, version_number, \
+         parent_version_id, blob_hash, kind, mime, tool_id, job_id, params_json, \
+         traits_json, byte_len, created_at) \
+         VALUES (?1, ?2, ?3, \
+         (SELECT COALESCE(MAX(version_number), 0) + 1 FROM asset_versions WHERE asset_id = ?2), \
+         ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            new.id,
+            new.asset_id,
+            new.workspace_id,
+            new.parent_version_id,
+            new.blob_hash,
+            new.kind,
+            new.mime,
+            new.tool_id,
+            new.job_id,
+            new.params_json,
+            traits_json,
+            new.byte_len,
+            new.created_at_ms,
+        ],
+    )?;
+    let version_number: i64 = conn.query_row(
+        "SELECT version_number FROM asset_versions WHERE id = ?1",
+        params![new.id],
+        |row| row.get(0),
+    )?;
+    log_change(conn, "asset_version", &new.id, "create", new.created_at_ms)?;
+    Ok(AssetVersion {
+        id: new.id.clone(),
+        asset_id: new.asset_id.clone(),
+        workspace_id: new.workspace_id.clone(),
+        version_number,
+        parent_version_id: new.parent_version_id.clone(),
+        blob_hash: new.blob_hash.clone(),
+        kind: new.kind.clone(),
+        mime: new.mime.clone(),
+        tool_id: new.tool_id.clone(),
+        job_id: new.job_id.clone(),
+        params_json: new.params_json.clone(),
+        traits: new.traits.clone(),
+        byte_len: new.byte_len,
+        created_at_ms: new.created_at_ms,
+        path: String::new(),
+    })
+}
+
+fn open_writer_connection(db_path: &Path) -> Result<Connection> {
+    let conn = Connection::open(db_path)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(conn)
+}
+
+/// Applies numbered migrations in a loop. Adding a migration means
+/// adding one numbered `.sql` file and one entry in [`MIGRATIONS`].
+fn run_migrations(conn: &mut Connection) -> Result<()> {
+    let mut current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    for (version, sql) in MIGRATIONS {
+        if *version > current {
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", *version)?;
+            tx.commit()?;
+            current = *version;
+        }
+    }
+    let _ = current;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("molly-store-{tag}-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn new_version(
+        asset_id: &str,
+        workspace_id: &str,
+        blob_hash: &str,
+        byte_len: i64,
+    ) -> NewVersion {
+        NewVersion {
+            id: uuid::Uuid::new_v4().to_string(),
+            asset_id: asset_id.to_string(),
+            workspace_id: workspace_id.to_string(),
+            parent_version_id: None,
+            blob_hash: blob_hash.to_string(),
+            kind: "glb".to_string(),
+            mime: "model/gltf-binary".to_string(),
+            tool_id: "generate".to_string(),
+            job_id: None,
+            params_json: "{}".to_string(),
+            traits: AssetTraits {
+                triangle_count: 12,
+                vertex_count: 24,
+                ..Default::default()
+            },
+            byte_len,
+            created_at_ms: system_now_ms(),
+        }
+    }
+
+    #[test]
+    fn migrations_from_empty_are_idempotent() {
+        let root = temp_root("migrations");
+        let store = Store::open(root.clone()).expect("open fresh store");
+        assert_eq!(store.schema_version().expect("version"), 2);
+        drop(store);
+        let reopened = Store::open(root.clone()).expect("reopen store");
+        assert_eq!(reopened.schema_version().expect("version"), 2);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn journal_mode_is_wal() {
+        let root = temp_root("wal");
+        let store = Store::open(root.clone()).expect("open store");
+        let conn = store.open_read_connection().expect("read connection");
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal_mode");
+        assert_eq!(mode.to_lowercase(), "wal");
+        drop(conn);
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn versions_are_immutable_and_sequential() {
+        let root = temp_root("immutable");
+        let store = Store::open(root.clone()).expect("open store");
+        let workspace = store.create_workspace("Test").expect("workspace");
+        let asset = store.create_asset(&workspace.id, "Chest").expect("asset");
+        let hash1 = store.store_blob(b"first-bytes").expect("blob 1");
+        let v1 = store
+            .create_version(new_version(&asset.id, &workspace.id, &hash1, 11))
+            .expect("version 1");
+        assert_eq!(v1.version_number, 1);
+
+        let hash2 = store.store_blob(b"second-bytes!").expect("blob 2");
+        let mut second = new_version(&asset.id, &workspace.id, &hash2, 13);
+        second.parent_version_id = Some(v1.id.clone());
+        let v2 = store.create_version(second).expect("version 2");
+        assert_eq!(v2.version_number, 2);
+        assert_eq!(v2.parent_version_id.as_deref(), Some(v1.id.as_str()));
+
+        // The first version still points at its original bytes.
+        let still = store.get_version(&v1.id).expect("get v1").expect("v1 exists");
+        assert_eq!(still.blob_hash, hash1);
+        assert_eq!(store.read_blob(&hash1).expect("read"), b"first-bytes");
+
+        // The database itself refuses to rewrite history.
+        let conn = store.open_read_connection().expect("read connection");
+        let update = conn.execute(
+            "UPDATE asset_versions SET blob_hash = ?1 WHERE id = ?2",
+            params![hash2, v1.id],
+        );
+        assert!(update.is_err(), "UPDATE of a version must be refused");
+        drop(conn);
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn blobs_are_deduplicated_by_hash() {
+        let root = temp_root("dedup");
+        let store = Store::open(root.clone()).expect("open store");
+        let h1 = store.store_blob(b"same-content").expect("store 1");
+        let h2 = store.store_blob(b"same-content").expect("store 2");
+        assert_eq!(h1, h2);
+        assert_eq!(store.blob_count().expect("count"), 1);
+        let asset_dirs = fs::read_dir(root.join("assets"))
+            .expect("assets dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .count();
+        assert_eq!(asset_dirs, 1);
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_writes_all_land_through_the_writer() {
+        let root = temp_root("concurrent");
+        let store = Store::open(root.clone()).expect("open store");
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let store = store.clone();
+            handles.push(std::thread::spawn(move || {
+                let workspace = store
+                    .create_workspace(&format!("ws-{i}"))
+                    .expect("create workspace");
+                let asset = store
+                    .create_asset(&workspace.id, "Box")
+                    .expect("create asset");
+                let hash = store.store_blob(format!("bytes-{i}").as_bytes()).expect("blob");
+                store
+                    .create_version(new_version(&asset.id, &workspace.id, &hash, 7))
+                    .expect("create version");
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("writer thread panicked");
+        }
+        assert_eq!(store.list_workspaces().expect("list").len(), 8);
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reopening_sees_same_assets() {
+        let root = temp_root("reopen");
+        let (workspace_id, version_id) = {
+            let store = Store::open(root.clone()).expect("open store");
+            let workspace = store.create_workspace("Keep").expect("workspace");
+            let asset = store.create_asset(&workspace.id, "Robot").expect("asset");
+            let hash = store.store_blob(b"robot-bytes").expect("blob");
+            let version = store
+                .create_version(new_version(&asset.id, &workspace.id, &hash, 11))
+                .expect("version");
+            (workspace.id.clone(), version.id.clone())
+        };
+        let store = Store::open(root.clone()).expect("reopen");
+        let bundles = store
+            .list_assets_with_versions(&workspace_id)
+            .expect("list bundles");
+        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles[0].versions.len(), 1);
+        assert_eq!(bundles[0].versions[0].id, version_id);
+        assert_eq!(bundles[0].versions[0].traits.triangle_count, 12);
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
