@@ -40,6 +40,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("migrations/0002_indexes_and_immutability.sql"),
     ),
     (3, include_str!("migrations/0003_profiles.sql")),
+    (4, include_str!("migrations/0004_conversation.sql")),
 ];
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -146,6 +147,39 @@ pub struct ConnectionProfile {
     pub model_id: Option<String>,
     pub adapter: String,
     pub options_json: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// One durable conversation message (Milestone 3). `role` is
+/// `"user"` or `"assistant"`; specialist roles never speak to the user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub id: String,
+    pub workspace_id: String,
+    pub role: String,
+    pub content: String,
+    pub created_at_ms: i64,
+}
+
+/// One reference-image card. The card is one identity for its whole
+/// life: delivery moves it, edits add versions to its asset, and the
+/// card row is updated in place — never copied into a second card.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageCard {
+    pub id: String,
+    pub workspace_id: String,
+    pub asset_id: Option<String>,
+    pub version_id: Option<String>,
+    /// `"creating"`, `"ready"` or `"failed"`.
+    pub state: String,
+    pub stage: String,
+    /// Real progress only, when a service reports it; never invented.
+    pub progress_percent: Option<i64>,
+    pub prompt: String,
+    pub error: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -276,6 +310,32 @@ enum Request {
     },
     UpsertCatalogModel {
         model: CatalogModel,
+        now_ms: i64,
+        reply: SyncSender<Result<()>>,
+    },
+    UpsertBrief {
+        workspace_id: String,
+        brief_json: String,
+        now_ms: i64,
+        reply: SyncSender<Result<()>>,
+    },
+    InsertMessage {
+        message: Message,
+        reply: SyncSender<Result<()>>,
+    },
+    UpsertImageCard {
+        card: ImageCard,
+        reply: SyncSender<Result<()>>,
+    },
+    ApproveImage {
+        version_id: String,
+        workspace_id: String,
+        now_ms: i64,
+        reply: SyncSender<Result<()>>,
+    },
+    SetSetting {
+        key: String,
+        value: String,
         now_ms: i64,
         reply: SyncSender<Result<()>>,
     },
@@ -776,6 +836,183 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    // -- Conversation (Milestone 3) --------------------------------------
+
+    /// Persists the current brief JSON for one workspace (validated by
+    /// the caller in `agents::brief` before it reaches here).
+    pub fn upsert_brief_json(&self, workspace_id: &str, brief_json: &str) -> Result<()> {
+        let now_ms = system_now_ms();
+        self.send(move |reply| Request::UpsertBrief {
+            workspace_id: workspace_id.to_string(),
+            brief_json: brief_json.to_string(),
+            now_ms,
+            reply,
+        })
+    }
+
+    pub fn get_brief_json(&self, workspace_id: &str) -> Result<Option<String>> {
+        let conn = self.open_read_connection()?;
+        conn.query_row(
+            "SELECT brief_json FROM briefs WHERE workspace_id = ?1",
+            params![workspace_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn insert_message(&self, workspace_id: &str, role: &str, content: &str) -> Result<Message> {
+        let message = Message {
+            id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: workspace_id.to_string(),
+            role: role.to_string(),
+            content: content.to_string(),
+            created_at_ms: system_now_ms(),
+        };
+        let stored = message.clone();
+        self.send(move |reply| Request::InsertMessage {
+            message: stored,
+            reply,
+        })?;
+        Ok(message)
+    }
+
+    pub fn list_messages(&self, workspace_id: &str) -> Result<Vec<Message>> {
+        let conn = self.open_read_connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, workspace_id, role, content, created_at FROM messages \
+             WHERE workspace_id = ?1 ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![workspace_id], |row| {
+            Ok(Message {
+                id: row.get(0)?,
+                workspace_id: row.get(1)?,
+                role: row.get(2)?,
+                content: row.get(3)?,
+                created_at_ms: row.get(4)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Creates or updates one image card row in place (same id for the
+    /// card's whole life).
+    pub fn upsert_image_card(&self, card: &ImageCard) -> Result<()> {
+        let card = card.clone();
+        self.send(move |reply| Request::UpsertImageCard { card, reply })
+    }
+
+    fn row_to_image_card(row: &rusqlite::Row<'_>) -> rusqlite::Result<ImageCard> {
+        Ok(ImageCard {
+            id: row.get(0)?,
+            workspace_id: row.get(1)?,
+            asset_id: row.get(2)?,
+            version_id: row.get(3)?,
+            state: row.get(4)?,
+            stage: row.get(5)?,
+            progress_percent: row.get(6)?,
+            prompt: row.get(7)?,
+            error: row.get(8)?,
+            created_at_ms: row.get(9)?,
+            updated_at_ms: row.get(10)?,
+        })
+    }
+
+    pub fn get_image_card(&self, id: &str) -> Result<Option<ImageCard>> {
+        let conn = self.open_read_connection()?;
+        conn.query_row(
+            "SELECT id, workspace_id, asset_id, version_id, state, stage, \
+             progress_percent, prompt, error, created_at, updated_at \
+             FROM image_cards WHERE id = ?1",
+            params![id],
+            Self::row_to_image_card,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_image_cards(&self, workspace_id: &str) -> Result<Vec<ImageCard>> {
+        let conn = self.open_read_connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, workspace_id, asset_id, version_id, state, stage, \
+             progress_percent, prompt, error, created_at, updated_at \
+             FROM image_cards WHERE workspace_id = ?1 ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![workspace_id], Self::row_to_image_card)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Records that the user approved this exact image version.
+    /// Approval is separate from the version itself, so an edit
+    /// request can never silently approve the new version.
+    pub fn approve_image_version(&self, workspace_id: &str, version_id: &str) -> Result<()> {
+        let now_ms = system_now_ms();
+        self.send(move |reply| Request::ApproveImage {
+            version_id: version_id.to_string(),
+            workspace_id: workspace_id.to_string(),
+            now_ms,
+            reply,
+        })
+    }
+
+    pub fn is_image_approved(&self, version_id: &str) -> Result<bool> {
+        let conn = self.open_read_connection()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM image_approvals WHERE version_id = ?1",
+            params![version_id],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let now_ms = system_now_ms();
+        self.send(move |reply| Request::SetSetting {
+            key: key.to_string(),
+            value: value.to_string(),
+            now_ms,
+            reply,
+        })
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.open_read_connection()?;
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// LLM token totals recorded separately from GPU attempts:
+    /// `(per-conversation tokens, per-job tokens)` for the given job.
+    pub fn llm_token_totals(&self, workspace_id: &str, job_id: Option<&str>) -> Result<(i64, i64)> {
+        let conn = self.open_read_connection()?;
+        let conversation: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(amount), 0) FROM usage \
+             WHERE workspace_id = ?1 AND kind = 'llm_tokens' AND unit = 'tokens'",
+            params![workspace_id],
+            |row| row.get(0),
+        )?;
+        let job = match job_id {
+            Some(id) => {
+                let total: i64 = conn.query_row(
+                    "SELECT COALESCE(SUM(amount), 0) FROM usage \
+                     WHERE job_id = ?1 AND kind = 'llm_tokens' AND unit = 'tokens'",
+                    params![id],
+                    |row| row.get(0),
+                )?;
+                total
+            }
+            None => 0,
+        };
+        Ok((conversation, job))
+    }
+
     /// Current schema version (`PRAGMA user_version`).
     pub fn schema_version(&self) -> Result<i64> {
         let conn = self.open_read_connection()?;
@@ -1115,6 +1352,122 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                     .map_err(StoreError::from);
                 let _ = reply.send(result);
             }
+            Request::UpsertBrief {
+                workspace_id,
+                brief_json,
+                now_ms,
+                reply,
+            } => {
+                let result = conn
+                    .execute(
+                        "INSERT INTO briefs (workspace_id, brief_json, updated_at) \
+                         VALUES (?1, ?2, ?3) \
+                         ON CONFLICT(workspace_id) DO UPDATE SET \
+                         brief_json = excluded.brief_json, updated_at = excluded.updated_at",
+                        params![workspace_id, brief_json, now_ms],
+                    )
+                    .and_then(|_| log_change(&conn, "brief", &workspace_id, "upsert", now_ms))
+                    .map(|_| ())
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
+            Request::InsertMessage { message, reply } => {
+                let result = conn
+                    .execute(
+                        "INSERT INTO messages (id, workspace_id, role, content, created_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            message.id,
+                            message.workspace_id,
+                            message.role,
+                            message.content,
+                            message.created_at_ms
+                        ],
+                    )
+                    .and_then(|_| {
+                        log_change(
+                            &conn,
+                            "message",
+                            &message.id,
+                            "create",
+                            message.created_at_ms,
+                        )
+                    })
+                    .map(|_| ())
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
+            Request::UpsertImageCard { card, reply } => {
+                let result = conn
+                    .execute(
+                        "INSERT INTO image_cards (id, workspace_id, asset_id, version_id, state, \
+                         stage, progress_percent, prompt, error, created_at, updated_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                         ON CONFLICT(id) DO UPDATE SET asset_id = excluded.asset_id, \
+                         version_id = excluded.version_id, state = excluded.state, \
+                         stage = excluded.stage, progress_percent = excluded.progress_percent, \
+                         prompt = excluded.prompt, error = excluded.error, \
+                         updated_at = excluded.updated_at",
+                        params![
+                            card.id,
+                            card.workspace_id,
+                            card.asset_id,
+                            card.version_id,
+                            card.state,
+                            card.stage,
+                            card.progress_percent,
+                            card.prompt,
+                            card.error,
+                            card.created_at_ms,
+                            card.updated_at_ms,
+                        ],
+                    )
+                    .and_then(|_| {
+                        log_change(&conn, "image_card", &card.id, "upsert", card.updated_at_ms)
+                    })
+                    .map(|_| ())
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
+            Request::ApproveImage {
+                version_id,
+                workspace_id,
+                now_ms,
+                reply,
+            } => {
+                let result = conn
+                    .execute(
+                        "INSERT INTO image_approvals (version_id, workspace_id, approved_at) \
+                         VALUES (?1, ?2, ?3) \
+                         ON CONFLICT(version_id) DO UPDATE SET \
+                         approved_at = excluded.approved_at",
+                        params![version_id, workspace_id, now_ms],
+                    )
+                    .and_then(|_| {
+                        log_change(&conn, "image_approval", &version_id, "upsert", now_ms)
+                    })
+                    .map(|_| ())
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
+            Request::SetSetting {
+                key,
+                value,
+                now_ms,
+                reply,
+            } => {
+                let result = conn
+                    .execute(
+                        "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, \
+                         updated_at = excluded.updated_at",
+                        params![key, value, now_ms],
+                    )
+                    .and_then(|_| log_change(&conn, "app_setting", &key, "upsert", now_ms))
+                    .map(|_| ())
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
         }
     }
 }
@@ -1270,10 +1623,10 @@ mod tests {
     fn migrations_from_empty_are_idempotent() {
         let root = temp_root("migrations");
         let store = Store::open(root.clone()).expect("open fresh store");
-        assert_eq!(store.schema_version().expect("version"), 3);
+        assert_eq!(store.schema_version().expect("version"), 4);
         drop(store);
         let reopened = Store::open(root.clone()).expect("reopen store");
-        assert_eq!(reopened.schema_version().expect("version"), 3);
+        assert_eq!(reopened.schema_version().expect("version"), 4);
         drop(reopened);
         let _ = fs::remove_dir_all(&root);
     }
@@ -1458,6 +1811,65 @@ mod tests {
         store.delete_profile("p1").expect("delete");
         assert!(store.list_profiles().expect("list").is_empty());
         assert!(store.list_catalog("p1").expect("catalog").is_empty());
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conversation_tables_persist_across_reopen() {
+        let root = temp_root("conversation");
+        let workspace_id = {
+            let store = Store::open(root.clone()).expect("open store");
+            let workspace = store.create_workspace("Chat").expect("workspace");
+            store
+                .upsert_brief_json(&workspace.id, "{\"title\":\"Chest\"}")
+                .expect("brief");
+            store
+                .insert_message(&workspace.id, "user", "make a chest")
+                .expect("user msg");
+            store
+                .insert_message(&workspace.id, "assistant", "here is the brief")
+                .expect("assistant msg");
+            store
+                .upsert_image_card(&ImageCard {
+                    id: "card-1".to_string(),
+                    workspace_id: workspace.id.clone(),
+                    asset_id: None,
+                    version_id: None,
+                    state: "creating".to_string(),
+                    stage: "Creating reference image".to_string(),
+                    progress_percent: None,
+                    prompt: "a chest".to_string(),
+                    error: None,
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                })
+                .expect("card");
+            store
+                .approve_image_version(&workspace.id, "version-9")
+                .expect("approve");
+            store
+                .set_setting("llm_token_budget", "5000")
+                .expect("setting");
+            assert!(store.is_image_approved("version-9").expect("approved"));
+            workspace.id.clone()
+        };
+        let store = Store::open(root.clone()).expect("reopen");
+        assert_eq!(
+            store.get_brief_json(&workspace_id).expect("brief"),
+            Some("{\"title\":\"Chest\"}".to_string())
+        );
+        let messages = store.list_messages(&workspace_id).expect("messages");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "user");
+        let cards = store.list_image_cards(&workspace_id).expect("cards");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].state, "creating");
+        assert!(store.is_image_approved("version-9").expect("approved"));
+        assert_eq!(
+            store.get_setting("llm_token_budget").expect("setting"),
+            Some("5000".to_string())
+        );
         drop(store);
         let _ = fs::remove_dir_all(&root);
     }

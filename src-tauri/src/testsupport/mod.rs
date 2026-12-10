@@ -49,6 +49,9 @@ pub enum OpenAiMode {
     UnauthorizedEchoKey,
     /// Tokens arrive slowly (drip) for cancellation tests.
     DripSlow,
+    /// A longer slow drip, so streamed tokens pass the core output
+    /// filter's holdback and reach the UI mid-stream (race tests).
+    DripSlowLong,
     /// First chunk is delayed far beyond test idle timeouts.
     HangFirst,
     /// Streams a function call instead of content.
@@ -124,7 +127,19 @@ async fn openai_chat(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    *state.last_body.lock().await = Some(body);
+    *state.last_body.lock().await = Some(body.clone());
+
+    // Structured specialist calls (Milestone 3 roles) are answered
+    // with valid JSON for the role that asked, whatever the chat
+    // mode: the first, natural reply is what the mode scripts.
+    if let Some(reply) = structured_role_reply(&body) {
+        let stream = futures_util::stream::iter(sse_events(&[&reply]));
+        return (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(stream),
+        )
+            .into_response();
+    }
 
     match state.mode {
         OpenAiMode::FailFirst500 if count == 1 => (
@@ -181,6 +196,26 @@ async fn openai_chat(
             )
                 .into_response()
         }
+        OpenAiMode::DripSlowLong => {
+            let stream = futures_util::stream::unfold(
+                sse_events(&[
+                    "Hello ", "from ", "Molly. ", "Here ", "is ", "your ", "reply ", "about ",
+                    "that ", "chest. ",
+                ]),
+                |mut rest| async {
+                    if rest.is_empty() {
+                        return None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    Some((rest.remove(0), rest))
+                },
+            );
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(stream),
+            )
+                .into_response()
+        }
         OpenAiMode::HangFirst => {
             // One chunk, delayed far beyond any test idle timeout.
             let stream = futures_util::stream::once(async {
@@ -208,6 +243,39 @@ async fn openai_chat(
             )
                 .into_response()
         }
+    }
+}
+
+/// Answers a structured role call by the shape it asked for. The
+/// detection keys off the instruction wording in
+/// `agents::roles`, mirroring what a real model would return.
+fn structured_role_reply(body: &Value) -> Option<String> {
+    let text = body.to_string();
+    if !text.contains("Return only a JSON object") {
+        return None;
+    }
+    if text.contains("imagePrompt") {
+        Some(
+            "{\"imagePrompt\": \"a reference picture of a worn treasure chest, three-quarter view\", \
+             \"localizedEdit\": false}"
+                .to_string(),
+        )
+    } else if text.contains("requestedTool") {
+        Some(
+            "{\"brief\": {\"title\": \"Worn treasure chest\", \"intendedUse\": \"mobile game\", \
+             \"mustHaves\": [\"curved lid\", \"iron bands\"], \"preferences\": [], \
+             \"style\": \"stylised\", \"materials\": [\"wood\", \"iron\"], \
+             \"polygonTarget\": 5000}, \"requestedTool\": null}"
+                .to_string(),
+        )
+    } else if text.contains("\"route\"") {
+        Some(
+            "{\"prompt\": \"a worn treasure chest with a curved lid and iron bands, stylised\", \
+             \"route\": \"text\"}"
+                .to_string(),
+        )
+    } else {
+        None
     }
 }
 
@@ -241,6 +309,9 @@ pub enum MollyMode {
     ImageOnly,
     /// Capabilities: no inputs reported.
     UnknownCapabilities,
+    /// An image service: text in, image out, real progress, no
+    /// region edits. Results are PNG bytes.
+    ImageService,
 }
 
 #[derive(Debug, Clone)]
@@ -313,6 +384,7 @@ async fn molly_capabilities(State(state): State<Arc<MollyState>>) -> Response {
     let (inputs, outputs): (&[&str], &[&str]) = match state.mode {
         MollyMode::ImageOnly => (&["image"], &["glb"]),
         MollyMode::UnknownCapabilities => (&[], &["glb"]),
+        MollyMode::ImageService => (&["text"], &["image"]),
         _ => (&["text", "image"], &["glb", "image"]),
     };
     Json(json!({
@@ -320,7 +392,7 @@ async fn molly_capabilities(State(state): State<Arc<MollyState>>) -> Response {
         "inputs": inputs,
         "outputs": outputs,
         "supportsEdit": true,
-        "supportsRegionEdit": false,
+        "supportsRegionEdit": state.mode != MollyMode::ImageService,
         "supportsMultiView": false,
         "supportsTexturing": true,
         "reportsProgress": true,
@@ -408,6 +480,16 @@ async fn molly_result(State(state): State<Arc<MollyState>>, Path(id): Path<Strin
     };
     if job.cancelled || job.polls <= 1 {
         return (StatusCode::CONFLICT, Json(json!({"error": "not ready"}))).into_response();
+    }
+    if state.mode == MollyMode::ImageService {
+        // A real 1x1 PNG so image-version handling sees image bytes.
+        use base64::Engine as _;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+            )
+            .expect("png fixture");
+        return ([(header::CONTENT_TYPE, "image/png")], Bytes::from(png)).into_response();
     }
     let bytes = build_cube_glb(1.0);
     (

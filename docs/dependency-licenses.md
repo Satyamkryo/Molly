@@ -17,7 +17,8 @@ Direct dependencies:
 - npm: `react`, `react-dom`, `three`, `@react-three/fiber`,
   `@react-three/drei`, `@tauri-apps/api`, `@tauri-apps/plugin-dialog`;
   dev: `vite`, `@vitejs/plugin-react`, `typescript`, `@types/three`,
-  `@types/react`, `@types/react-dom`, `@tauri-apps/cli`.
+  `@types/react`, `@types/react-dom`, `@tauri-apps/cli`, `vitest` (MIT,
+  frontend tests only).
 
 Flagged with GPL/AGPL/LGPL in the licence string:
 
@@ -600,7 +601,7 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | zune-core | 0.5.4 | MIT OR Apache-2.0 OR Zlib |
 | zune-jpeg | 0.5.15 | MIT OR Apache-2.0 OR Zlib |
 
-## npm packages (135)
+## npm packages (169)
 
 | Package | Version | License |
 |---|---|---|
@@ -647,6 +648,8 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | @types/babel__generator | 7.27.1 | MIT |
 | @types/babel__template | 7.4.4 | MIT |
 | @types/babel__traverse | 7.28.0 | MIT |
+| @types/chai | 5.2.3 | MIT |
+| @types/deep-eql | 4.0.2 | MIT |
 | @types/draco3d | 1.4.10 | MIT |
 | @types/estree | 1.0.11 | MIT |
 | @types/offscreencanvas | 2019.7.3 | MIT |
@@ -659,24 +662,39 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | @use-gesture/core | 10.3.1 | MIT |
 | @use-gesture/react | 10.3.1 | MIT |
 | @vitejs/plugin-react | 4.7.0 | MIT |
+| @vitest/expect | 3.2.7 | MIT |
+| @vitest/mocker | 3.2.7 | MIT |
+| @vitest/pretty-format | 3.2.7 | MIT |
+| @vitest/runner | 3.2.7 | MIT |
+| @vitest/snapshot | 3.2.7 | MIT |
+| @vitest/spy | 3.2.7 | MIT |
+| @vitest/utils | 3.2.7 | MIT |
 | @webgpu/types | 0.1.74 | BSD-3-Clause |
+| assertion-error | 2.0.1 | MIT |
 | base64-js | 1.5.1 | MIT |
 | baseline-browser-mapping | 2.11.43 | Apache-2.0 |
 | bidi-js | 1.1.0 | MIT |
 | browserslist | 4.29.6 | MIT |
 | buffer | 6.0.3 | MIT |
+| cac | 6.7.14 | MIT |
 | camera-controls | 3.1.2 | MIT |
 | caniuse-lite | 1.0.30001832 | CC-BY-4.0 |
+| chai | 5.3.3 | MIT |
+| check-error | 2.1.3 | MIT |
 | convert-source-map | 2.0.0 | MIT |
 | cross-env | 7.0.3 | MIT |
 | cross-spawn | 7.1.2 | MIT |
 | csstype | 3.2.4 | MIT |
 | debug | 4.4.3 | MIT |
+| deep-eql | 5.0.2 | MIT |
 | detect-gpu | 5.0.70 | MIT |
 | draco3d | 1.5.9 | Apache-2.0 |
 | electron-to-chromium | 1.5.505 | ISC |
+| es-module-lexer | 1.7.0 | MIT |
 | esbuild | 0.25.12 | MIT |
 | escalade | 3.2.0 | MIT |
+| estree-walker | 3.0.3 | MIT |
+| expect-type | 1.4.0 | Apache-2.0 |
 | fdir | 6.5.0 | MIT |
 | fflate | 0.6.11 | MIT |
 | fflate | 0.8.4 | MIT |
@@ -689,17 +707,22 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | isexe | 2.0.0 | ISC |
 | its-fine | 2.1.1 | MIT |
 | js-tokens | 4.0.0 | MIT |
+| js-tokens | 9.0.1 | MIT |
 | jsesc | 3.1.0 | MIT |
 | json5 | 2.2.3 | MIT |
 | lie | 3.3.0 | MIT |
+| loupe | 3.2.1 | MIT |
 | lru-cache | 5.1.1 | ISC |
 | maath | 0.10.8 | MIT |
+| magic-string | 0.30.21 | MIT |
 | meshline | 3.3.1 | MIT |
 | meshoptimizer | 0.22.0 | MIT |
 | ms | 2.1.3 | MIT |
 | nanoid | 3.3.20 | MIT |
 | node-releases | 2.0.69 | MIT |
 | path-key | 3.1.1 | MIT |
+| pathe | 2.0.3 | MIT |
+| pathval | 2.0.1 | MIT |
 | picocolors | 1.1.1 | ISC |
 | picomatch | 4.0.7 | MIT |
 | postcss | 8.5.34 | MIT |
@@ -715,15 +738,24 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | semver | 6.3.2 | ISC |
 | shebang-command | 2.0.0 | MIT |
 | shebang-regex | 3.0.0 | MIT |
+| siginfo | 2.0.0 | ISC |
 | source-map-js | 1.3.0 | BSD-3-Clause |
+| stackback | 0.0.2 | MIT |
 | stats-gl | 2.4.2 | MIT |
 | stats.js | 0.17.0 | MIT |
+| std-env | 3.10.0 | MIT |
+| strip-literal | 3.1.0 | MIT |
 | suspend-react | 0.1.3 | MIT |
 | three | 0.170.0 | MIT |
 | three | 0.180.0 | MIT |
 | three-mesh-bvh | 0.8.3 | MIT |
 | three-stdlib | 2.36.1 | MIT |
+| tinybench | 2.9.0 | MIT |
+| tinyexec | 0.3.2 | MIT |
 | tinyglobby | 0.2.17 | MIT |
+| tinypool | 1.1.1 | MIT |
+| tinyrainbow | 2.0.0 | MIT |
+| tinyspy | 4.0.6 | MIT |
 | troika-three-text | 0.52.5 | MIT |
 | troika-three-utils | 0.52.5 | MIT |
 | troika-worker-utils | 0.52.0 | MIT |
@@ -733,9 +765,12 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | use-sync-external-store | 1.7.0 | MIT |
 | utility-types | 3.11.0 | MIT |
 | vite | 6.4.6 | MIT |
+| vite-node | 3.2.4 | MIT |
+| vitest | 3.2.7 | MIT |
 | webgl-constants | 1.1.1 | UNKNOWN |
 | webgl-sdf-generator | 1.1.1 | MIT |
 | which | 2.0.2 | ISC |
+| why-is-node-running | 2.3.0 | MIT |
 | yallist | 3.1.1 | ISC |
 | zustand | 4.5.7 | MIT |
 | zustand | 5.1.0 | MIT |

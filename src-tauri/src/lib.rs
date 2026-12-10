@@ -43,14 +43,22 @@ use tauri::ipc::Channel;
 use tauri::Manager;
 use tokio::sync::mpsc;
 
+use agents::brief::Brief;
 use agents::chat_stream::{ChatMessage, ChatStreamProvider};
+use agents::conversation::{
+    ConfirmOutcome, ConversationCore, DeliverySink, ModelBackend, ProtocolModelBackend, Region,
+    TokenSink, SETTINGS_ACTION,
+};
+use agents::delivery::{DeliveryEvent, DeliveryKind};
 use agents::openai::OpenAiCompatibleProvider;
+use agents::scheduler::{LlmScheduler, TokenBudget};
 use jobs::JobEngine;
 use secrets::SecretStore;
 use store::{
-    Asset, AssetVersion, AssetWithVersions, CatalogModel, ConnectionProfile, ExportRecord, Store,
-    Workspace,
+    Asset, AssetVersion, AssetWithVersions, CatalogModel, ConnectionProfile, ExportRecord,
+    ImageCard, Message, Store, Workspace,
 };
+use tauri::Emitter;
 use tools::Registry;
 
 #[derive(Clone, Serialize)]
@@ -191,6 +199,103 @@ pub struct CancelOutcome {
     pub message: String,
 }
 
+/// Result of one `send_message` turn, as the UI sees it.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnDto {
+    pub reply: String,
+    pub brief: Option<Brief>,
+    pub brief_rejected: bool,
+    pub refused_tool_request: Option<String>,
+    pub stopped: bool,
+    pub tokens: i64,
+}
+
+/// Outcome of the explicit Make-it confirmation. `started` means a
+/// background generation is running (its events arrive through the
+/// delivery queue); every other outcome preserves the brief and
+/// starts nothing.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmDto {
+    pub outcome: String,
+    pub message: Option<String>,
+    pub settings_action: Option<String>,
+    pub path: Option<String>,
+}
+
+/// A marked rectangle on a reference image, as fractions 0..1.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionInput {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Workflow-adapter backend behind the conversation core's
+/// `ModelBackend` seam: the adapter's GLB provider, unchanged.
+struct WorkflowModelBackend {
+    provider: adapters::comfyui::ComfyUiGenerationProvider,
+}
+
+#[async_trait::async_trait]
+impl ModelBackend for WorkflowModelBackend {
+    async fn generate_model(
+        &self,
+        prompt: Option<String>,
+        image_base64: Option<String>,
+        external_id: &str,
+        params: serde_json::Value,
+        cancelled: &AtomicBool,
+        progress: &tools::ProgressCallback,
+        on_submission_unknown: &Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Vec<u8>, String> {
+        let request = tools::GenerationRequest {
+            prompt,
+            image_base64: image_base64.map(|i| vec![i]).unwrap_or_default(),
+            external_job_id: external_id.to_string(),
+            params,
+        };
+        use tools::GenerationProvider as _;
+        self.provider
+            .generate_glb(&request, cancelled, progress, on_submission_unknown)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Delivery sink that forwards released events to the window. The
+/// delivery queue in the core decides when an event may be shown;
+/// this only carries what it releases.
+fn delivery_sink(app: tauri::AppHandle) -> DeliverySink {
+    Arc::new(move |event: DeliveryEvent| {
+        let _ = app.emit("molly-delivery", event);
+    })
+}
+
+/// Resolves the generation backend and its reported capabilities for
+/// one profile. Capability failures are plain messages — never a
+/// placeholder presented as a working service.
+async fn generation_backend(
+    state: &AppState,
+    profile: &ConnectionProfile,
+) -> Result<(Arc<dyn ModelBackend>, service_protocol::ServiceCapabilities), String> {
+    let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
+    if profile.adapter == models::profiles::ADAPTER_WORKFLOW {
+        let provider = adapters::comfyui::ComfyUiGenerationProvider::new(
+            &profile.base_url,
+            workflow_template_for(profile),
+        )?;
+        let caps = provider.capabilities();
+        return Ok((Arc::new(WorkflowModelBackend { provider }), caps));
+    }
+    let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?;
+    let caps = client.capabilities().await.map_err(|e| e.to_string())?;
+    Ok((Arc::new(ProtocolModelBackend { client }), caps))
+}
+
 /// Application state shared by commands: one store (single writer
 /// thread inside), the built-in tool registry, the job engine, the
 /// credential store, and the in-flight cancellation flags by job id.
@@ -201,6 +306,9 @@ struct AppState {
     engine: JobEngine,
     secrets: Arc<dyn SecretStore>,
     cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// Milestone 3 conversation core: brief, roles, scheduler and
+    /// the delivery queue shared by chat and background jobs.
+    core: Arc<ConversationCore>,
 }
 
 const RENDER_WIDTH: u32 = 512;
@@ -795,6 +903,369 @@ async fn cancel_job(
     })
 }
 
+// -- Milestone 3 commands: conversation, brief, delivery -------------
+
+/// One chat turn through the conversation core. Tokens stream on the
+/// channel (already output-filtered); released job events arrive on
+/// the `molly-delivery` window event. Ordinary chat never starts a
+/// generation — see `confirm_generation`.
+#[tauri::command]
+async fn send_message(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    workspace_id: String,
+    text: String,
+    on_token: Channel<ChatStreamEvent>,
+) -> Result<TurnDto, String> {
+    let sink = delivery_sink(app);
+    let started = Instant::now();
+    let channel = Arc::new(on_token);
+    let on_token_sink: TokenSink = Arc::new(move |token: String| {
+        let _ = channel.send(ChatStreamEvent {
+            token,
+            first_token_ms: None,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
+    });
+    let outcome = state
+        .core
+        .turn(&workspace_id, &text, &on_token_sink, &sink)
+        .await?;
+    Ok(TurnDto {
+        reply: outcome.reply_text,
+        brief: outcome.brief,
+        brief_rejected: outcome.brief_rejected,
+        refused_tool_request: outcome.refused_tool_request,
+        stopped: outcome.stopped,
+        tokens: outcome.tokens,
+    })
+}
+
+/// Stops the streaming reply only. Running generations continue.
+#[tauri::command]
+fn stop_reply(state: tauri::State<'_, AppState>, workspace_id: String) {
+    state.core.stop_reply(&workspace_id);
+}
+
+#[tauri::command]
+fn get_brief(
+    state: tauri::State<'_, AppState>,
+    workspace_id: String,
+) -> Result<Option<Brief>, String> {
+    agents::brief::load_brief(&state.store, &workspace_id)
+}
+
+/// Persists a user-edited brief (validated in the core before it is
+/// stored). Running jobs keep the frozen copies they started with.
+#[tauri::command]
+fn update_brief(
+    state: tauri::State<'_, AppState>,
+    workspace_id: String,
+    brief: Brief,
+) -> Result<Brief, String> {
+    agents::brief::save_brief(&state.store, &workspace_id, &brief)
+}
+
+/// The explicit confirmation action — the only chat path that can
+/// start a generation. Freezes the brief, asks Creator for the
+/// prompt, routes by the service's real capabilities, and runs the
+/// job in the background, feeding the delivery queue. A missing
+/// service (or a missing approved picture) preserves the brief,
+/// starts nothing, and offers the relevant Settings action.
+#[tauri::command]
+async fn confirm_generation(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    workspace_id: String,
+    profile_id: Option<String>,
+    approved_image_version_id: Option<String>,
+) -> Result<ConfirmDto, String> {
+    let profile =
+        models::profiles::resolve_generation_profile(&state.store, profile_id.as_deref())?;
+    let Some(profile) = profile else {
+        return Ok(ConfirmDto {
+            outcome: "missingService".to_string(),
+            message: Some(agents::conversation::MISSING_SERVICE_MESSAGE.to_string()),
+            settings_action: Some(SETTINGS_ACTION.to_string()),
+            path: None,
+        });
+    };
+    let (backend, caps) = match generation_backend(&state, &profile).await {
+        Ok(pair) => pair,
+        Err(message) => {
+            return Ok(ConfirmDto {
+                outcome: "missingService".to_string(),
+                message: Some(message),
+                settings_action: Some(SETTINGS_ACTION.to_string()),
+                path: None,
+            });
+        }
+    };
+    let outcome = state
+        .core
+        .prepare_generation(
+            &workspace_id,
+            approved_image_version_id.as_deref(),
+            Some(&caps),
+        )
+        .await?;
+    match outcome {
+        ConfirmOutcome::Prepared(prepared) => {
+            let path = prepared.path.name().to_string();
+            let core = state.core.clone();
+            let engine = state.engine.clone();
+            let cancels = state.cancel_flags.clone();
+            let sink = delivery_sink(app);
+            tokio::spawn(async move {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                // Errors reach the user as delivery events; the spawn
+                // result itself has nowhere useful to go.
+                let _ = core
+                    .execute_generation(
+                        &prepared,
+                        &engine,
+                        backend.as_ref(),
+                        &cancelled,
+                        Some(cancels),
+                        &sink,
+                    )
+                    .await;
+            });
+            Ok(ConfirmDto {
+                outcome: "started".to_string(),
+                message: None,
+                settings_action: None,
+                path: Some(path),
+            })
+        }
+        ConfirmOutcome::MissingService { message } => Ok(ConfirmDto {
+            outcome: "missingService".to_string(),
+            message: Some(message),
+            settings_action: Some(SETTINGS_ACTION.to_string()),
+            path: None,
+        }),
+        ConfirmOutcome::MissingBrief { message } => Ok(ConfirmDto {
+            outcome: "missingBrief".to_string(),
+            message: Some(message),
+            settings_action: None,
+            path: None,
+        }),
+        ConfirmOutcome::NeedsReferenceImage { message } => Ok(ConfirmDto {
+            outcome: "needsReferenceImage".to_string(),
+            message: Some(message),
+            settings_action: None,
+            path: None,
+        }),
+        ConfirmOutcome::NeedsApproval { message } => Ok(ConfirmDto {
+            outcome: "needsApproval".to_string(),
+            message: Some(message),
+            settings_action: None,
+            path: None,
+        }),
+    }
+}
+
+/// Starts one reference picture: the card appears as soon as the
+/// Artist starts, the image service runs in the background, and the
+/// same card is moved (one `card_moved` event) when it lands.
+#[tauri::command]
+async fn start_reference_image(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    workspace_id: String,
+) -> Result<ImageCard, String> {
+    let profile = models::profiles::resolve_generation_profile(&state.store, None)?
+        .ok_or_else(|| agents::conversation::MISSING_SERVICE_MESSAGE.to_string())?;
+    if profile.adapter == models::profiles::ADAPTER_WORKFLOW {
+        return Err(
+            "That service makes models, not reference pictures. Connect a picture \
+             service in Settings → Models, or describe the model in words instead."
+                .to_string(),
+        );
+    }
+    let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
+    let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?;
+    let brief_text = agents::brief::load_brief(&state.store, &workspace_id)?
+        .map(|b| agents::roles::prompt_from_brief(&b))
+        .unwrap_or_else(|| "a reference picture for this workspace".to_string());
+    let card = state
+        .core
+        .begin_image_card(&workspace_id, "Creating reference image")?;
+    let sink = delivery_sink(app);
+    state.core.deliver_event(
+        DeliveryEvent::for_card(
+            &workspace_id,
+            &card.id,
+            DeliveryKind::CardStarted {
+                stage: "Creating reference image".to_string(),
+                percent: None,
+            },
+        ),
+        &sink,
+    );
+    let core = state.core.clone();
+    let card_for_task = card.clone();
+    tokio::spawn(async move {
+        let _ = core
+            .complete_reference_image(&card_for_task, &brief_text, &client, &sink)
+            .await;
+    });
+    Ok(card)
+}
+
+/// Sends a comment on a marked region of an exact image version to
+/// the Artist role (through the core). A localized edit is used
+/// when the service supports it; otherwise the core explains that
+/// other details may change. The new version is not approved by
+/// this request, and the previous version stays available.
+#[tauri::command]
+async fn comment_on_image(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    workspace_id: String,
+    card_id: String,
+    parent_version_id: String,
+    region: RegionInput,
+    comment: String,
+) -> Result<ImageCard, String> {
+    let region = Region {
+        x: region.x,
+        y: region.y,
+        width: region.width,
+        height: region.height,
+    }
+    .validated()?;
+    if comment.trim().is_empty() {
+        return Err("Write what you would like changed first.".to_string());
+    }
+    let card = state
+        .store
+        .get_image_card(&card_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "that picture card no longer exists".to_string())?;
+    if card.workspace_id != workspace_id {
+        return Err("that picture belongs to a different workspace".to_string());
+    }
+    let profile = models::profiles::resolve_generation_profile(&state.store, None)?
+        .ok_or_else(|| agents::conversation::MISSING_SERVICE_MESSAGE.to_string())?;
+    if profile.adapter == models::profiles::ADAPTER_WORKFLOW {
+        return Err(
+            "That service can't revise reference pictures. Connect a picture \
+             service in Settings → Models."
+                .to_string(),
+        );
+    }
+    let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
+    let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?;
+    let sink = delivery_sink(app);
+    state.core.deliver_event(
+        DeliveryEvent::for_card(
+            &workspace_id,
+            &card.id,
+            DeliveryKind::CardStarted {
+                stage: "Creating revised reference picture".to_string(),
+                percent: None,
+            },
+        ),
+        &sink,
+    );
+    let core = state.core.clone();
+    let card_for_task = card.clone();
+    tokio::spawn(async move {
+        let _ = core
+            .complete_image_edit(
+                &card_for_task,
+                &parent_version_id,
+                region,
+                &comment,
+                &client,
+                &sink,
+            )
+            .await;
+    });
+    Ok(card)
+}
+
+/// Approves one exact image version for Creator to receive.
+#[tauri::command]
+fn approve_image(
+    state: tauri::State<'_, AppState>,
+    workspace_id: String,
+    version_id: String,
+) -> Result<(), String> {
+    state.core.approve_image(&workspace_id, &version_id)
+}
+
+/// The image bytes of one version as a data URL (avatars and card
+/// pictures never travel as raw model text).
+#[tauri::command]
+fn get_image_data(state: tauri::State<'_, AppState>, version_id: String) -> Result<String, String> {
+    use base64::Engine as _;
+    let version = state
+        .store
+        .get_version(&version_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "that picture version no longer exists".to_string())?;
+    let bytes = state
+        .store
+        .read_blob(&version.blob_hash)
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "data:{};base64,{}",
+        version.mime,
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+
+#[tauri::command]
+fn list_image_cards(
+    state: tauri::State<'_, AppState>,
+    workspace_id: String,
+) -> Result<Vec<ImageCard>, String> {
+    state
+        .store
+        .list_image_cards(&workspace_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_messages(
+    state: tauri::State<'_, AppState>,
+    workspace_id: String,
+) -> Result<Vec<Message>, String> {
+    state
+        .store
+        .list_messages(&workspace_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Sets the per-conversation LLM token budget (0 clears it). The
+/// scheduler stops and explains before it would be exceeded.
+#[tauri::command]
+fn set_llm_token_budget(
+    state: tauri::State<'_, AppState>,
+    budget_tokens: i64,
+) -> Result<(), String> {
+    let budget = if budget_tokens > 0 {
+        Some(budget_tokens)
+    } else {
+        None
+    };
+    state.core.scheduler().set_budget(TokenBudget {
+        per_conversation: budget,
+        per_job: None,
+    });
+    state
+        .store
+        .set_setting("llm_token_budget", &budget_tokens.to_string())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_llm_token_budget(state: tauri::State<'_, AppState>) -> Option<i64> {
+    state.core.scheduler().budget().per_conversation
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -812,12 +1283,42 @@ pub fn run() {
                     recovered.len()
                 );
             }
+            let secrets: Arc<dyn SecretStore> = Arc::new(secrets::KeyringSecretStore::default());
+            let budget = store
+                .get_setting("llm_token_budget")
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|v| *v > 0);
+            let scheduler = Arc::new(LlmScheduler::new(TokenBudget {
+                per_conversation: budget,
+                per_job: None,
+            }));
+            let store_for_factory = store.clone();
+            let secrets_for_factory = secrets.clone();
+            let provider_factory: agents::conversation::ProviderFactory = Arc::new(move || {
+                resolve_chat_provider(&store_for_factory, secrets_for_factory.as_ref())
+                    .ok()
+                    .flatten()
+                    .map(|provider| {
+                        let name = provider.model().to_string();
+                        (Arc::new(provider) as Arc<dyn ChatStreamProvider>, name)
+                    })
+            });
+            let core = Arc::new(ConversationCore::new(
+                store.clone(),
+                scheduler,
+                provider_factory,
+                registry.manifests(),
+                Arc::new(clock::SystemClock),
+            ));
             app.manage(AppState {
                 store,
                 registry,
                 engine,
-                secrets: Arc::new(secrets::KeyringSecretStore::default()),
+                secrets,
                 cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+                core,
             });
             Ok(())
         })
@@ -840,7 +1341,20 @@ pub fn run() {
             list_model_catalog,
             add_manual_model,
             service_capabilities,
-            cancel_job
+            cancel_job,
+            send_message,
+            stop_reply,
+            get_brief,
+            update_brief,
+            confirm_generation,
+            start_reference_image,
+            comment_on_image,
+            approve_image,
+            get_image_data,
+            list_image_cards,
+            list_messages,
+            set_llm_token_budget,
+            get_llm_token_budget
         ])
         .run(tauri::generate_context!())
         .expect("error while running Molly");

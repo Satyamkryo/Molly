@@ -103,7 +103,8 @@ Direct dependencies:
 - npm: `react`, `react-dom`, `three`, `@react-three/fiber`,
   `@react-three/drei`, `@tauri-apps/api`, `@tauri-apps/plugin-dialog`;
   dev: `vite`, `@vitejs/plugin-react`, `typescript`, `@types/three`,
-  `@types/react`, `@types/react-dom`, `@tauri-apps/cli`.
+  `@types/react`, `@types/react-dom`, `@tauri-apps/cli`, `vitest` (MIT,
+  frontend tests only).
 
 Flagged with GPL/AGPL/LGPL in the licence string:
 

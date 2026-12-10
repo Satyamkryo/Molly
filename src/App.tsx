@@ -1,8 +1,33 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import Viewer from "./viewer/Viewer";
 import ModelsSettings from "./settings/ModelsSettings";
-import { streamChat } from "./agents/chat";
+import {
+  approveImage as approveImageCmd,
+  commentOnImage,
+  confirmGeneration,
+  getBrief,
+  getImageData,
+  getTokenBudget,
+  listImageCards,
+  listMessages,
+  sendMessage,
+  setTokenBudget,
+  startReferenceImage,
+  stopReply as stopReplyCmd,
+  updateBrief,
+} from "./agents/chat";
+import BriefCard from "./chat/BriefCard";
+import ImageModal from "./chat/ImageModal";
+import {
+  chatReducer,
+  initialChatState,
+  type Brief,
+  type ChatItem,
+  type DeliveryEvent,
+  type Region,
+} from "./chat/reducer";
 
 interface Workspace {
   id: string;
@@ -46,12 +71,6 @@ interface AssetBundle {
   versions: AssetVersion[];
 }
 
-interface GenerateOutcome {
-  job: { id: string; status: string };
-  asset: AssetBundle["asset"];
-  version: AssetVersion;
-}
-
 interface ExportOutcome {
   record: { id: string; versionId: string; path: string; byteLen: number };
   fileName: string;
@@ -62,11 +81,6 @@ interface ProfileSummary {
   kind: string;
   modelId: string | null;
   adapter: string;
-}
-
-interface ChatLine {
-  who: "user" | "assistant";
-  text: string;
 }
 
 function traitSummary(traits: AssetTraits): string {
@@ -83,8 +97,6 @@ export default function App() {
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [newWorkspaceTitle, setNewWorkspaceTitle] = useState("");
   const [bundles, setBundles] = useState<AssetBundle[]>([]);
-  const [prompt, setPrompt] = useState("");
-  const [modelName, setModelName] = useState("");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("Loading your workspace…");
   const [glbUrl, setGlbUrl] = useState<string | null>(null);
@@ -92,14 +104,17 @@ export default function App() {
   const [fps, setFps] = useState<number | null>(null);
   const [view, setView] = useState<"chat" | "settings">("chat");
   const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
-  const [chatLines, setChatLines] = useState<ChatLine[]>([
-    {
-      who: "assistant",
-      text: "I'm Molly. Tell me what you'd like to make, and we'll shape it together.",
-    },
-  ]);
-  const [chatInput, setChatInput] = useState("");
-  const [chatBusy, setChatBusy] = useState(false);
+  // Chat state lives in the pure reducer: job events update items
+  // only, so the draft, caret and focus survive any background job.
+  const [chatState, dispatch] = useReducer(chatReducer, initialChatState);
+  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
+  const [budgetInput, setBudgetInput] = useState("");
+  const bundlesRef = useRef<AssetBundle[]>([]);
+  const approvedRef = useRef<string | null>(null);
+  approvedRef.current = chatState.approvedImageVersionId;
+  useEffect(() => {
+    bundlesRef.current = bundles;
+  }, [bundles]);
 
   const chatProfile = profiles.find((p) => p.kind === "chat" && p.modelId);
   const chatModelName = chatProfile?.modelId ?? null;
@@ -118,6 +133,111 @@ export default function App() {
     void loadProfiles();
   }, [loadProfiles]);
 
+  useEffect(() => {
+    void getTokenBudget()
+      .then((budget) => {
+        if (budget !== null) setBudgetInput(String(budget));
+      })
+      .catch(() => {});
+  }, []);
+
+  // Released delivery events from the core. The core decides when
+  // each may be shown; this only applies them (in order) and loads
+  // image bytes for a moved card.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listen<DeliveryEvent>("molly-delivery", (event) => {
+      const delivery = event.payload;
+      dispatch({ type: "delivery", event: delivery });
+      const kind = delivery.kind;
+      if (kind.kind === "cardMoved" && delivery.cardId && kind.versionId) {
+        const cardId = delivery.cardId;
+        const versionId = kind.versionId;
+        void getImageData(versionId)
+          .then((url) =>
+            dispatch({
+              type: "image_data_loaded",
+              cardId,
+              versionId,
+              imageDataUrl: url,
+              approved: approvedRef.current === versionId,
+            }),
+          )
+          .catch(() => {});
+      }
+      if (kind.kind === "completed" && kind.versionId) {
+        for (const bundle of bundlesRef.current) {
+          const version = bundle.versions.find((v) => v.id === kind.versionId);
+          if (version) {
+            viewVersionRef.current(version);
+            break;
+          }
+        }
+      }
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const loadConversation = useCallback(async (id: string) => {
+    dispatch({ type: "reset" });
+    try {
+      const messages = await listMessages(id);
+      if (messages.length > 0) {
+        dispatch({ type: "history_loaded", messages });
+      } else {
+        dispatch({
+          type: "token",
+          text: "I'm Molly. Tell me what you'd like to make, and we'll shape it together.",
+        });
+      }
+      const brief = await getBrief(id);
+      if (brief) dispatch({ type: "brief_proposed", brief });
+      const cards = await listImageCards(id);
+      if (cards.length > 0) {
+        dispatch({
+          type: "cards_loaded",
+          cards: cards.map((c) => ({
+            cardId: c.id,
+            versionId: c.versionId,
+            state: (c.state === "ready" || c.state === "failed" ? c.state : "creating") as
+              | "creating"
+              | "ready"
+              | "failed",
+            stage: c.stage,
+            percent: c.progressPercent,
+          })),
+        });
+        for (const card of cards) {
+          if (card.versionId) {
+            const versionId = card.versionId;
+            void getImageData(versionId)
+              .then((url) =>
+                dispatch({
+                  type: "image_data_loaded",
+                  cardId: card.id,
+                  versionId,
+                  imageDataUrl: url,
+                  approved: false,
+                }),
+              )
+              .catch(() => {});
+          }
+        }
+      }
+    } catch {
+      // Browser-only preview: the greeting stays the token above.
+    }
+  }, []);
+
   const refreshAssets = useCallback(async (id: string) => {
     const result = await invoke<AssetBundle[]>("list_assets", { workspaceId: id });
     setBundles(result);
@@ -130,6 +250,9 @@ export default function App() {
       `Version ${version.versionNumber} · ${version.traits.triangleCount.toLocaleString()} triangles · ${traitSummary(version.traits)}`,
     );
   }, []);
+
+  const viewVersionRef = useRef(viewVersion);
+  viewVersionRef.current = viewVersion;
 
   // Load workspaces once; create a first one when there is none yet.
   useEffect(() => {
@@ -149,6 +272,7 @@ export default function App() {
         const first = list[0];
         setWorkspaceId(first.id);
         await refreshAssets(first.id);
+        await loadConversation(first.id);
         if (!cancelled) {
           setStatus(
             list.length === 1 && first.title === "My first model"
@@ -165,13 +289,14 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [refreshAssets]);
+  }, [refreshAssets, loadConversation]);
 
   const selectWorkspace = async (id: string) => {
     setWorkspaceId(id);
     setBusy(true);
     try {
       await refreshAssets(id);
+      await loadConversation(id);
       setStatus("Workspace loaded.");
     } catch (error) {
       setStatus(`Could not load that workspace: ${String(error)}`);
@@ -197,32 +322,6 @@ export default function App() {
     }
   };
 
-  const runGenerate = async () => {
-    const text = prompt.trim();
-    if (!text || !workspaceId || busy) return;
-    setBusy(true);
-    setStatus("Making your model…");
-    try {
-      const outcome = await invoke<GenerateOutcome>("run_generate", {
-        workspaceId,
-        prompt: text,
-        name: modelName.trim() ? modelName.trim() : null,
-        profileId: generationProfile?.id ?? null,
-        imageBase64: null,
-      });
-      setPrompt("");
-      await refreshAssets(workspaceId);
-      viewVersion(outcome.version);
-      setStatus(
-        "Here's your model — drag to look around it. Export it whenever you're ready.",
-      );
-    } catch (error) {
-      setStatus(`I couldn't make that model just now: ${String(error)}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const exportVersion = async (version: AssetVersion) => {
     if (busy) return;
     setBusy(true);
@@ -240,44 +339,273 @@ export default function App() {
   };
 
   const sendChat = async () => {
-    const text = chatInput.trim();
-    if (!text || chatBusy) return;
-    setChatInput("");
-    setChatBusy(true);
-    setChatLines((prev) => [
-      ...prev,
-      { who: "user", text },
-      { who: "assistant", text: "" },
-    ]);
+    const text = chatState.draft.trim();
+    if (!text || !workspaceId || chatState.replyStreaming) return;
+    dispatch({
+      type: "user_sent",
+      id: `u-${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
+      text,
+    });
     try {
-      await streamChat(text, (event) => {
-        if (!event.token) return;
-        setChatLines((prev) => {
-          const next = [...prev];
-          const last = next[next.length - 1];
-          if (last && last.who === "assistant") {
-            next[next.length - 1] = { ...last, text: last.text + event.token };
-          }
-          return next;
-        });
+      const dto = await sendMessage(workspaceId, text, (token) => {
+        dispatch({ type: "token", text: token });
       });
+      if (dto.brief) {
+        dispatch({ type: "brief_proposed", brief: dto.brief });
+      } else if (dto.briefRejected && chatState.brief) {
+        dispatch({
+          type: "notice_added",
+          id: `brief-${Date.now()}`,
+          text: "I kept your earlier brief — the new one didn't come through clearly. Tell me again what you'd like, and I'll refresh it.",
+        });
+      }
     } catch (error) {
       const message = String(error);
-      setChatLines((prev) => {
-        const next = [...prev];
-        const last = next[next.length - 1];
-        if (last && last.who === "assistant" && !last.text) {
-          next[next.length - 1] = { ...last, text: message };
-        } else if (last && last.who === "assistant") {
-          next[next.length - 1] = {
-            ...last,
-            text: `${last.text}\n${message}`,
-          };
-        }
-        return next;
+      dispatch({
+        type: "notice_added",
+        id: `err-${Date.now()}`,
+        text: message,
+        settingsAction: message.includes("Connect a model"),
       });
     } finally {
-      setChatBusy(false);
+      dispatch({ type: "reply_ended" });
+    }
+  };
+
+  const saveBriefForm = async (brief: Brief) => {
+    if (!workspaceId) return;
+    try {
+      const saved = await updateBrief(workspaceId, brief);
+      dispatch({ type: "brief_proposed", brief: saved });
+    } catch (error) {
+      dispatch({
+        type: "notice_added",
+        id: `brief-err-${Date.now()}`,
+        text: String(error),
+      });
+    }
+  };
+
+  const confirmMake = async (brief: Brief) => {
+    if (!workspaceId || busy) return;
+    await saveBriefForm(brief);
+    try {
+      const result = await confirmGeneration(
+        workspaceId,
+        generationProfile?.id ?? null,
+        chatState.approvedImageVersionId,
+      );
+      if (result.outcome !== "started") {
+        dispatch({
+          type: "notice_added",
+          id: `confirm-${Date.now()}`,
+          text:
+            result.message ??
+            "Molly can't start that just yet. Your brief is saved — check the connection in Settings → Models.",
+          settingsAction: result.outcome === "missingService",
+        });
+      }
+    } catch (error) {
+      dispatch({
+        type: "notice_added",
+        id: `confirm-err-${Date.now()}`,
+        text: String(error),
+        settingsAction: true,
+      });
+    }
+  };
+
+  const createReference = async (brief: Brief) => {
+    if (!workspaceId) return;
+    await saveBriefForm(brief);
+    try {
+      const card = await startReferenceImage(workspaceId);
+      dispatch({
+        type: "delivery",
+        event: {
+          conversationId: workspaceId,
+          cardId: card.id,
+          kind: { kind: "cardStarted", stage: card.stage },
+        },
+      });
+    } catch (error) {
+      dispatch({
+        type: "notice_added",
+        id: `img-err-${Date.now()}`,
+        text: String(error),
+        settingsAction: true,
+      });
+    }
+  };
+
+  const sendImageComment = async (cardId: string, versionId: string, region: Region, comment: string) => {
+    if (!workspaceId) return;
+    try {
+      await commentOnImage(workspaceId, cardId, versionId, region, comment);
+      dispatch({
+        type: "delivery",
+        event: {
+          conversationId: workspaceId,
+          cardId,
+          kind: { kind: "cardStarted", stage: "Creating revised reference picture" },
+        },
+      });
+    } catch (error) {
+      dispatch({
+        type: "notice_added",
+        id: `img-err-${Date.now()}`,
+        text: String(error),
+        settingsAction: true,
+      });
+    }
+  };
+
+  const approvePicture = async (versionId: string) => {
+    if (!workspaceId) return;
+    try {
+      await approveImageCmd(workspaceId, versionId);
+      dispatch({ type: "image_approved", versionId });
+    } catch (error) {
+      dispatch({
+        type: "notice_added",
+        id: `approve-err-${Date.now()}`,
+        text: String(error),
+      });
+    }
+  };
+
+  const cancelJob = async (jobId: string) => {
+    try {
+      await invoke("cancel_job", { jobId });
+    } catch (error) {
+      setStatus(`That job couldn't be cancelled just now: ${String(error)}`);
+    }
+  };
+
+  const saveBudget = async () => {
+    const value = Number.parseInt(budgetInput.trim(), 10);
+    try {
+      await setTokenBudget(Number.isNaN(value) ? 0 : value);
+      setStatus("Token budget saved.");
+    } catch (error) {
+      setStatus(`That budget couldn't be saved: ${String(error)}`);
+    }
+  };
+
+  const renderItem = (item: ChatItem) => {
+    switch (item.type) {
+      case "user":
+        return (
+          <div key={item.id} className="message user">
+            <span className="who">You</span>
+            {item.text}
+          </div>
+        );
+      case "assistant":
+        return (
+          <div key={item.id} className="message assistant">
+            <span className="who">Molly</span>
+            {item.text}
+          </div>
+        );
+      case "brief":
+        return (
+          <BriefCard
+            key={`brief-${JSON.stringify(item.brief)}`}
+            brief={item.brief}
+            onSave={(brief) => void saveBriefForm(brief)}
+            onConfirm={(brief) => void confirmMake(brief)}
+            onReference={(brief) => void createReference(brief)}
+          />
+        );
+      case "imageCard": {
+        const { card } = item;
+        return (
+          <button
+            key={card.cardId}
+            type="button"
+            className="image-card"
+            onClick={() => setSelectedCardId(card.cardId)}
+            aria-label={
+              card.state === "ready"
+                ? "Open the reference picture larger"
+                : "Reference picture in progress"
+            }
+          >
+            {card.state === "ready" && card.imageDataUrl ? (
+              <img src={card.imageDataUrl} alt="Reference picture of your model" />
+            ) : (
+              <span className="silhouette" aria-hidden="true">
+                {card.percent !== null ? `${card.percent}%` : ""}
+              </span>
+            )}
+            <span className="image-card-label">
+              {card.state === "failed"
+                ? card.error ?? "That picture could not be made"
+                : card.stage}
+              {card.state === "creating" && card.percent !== null
+                ? ` · ${card.percent}%`
+                : ""}
+              {card.approvedVersionId !== null &&
+              card.approvedVersionId === card.versionId
+                ? " · approved"
+                : ""}
+              {card.versions.length > 1 ? ` · ${card.versions.length} versions` : ""}
+            </span>
+          </button>
+        );
+      }
+      case "job":
+        return (
+          <div key={item.id} className="job-card" aria-label="Background generation">
+            <span className={`job-dot${item.done ? "" : " job-dot-running"}`} aria-hidden="true" />
+            <span className="job-text">
+              {item.error
+                ? item.error
+                : item.done
+                  ? "Your model is ready"
+                  : "3D generation running in background"}
+              {!item.done && item.percent !== null ? ` · ${item.percent}%` : ""}
+              {!item.done ? ` · ${item.stage}` : ""}
+            </span>
+            {!item.done ? (
+              <button type="button" onClick={() => void cancelJob(item.jobId)}>
+                Cancel job
+              </button>
+            ) : item.versionId && !item.error ? (
+              <button
+                type="button"
+                onClick={() => {
+                  for (const bundle of bundles) {
+                    const version = bundle.versions.find((v) => v.id === item.versionId);
+                    if (version) {
+                      viewVersion(version);
+                      break;
+                    }
+                  }
+                  void refreshAssets(workspaceId ?? "").catch(() => {});
+                }}
+              >
+                View model
+              </button>
+            ) : null}
+          </div>
+        );
+      case "notice":
+        return (
+          <div key={item.id} className="message assistant notice-message">
+            {item.text}
+            {item.settingsAction ? (
+              <span className="notice-action">
+                <button type="button" onClick={() => setView("settings")}>
+                  Open Settings → Models
+                </button>
+              </span>
+            ) : null}
+          </div>
+        );
+      default:
+        return null;
     }
   };
 
@@ -317,12 +645,7 @@ export default function App() {
 
             <div className="chat-panel">
               <div className="transcript" aria-label="Conversation">
-                {chatLines.map((line, index) => (
-                  <div key={index} className={`message ${line.who}`}>
-                    <span className="who">{line.who === "assistant" ? "Molly" : "You"}</span>
-                    {line.text}
-                  </div>
-                ))}
+                {chatState.items.map(renderItem)}
               </div>
               {chatModelName ? (
                 <p className="subtitle">{chatModelName}</p>
@@ -333,8 +656,10 @@ export default function App() {
               )}
               <div className="composer">
                 <textarea
-                  value={chatInput}
-                  onChange={(event) => setChatInput(event.target.value)}
+                  value={chatState.draft}
+                  onChange={(event) =>
+                    dispatch({ type: "draft_changed", text: event.target.value })
+                  }
                   onKeyDown={(event) => {
                     if (event.key === "Enter" && !event.shiftKey) {
                       event.preventDefault();
@@ -345,13 +670,38 @@ export default function App() {
                   rows={2}
                   aria-label="Message Molly"
                 />
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={() => void sendChat()}
-                  disabled={chatBusy || !chatInput.trim()}
-                >
-                  {chatBusy ? "Sending…" : "Send"}
+                {chatState.replyStreaming ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (workspaceId) void stopReplyCmd(workspaceId).catch(() => {});
+                    }}
+                  >
+                    Stop reply
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => void sendChat()}
+                    disabled={!chatState.draft.trim()}
+                  >
+                    Send
+                  </button>
+                )}
+              </div>
+              <div className="budget-row">
+                <label htmlFor="token-budget">Token budget for this conversation (0 = no limit)</label>
+                <input
+                  id="token-budget"
+                  value={budgetInput}
+                  onChange={(event) => setBudgetInput(event.target.value)}
+                  inputMode="numeric"
+                  placeholder="No limit"
+                  aria-label="Token budget for this conversation"
+                />
+                <button type="button" onClick={() => void saveBudget()}>
+                  Save budget
                 </button>
               </div>
             </div>
@@ -387,32 +737,6 @@ export default function App() {
               New workspace
             </button>
           </div>
-        </div>
-
-        <div className="field">
-          <label htmlFor="prompt">Describe your model</label>
-          <textarea
-            id="prompt"
-            value={prompt}
-            onChange={(event) => setPrompt(event.target.value)}
-            placeholder="A sturdy wooden chest with a curved lid"
-            rows={3}
-            aria-label="Describe your model"
-          />
-          <input
-            value={modelName}
-            onChange={(event) => setModelName(event.target.value)}
-            placeholder="Name (optional)"
-            aria-label="Model name (optional)"
-          />
-          <button
-            type="button"
-            className="primary"
-            onClick={() => void runGenerate()}
-            disabled={busy || !workspaceId || !prompt.trim()}
-          >
-            {busy ? "Working…" : "Make it"}
-          </button>
         </div>
 
         <div className="assets" aria-label="Your models">
@@ -475,6 +799,28 @@ export default function App() {
           ) : null}
         </div>
       </section>
+
+      {selectedCardId &&
+      (() => {
+        const found = chatState.items.find(
+          (item) => item.type === "imageCard" && item.card.cardId === selectedCardId,
+        );
+        if (!found || found.type !== "imageCard") return null;
+        const card = found.card;
+        return (
+          <ImageModal
+            card={card}
+            onClose={() => setSelectedCardId(null)}
+            onComment={(region, comment) => {
+              if (card.versionId) {
+                void sendImageComment(card.cardId, card.versionId, region, comment);
+              }
+            }}
+            onApprove={(versionId) => void approvePicture(versionId)}
+            onFetchData={(versionId) => getImageData(versionId)}
+          />
+        );
+      })()}
     </div>
   );
 }

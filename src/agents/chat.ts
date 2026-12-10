@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import type { Brief, DeliveryEvent, Region } from "../chat/reducer";
 
 /** One streamed token (or the final marker) from the Rust core. */
 export interface ChatStreamEvent {
@@ -29,3 +30,149 @@ export async function streamChat(
     onToken: channel,
   });
 }
+
+/**
+ * One `send_message` turn through the conversation core (Milestone
+ * 3). Tokens stream on `onToken`; released job events arrive
+ * separately on the `molly-delivery` window event. Rejects with a
+ * plain sentence (budget spent, no model connected, …).
+ */
+export interface TurnResult {
+  reply: string;
+  brief: Brief | null;
+  briefRejected: boolean;
+  refusedToolRequest: string | null;
+  stopped: boolean;
+  tokens: number;
+}
+
+export async function sendMessage(
+  workspaceId: string,
+  text: string,
+  onToken: (token: string) => void,
+): Promise<TurnResult> {
+  const channel = new Channel<ChatStreamEvent>();
+  channel.onmessage = (event) => {
+    if (event.token) onToken(event.token);
+  };
+  return invoke<TurnResult>("send_message", {
+    workspaceId,
+    text,
+    onToken: channel,
+  });
+}
+
+export async function stopReply(workspaceId: string): Promise<void> {
+  await invoke("stop_reply", { workspaceId });
+}
+
+export async function getBrief(workspaceId: string): Promise<Brief | null> {
+  return invoke<Brief | null>("get_brief", { workspaceId });
+}
+
+export async function updateBrief(
+  workspaceId: string,
+  brief: Brief,
+): Promise<Brief> {
+  return invoke<Brief>("update_brief", { workspaceId, brief });
+}
+
+export interface ConfirmResult {
+  outcome:
+    | "started"
+    | "missingService"
+    | "missingBrief"
+    | "needsReferenceImage"
+    | "needsApproval";
+  message: string | null;
+  settingsAction: string | null;
+  path: string | null;
+}
+
+/** The explicit confirmation action: the only path that starts a generation. */
+export async function confirmGeneration(
+  workspaceId: string,
+  profileId: string | null,
+  approvedImageVersionId: string | null,
+): Promise<ConfirmResult> {
+  return invoke<ConfirmResult>("confirm_generation", {
+    workspaceId,
+    profileId,
+    approvedImageVersionId,
+  });
+}
+
+export interface ImageCardRecord {
+  id: string;
+  workspaceId: string;
+  assetId: string | null;
+  versionId: string | null;
+  state: string;
+  stage: string;
+  progressPercent: number | null;
+  prompt: string;
+  error: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export async function startReferenceImage(
+  workspaceId: string,
+): Promise<ImageCardRecord> {
+  return invoke<ImageCardRecord>("start_reference_image", { workspaceId });
+}
+
+export async function commentOnImage(
+  workspaceId: string,
+  cardId: string,
+  parentVersionId: string,
+  region: Region,
+  comment: string,
+): Promise<ImageCardRecord> {
+  return invoke<ImageCardRecord>("comment_on_image", {
+    workspaceId,
+    cardId,
+    parentVersionId,
+    region,
+    comment,
+  });
+}
+
+export async function approveImage(
+  workspaceId: string,
+  versionId: string,
+): Promise<void> {
+  await invoke("approve_image", { workspaceId, versionId });
+}
+
+export async function getImageData(versionId: string): Promise<string> {
+  return invoke<string>("get_image_data", { versionId });
+}
+
+export async function listImageCards(
+  workspaceId: string,
+): Promise<ImageCardRecord[]> {
+  return invoke<ImageCardRecord[]>("list_image_cards", { workspaceId });
+}
+
+export interface StoredMessage {
+  id: string;
+  workspaceId: string;
+  role: string;
+  content: string;
+  createdAtMs: number;
+}
+
+export async function listMessages(workspaceId: string): Promise<StoredMessage[]> {
+  return invoke<StoredMessage[]>("list_messages", { workspaceId });
+}
+
+export async function setTokenBudget(budgetTokens: number): Promise<void> {
+  await invoke("set_llm_token_budget", { budgetTokens });
+}
+
+export async function getTokenBudget(): Promise<number | null> {
+  return invoke<number | null>("get_llm_token_budget");
+}
+
+export type { DeliveryEvent };

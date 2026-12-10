@@ -1,0 +1,183 @@
+import { describe, expect, it } from "vitest";
+import {
+  chatReducer,
+  initialChatState,
+  type ChatState,
+  type DeliveryEvent,
+} from "./reducer";
+
+function cardStarted(cardId: string): DeliveryEvent {
+  return {
+    conversationId: "ws",
+    cardId,
+    kind: { kind: "cardStarted", stage: "Creating reference image" },
+  };
+}
+
+function cardMoved(cardId: string, versionId: string): DeliveryEvent {
+  return {
+    conversationId: "ws",
+    cardId,
+    kind: { kind: "cardMoved", versionId },
+  };
+}
+
+function jobProgress(jobId: string, percent: number): DeliveryEvent {
+  return {
+    conversationId: "ws",
+    jobId,
+    kind: { kind: "progress", stage: "Creating your model", percent },
+  };
+}
+
+describe("chat reducer delivery invariants", () => {
+  it("preserves an unsent draft across image success and a 3D error", () => {
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "draft_changed",
+      text: "make the lid brass — still typing",
+    });
+    state = chatReducer(state, { type: "delivery", event: cardStarted("card-1") });
+    state = chatReducer(state, {
+      type: "delivery",
+      event: cardMoved("card-1", "v1"),
+      imageDataUrl: "data:image/png;base64,AAAA",
+    });
+    state = chatReducer(state, {
+      type: "delivery",
+      event: {
+        conversationId: "ws",
+        jobId: "job-1",
+        kind: { kind: "error", message: "that service could not finish" },
+      },
+    });
+    expect(state.draft).toBe("make the lid brass — still typing");
+    expect(
+      state.items.filter((i) => i.type === "imageCard"),
+    ).toHaveLength(1);
+  });
+
+  it("moves the image card instead of copying it", () => {
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "delivery",
+      event: cardStarted("card-1"),
+    });
+    state = chatReducer(state, {
+      type: "user_sent",
+      id: "u1",
+      text: "make a chest",
+    });
+    state = chatReducer(state, { type: "token", text: "Here is a picture." });
+    state = chatReducer(state, { type: "reply_ended" });
+    state = chatReducer(state, {
+      type: "delivery",
+      event: cardMoved("card-1", "v1"),
+      imageDataUrl: "data:image/png;base64,AAAA",
+    });
+    const cards = state.items.filter((i) => i.type === "imageCard");
+    expect(cards).toHaveLength(1);
+    // The single card is now after the assistant reply: moved to the
+    // latest completed point, no empty shell left behind.
+    expect(state.items[state.items.length - 1]?.type).toBe("imageCard");
+    expect(state.items.map((i) => i.type)).toEqual(["user", "assistant", "imageCard"]);
+  });
+
+  it("updates a job card in place without moving it", () => {
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "delivery",
+      event: {
+        conversationId: "ws",
+        jobId: "job-9",
+        kind: { kind: "jobStarted", stage: "3D generation running in background" },
+      },
+    });
+    state = chatReducer(state, {
+      type: "user_sent",
+      id: "u1",
+      text: "and a lid please",
+    });
+    const jobIndexBefore = state.items.findIndex((i) => i.type === "job");
+    state = chatReducer(state, { type: "delivery", event: jobProgress("job-9", 42) });
+    const jobIndexAfter = state.items.findIndex((i) => i.type === "job");
+    expect(jobIndexAfter).toBe(jobIndexBefore);
+    const job = state.items[jobIndexAfter];
+    expect(job?.type === "job" && job.percent).toBe(42);
+    expect(state.draft).toBe("");
+  });
+
+  it("opens the podium only when a completed event is delivered", () => {
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "delivery",
+      event: {
+        conversationId: "ws",
+        jobId: "job-9",
+        kind: { kind: "jobStarted", stage: "3D generation running in background" },
+      },
+    });
+    expect(state.podiumOpen).toBe(false);
+    state = chatReducer(state, {
+      type: "delivery",
+      event: {
+        conversationId: "ws",
+        jobId: "job-9",
+        kind: { kind: "completed", versionId: "v9", opensPodium: true },
+      },
+    });
+    expect(state.podiumOpen).toBe(true);
+  });
+
+  it("puts nothing between the user message and the reply start", () => {
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "user_sent",
+      id: "u1",
+      text: "make a chest",
+    });
+    state = chatReducer(state, { type: "token", text: "Sure — " });
+    state = chatReducer(state, { type: "token", text: "a curved lid?" });
+    expect(state.items.map((i) => i.type)).toEqual(["user", "assistant"]);
+    const assistant = state.items[1];
+    expect(assistant?.type === "assistant" && assistant.text).toBe("Sure — a curved lid?");
+    expect(state.replyStreaming).toBe(true);
+    state = chatReducer(state, { type: "reply_ended" });
+    expect(state.replyStreaming).toBe(false);
+  });
+
+  it("keeps a single brief card and does not treat an edit as approval", () => {
+    const brief = {
+      title: "Chest",
+      intendedUse: "game",
+      mustHaves: ["lid"],
+      preferences: [],
+      style: "",
+      materials: ["wood"],
+      polygonTarget: null,
+    };
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "delivery",
+      event: cardStarted("card-1"),
+    });
+    state = chatReducer(state, {
+      type: "delivery",
+      event: cardMoved("card-1", "v1"),
+      imageDataUrl: "data:image/png;base64,AAAA",
+    });
+    state = chatReducer(state, { type: "brief_proposed", brief });
+    state = chatReducer(state, {
+      type: "brief_proposed",
+      brief: { ...brief, title: "Chest, brass corners" },
+    });
+    expect(state.items.filter((i) => i.type === "brief")).toHaveLength(1);
+    // A revised image arrives unapproved; the earlier version stays.
+    state = chatReducer(state, {
+      type: "delivery",
+      event: cardMoved("card-1", "v2"),
+      imageDataUrl: "data:image/png;base64,BBBB",
+    });
+    const cardItem = state.items.find((i) => i.type === "imageCard");
+    expect(cardItem?.type === "imageCard" && cardItem.card.versionId).toBe("v2");
+    expect(cardItem?.type === "imageCard" && cardItem.card.versions).toEqual(["v1", "v2"]);
+    expect(cardItem?.type === "imageCard" && cardItem.card.approvedVersionId).toBeNull();
+    expect(state.approvedImageVersionId).toBeNull();
+    state = chatReducer(state, { type: "image_approved", versionId: "v2" });
+    expect(state.approvedImageVersionId).toBe("v2");
+  });
+});

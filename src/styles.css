@@ -423,3 +423,302 @@ button.primary:hover:not(:disabled) {
 .render-result .meta strong {
   color: var(--ink);
 }
+
+/* Milestone 3: brief, image cards, job card, modal.
+   Tokens only; no borders or rules, set apart by spacing and tone. */
+
+.brief-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+  align-self: stretch;
+  max-width: 92%;
+}
+
+.brief-card .who {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.brief-card label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.brief-card input,
+.brief-card textarea {
+  background: var(--surface-raised);
+  color: var(--ink);
+  border: none;
+  outline: none;
+  border-radius: var(--radius-lg);
+  padding: var(--space-2) var(--space-3);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 20px;
+  resize: vertical;
+}
+
+.brief-row {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.brief-row label {
+  flex: 1;
+  min-width: 110px;
+}
+
+.brief-actions {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  margin-top: var(--space-2);
+}
+
+.budget-row {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.budget-row input {
+  width: 110px;
+  background: var(--surface);
+  color: var(--ink);
+  border: none;
+  outline: none;
+  border-radius: var(--radius-lg);
+  padding: var(--space-2) var(--space-3);
+  font-family: var(--font-body);
+  font-size: 13px;
+}
+
+.image-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  background: none;
+  padding: 0;
+  align-self: flex-start;
+  max-width: 92%;
+  text-align: left;
+  cursor: pointer;
+}
+
+.image-card:hover:not(:disabled) {
+  background: none;
+}
+
+.image-card img {
+  width: 220px;
+  height: 220px;
+  object-fit: cover;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.image-card-label {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ink-muted);
+  padding: 0 var(--space-1);
+}
+
+.silhouette {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 220px;
+  height: 220px;
+  border-radius: var(--radius-lg);
+  background: var(--surface-raised);
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  overflow: hidden;
+  position: relative;
+}
+
+.silhouette::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--accent-soft);
+  animation: molly-pulse 1.8s ease-in-out infinite;
+}
+
+.silhouette-large {
+  width: 100%;
+  height: 340px;
+}
+
+.thumb-silhouette {
+  width: 72px;
+  height: 72px;
+}
+
+@keyframes molly-pulse {
+  0% {
+    opacity: 0.15;
+  }
+  50% {
+    opacity: 0.55;
+  }
+  100% {
+    opacity: 0.15;
+  }
+}
+
+.job-card {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
+  align-self: flex-start;
+  max-width: 92%;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.job-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.job-dot-running {
+  animation: molly-pulse 1.6s ease-in-out infinite;
+}
+
+.job-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.notice-message .notice-action {
+  display: block;
+  margin-top: var(--space-2);
+}
+
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: var(--bg);
+  opacity: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 10;
+  padding: var(--space-5);
+  overflow-y: auto;
+}
+
+.modal-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: var(--space-5);
+  width: min(560px, 100%);
+}
+
+.modal-panel .who {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.modal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.modal-frame {
+  position: relative;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--surface-raised);
+  touch-action: none;
+  cursor: crosshair;
+}
+
+.modal-frame img {
+  display: block;
+  width: 100%;
+  max-height: 340px;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+}
+
+.region-box {
+  position: absolute;
+  background: var(--accent-soft);
+  opacity: 0.65;
+  border-radius: var(--radius-md);
+  pointer-events: none;
+}
+
+.thumb-row {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.thumb {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.thumb img {
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+}
+
+.modal-comment {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.modal-comment textarea {
+  background: var(--surface-raised);
+  color: var(--ink);
+  border: none;
+  outline: none;
+  border-radius: var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 20px;
+  resize: vertical;
+}
