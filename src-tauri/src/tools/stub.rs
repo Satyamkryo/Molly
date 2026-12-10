@@ -1,28 +1,120 @@
-//! The Milestone 1 `generate` tool: a pluggable provider trait with a
-//! deterministic stub implementation. Real generation adapters arrive
-//! in Milestone 2 behind the same trait.
+//! The `generate` tool: a pluggable **async** provider trait with a
+//! deterministic stub implementation (kept for tests) and the real
+//! protocol/adapter implementations in Milestone 2 behind the same
+//! trait.
 //!
 //! The stub builds a small cube GLB from scratch (its own writer, no
 //! outside code) whose size is a deterministic function of the prompt,
 //! so tests can assert byte-for-byte reproducibility.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use super::{Result, Tool, ToolContext, ToolError, ToolInput, ToolKind, ToolManifest, ToolOutput};
+use async_trait::async_trait;
 
-/// Backend that turns a text prompt into GLB bytes.
-pub trait GenerationProvider: Send + Sync {
-    fn generate_glb(&self, prompt: &str) -> std::result::Result<Vec<u8>, String>;
+use super::{Result, Tool, ToolContext, ToolError, ToolInput, ToolKind, ToolManifest, ToolOutput};
+use crate::jobs::JobEngine;
+
+/// One generation request handed to a [`GenerationProvider`].
+#[derive(Debug, Clone)]
+pub struct GenerationRequest {
+    /// Written description, when the run has one.
+    pub prompt: Option<String>,
+    /// Base64-encoded reference images, when the run has any.
+    pub image_base64: Vec<String>,
+    /// Client-chosen remote job id. For protocol services this is
+    /// the local job id, so a job can be found again by identity.
+    pub external_job_id: String,
+    /// Extra validated parameters from the tool call.
+    pub params: serde_json::Value,
 }
 
-/// Deterministic stand-in backend used until real adapters land.
+impl GenerationRequest {
+    pub fn text(prompt: &str, external_job_id: &str) -> Self {
+        GenerationRequest {
+            prompt: Some(prompt.to_string()),
+            image_base64: Vec::new(),
+            external_job_id: external_job_id.to_string(),
+            params: serde_json::json!({}),
+        }
+    }
+}
+
+/// Progress reported by a long-running provider: a plain stage
+/// sentence and, only when the service reports real progress, a
+/// percentage. Molly never invents percentages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenerationProgress {
+    pub stage: String,
+    pub percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenerationError {
+    /// Already a plain-language sentence safe to show the user.
+    Message(String),
+    Cancelled,
+}
+
+impl std::fmt::Display for GenerationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GenerationError::Message(msg) => write!(f, "{msg}"),
+            GenerationError::Cancelled => write!(f, "the job was cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for GenerationError {}
+
+impl From<String> for GenerationError {
+    fn from(message: String) -> Self {
+        GenerationError::Message(message)
+    }
+}
+
+pub type ProgressCallback = Arc<dyn Fn(GenerationProgress) + Send + Sync>;
+
+/// Backend that turns a prompt (and optional reference images) into
+/// GLB bytes. Implementations poll their service, honour
+/// `cancelled`, report real progress through `progress`, and invoke
+/// `on_submission_unknown` the moment a remote submission's outcome
+/// becomes unknown.
+#[async_trait]
+pub trait GenerationProvider: Send + Sync {
+    async fn generate_glb(
+        &self,
+        request: &GenerationRequest,
+        cancelled: &AtomicBool,
+        progress: &ProgressCallback,
+        on_submission_unknown: &Arc<dyn Fn() + Send + Sync>,
+    ) -> std::result::Result<Vec<u8>, GenerationError>;
+}
+
+/// Deterministic stand-in backend used by tests. The app's generate
+/// command does not use it silently: with no generation service
+/// configured it explains the missing connection instead of
+/// presenting a placeholder as a real generation.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StubGenerationProvider;
 
+#[async_trait]
 impl GenerationProvider for StubGenerationProvider {
-    fn generate_glb(&self, prompt: &str) -> std::result::Result<Vec<u8>, String> {
+    async fn generate_glb(
+        &self,
+        request: &GenerationRequest,
+        _cancelled: &AtomicBool,
+        _progress: &ProgressCallback,
+        _on_submission_unknown: &Arc<dyn Fn() + Send + Sync>,
+    ) -> std::result::Result<Vec<u8>, GenerationError> {
+        let prompt = request.prompt.as_deref().unwrap_or_default();
         Ok(build_cube_glb(scale_for_prompt(prompt)))
     }
+}
+
+/// Synchronous convenience for the stub bytes (tests, fixtures).
+pub fn stub_bytes_for_prompt(prompt: &str) -> Vec<u8> {
+    build_cube_glb(scale_for_prompt(prompt))
 }
 
 /// FNV-1a based deterministic scale in [0.8, 1.2].
@@ -179,14 +271,29 @@ pub fn build_cube_glb(scale: f32) -> Vec<u8> {
 /// The `generate` built-in tool.
 pub struct GenerateTool {
     provider: Arc<dyn GenerationProvider>,
+    /// When set, an unknown remote submission is recorded on the
+    /// local job (with its lease token) so crash recovery takes the
+    /// resolve-by-id path instead of ever resubmitting.
+    engine: Option<JobEngine>,
 }
 
 impl GenerateTool {
     pub fn new(provider: Arc<dyn GenerationProvider>) -> Self {
-        GenerateTool { provider }
+        GenerateTool {
+            provider,
+            engine: None,
+        }
+    }
+
+    pub fn with_engine(provider: Arc<dyn GenerationProvider>, engine: JobEngine) -> Self {
+        GenerateTool {
+            provider,
+            engine: Some(engine),
+        }
     }
 }
 
+#[async_trait]
 impl Tool for GenerateTool {
     fn manifest(&self) -> ToolManifest {
         ToolManifest {
@@ -204,7 +311,7 @@ impl Tool for GenerateTool {
         }
     }
 
-    fn run(&self, ctx: &ToolContext, input: &ToolInput) -> Result<ToolOutput> {
+    async fn run(&self, ctx: &ToolContext, input: &ToolInput) -> Result<ToolOutput> {
         if ctx.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
@@ -214,13 +321,41 @@ impl Tool for GenerateTool {
             .and_then(|value| value.as_str())
             .map(str::trim)
             .filter(|text| !text.is_empty())
-            .ok_or_else(|| {
-                ToolError::Message("describe the model you would like to make".to_string())
-            })?;
+            .map(str::to_string);
+        let image_base64: Vec<String> = ["imageBase64", "referenceImageBase64"]
+            .iter()
+            .filter_map(|key| input.params.get(*key))
+            .filter_map(|value| value.as_str())
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        if prompt.is_none() && image_base64.is_empty() {
+            return Err(ToolError::Message(
+                "describe the model you would like to make, or add a reference picture".to_string(),
+            ));
+        }
+        let request = GenerationRequest {
+            prompt,
+            image_base64,
+            external_job_id: ctx.job_id.clone(),
+            params: input.params.clone(),
+        };
+        let engine = self.engine.clone();
+        let job_id = ctx.job_id.clone();
+        let lease_token = ctx.lease_token.clone();
+        let on_unknown: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(engine) = &engine {
+                let _ = engine.mark_submission_unknown(&job_id, &lease_token, Some(&job_id));
+            }
+        });
         let bytes = self
             .provider
-            .generate_glb(prompt)
-            .map_err(ToolError::Message)?;
+            .generate_glb(&request, &ctx.cancelled, &ctx.progress, &on_unknown)
+            .await
+            .map_err(|error| match error {
+                GenerationError::Cancelled => ToolError::Cancelled,
+                GenerationError::Message(msg) => ToolError::Message(msg),
+            })?;
         if ctx.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
@@ -246,11 +381,22 @@ mod tests {
         assert_eq!(traits.bounds_max, [1.0, 1.0, 1.0]);
     }
 
-    #[test]
-    fn stub_provider_is_deterministic() {
+    #[tokio::test]
+    async fn stub_provider_is_deterministic() {
         let provider = StubGenerationProvider;
-        let a = provider.generate_glb("a little house").expect("gen a");
-        let b = provider.generate_glb("a little house").expect("gen b");
+        let cancelled = AtomicBool::new(false);
+        let progress: ProgressCallback = Arc::new(|_| {});
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let request = GenerationRequest::text("a little house", "job-1");
+        let a = provider
+            .generate_glb(&request, &cancelled, &progress, &hook)
+            .await
+            .expect("gen a");
+        let b = provider
+            .generate_glb(&request, &cancelled, &progress, &hook)
+            .await
+            .expect("gen b");
         assert_eq!(a, b);
+        assert_eq!(a, stub_bytes_for_prompt("a little house"));
     }
 }

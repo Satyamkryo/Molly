@@ -97,8 +97,9 @@ Direct dependencies:
 - Rust: `tauri`, `tauri-plugin-dialog`, `tauri-build`, `serde`,
   `serde_json`, `tokio`, `async-trait`, `gltf`, `wgpu`, `png`, `base64`,
   `bytemuck`, `rusqlite` (bundled SQLite), `keyring` (with the
-  `windows-native` feature), `sha2`, `uuid`, plus `windows-sys` on
-  Windows and `pollster` for tests.
+  `windows-native` feature), `sha2`, `uuid`, `reqwest` (rustls only,
+  no native TLS), plus `windows-sys` on Windows and `pollster`,
+  `axum` and `futures-util` for tests only.
 - npm: `react`, `react-dom`, `three`, `@react-three/fiber`,
   `@react-three/drei`, `@tauri-apps/api`, `@tauri-apps/plugin-dialog`;
   dev: `vite`, `@vitejs/plugin-react`, `typescript`, `@types/three`,
@@ -120,6 +121,9 @@ Flagged with GPL/AGPL/LGPL in the licence string:
   project elects the MIT / Apache-2.0 terms only; the LGPL alternative is
   not taken. It arrives transitively through the Rust standard library's
   Windows support crates.
+- `webpki-roots` (a `reqwest` rustls dependency) is published under
+  CDLA-Permissive-2.0, a permissive data licence for the root
+  certificate bundle. It contains data only, no code.
 - `webgl-constants` (a transitive `wgpu` crate for the WebGL backend only)
   publishes no licence field in its crate metadata, so it shows as
   UNKNOWN above. It is not compiled into the Windows build (the WebGL

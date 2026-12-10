@@ -4,31 +4,53 @@
 //! seam), `store` (SQLite + blobs), `secrets` (credential store),
 //! `jobs` (durable job engine with leases), `tools` (tool registry,
 //! `generate` and `export`), `inspector` (GLB traits, Architecture
-//! section 6.1), `render` (Milestone 0 GLB loader + offscreen renderer)
-//! and `platform` (Windows-specific calls) plus the Milestone 0
-//! `agents::chat_stream` spike provider, kept for compatibility.
+//! section 6.1), `render` (GLB loader + offscreen renderer),
+//! `platform` (Windows-specific calls), `net` (the one HTTP place:
+//! rustls client, reconnects, masking, plain errors), `models`
+//! (connection profiles, model catalog, residency seam), `agents`
+//! (chat providers and Molly's persona instructions),
+//! `service_protocol` (Molly service protocol v1 client and its
+//! generate provider) and `adapters` (the workflow adapter).
+//! `testsupport` holds the test-only mock servers.
+//!
+//! The web view never talks to providers directly: every network
+//! call goes through commands in this Rust core.
 
+pub mod adapters;
 pub mod agents;
 pub mod clock;
 pub mod inspector;
 pub mod jobs;
+pub mod models;
+pub mod net;
 pub mod platform;
 pub mod render;
 pub mod secrets;
+pub mod service_protocol;
 pub mod store;
+#[cfg(test)]
+pub mod testsupport;
 pub mod tools;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::Manager;
 use tokio::sync::mpsc;
 
-use agents::chat_stream::{ChatMessage, ChatStreamProvider, FakeChatProvider};
+use agents::chat_stream::{ChatMessage, ChatStreamProvider};
+use agents::openai::OpenAiCompatibleProvider;
 use jobs::JobEngine;
-use store::{Asset, AssetVersion, AssetWithVersions, ExportRecord, Store, Workspace};
+use secrets::SecretStore;
+use store::{
+    Asset, AssetVersion, AssetWithVersions, CatalogModel, ConnectionProfile, ExportRecord, Store,
+    Workspace,
+};
 use tools::Registry;
 
 #[derive(Clone, Serialize)]
@@ -108,33 +130,148 @@ pub struct ExportOutcome {
     pub file_name: String,
 }
 
+/// A connection profile as the UI sees it. The API key is never in
+/// this shape: only whether one is saved.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileDto {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub base_url: String,
+    pub model_id: Option<String>,
+    pub adapter: String,
+    pub options_json: String,
+    pub has_key: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl ProfileDto {
+    fn from_profile(profile: &ConnectionProfile, has_key: bool) -> Self {
+        ProfileDto {
+            id: profile.id.clone(),
+            label: profile.label.clone(),
+            kind: profile.kind.clone(),
+            base_url: profile.base_url.clone(),
+            model_id: profile.model_id.clone(),
+            adapter: profile.adapter.clone(),
+            options_json: profile.options_json.clone(),
+            has_key,
+            created_at_ms: profile.created_at_ms,
+            updated_at_ms: profile.updated_at_ms,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveProfileRequest {
+    pub id: Option<String>,
+    pub label: String,
+    pub kind: String,
+    pub base_url: String,
+    pub model_id: Option<String>,
+    pub adapter: Option<String>,
+    pub options_json: Option<String>,
+    /// Empty or absent on update keeps the saved key.
+    pub api_key: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTestResult {
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelOutcome {
+    pub message: String,
+}
+
 /// Application state shared by commands: one store (single writer
-/// thread inside), the built-in tool registry, and the job engine.
+/// thread inside), the built-in tool registry, the job engine, the
+/// credential store, and the in-flight cancellation flags by job id.
 #[derive(Clone)]
 struct AppState {
     store: Store,
     registry: Registry,
     engine: JobEngine,
+    secrets: Arc<dyn SecretStore>,
+    cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 const RENDER_WIDTH: u32 = 512;
 const RENDER_HEIGHT: u32 = 512;
 
+/// Plain message shown when no chat model is connected yet. The
+/// app itself says this (Product Spec section 8): with the model
+/// offline there is nobody to phrase it for us.
+const NO_CHAT_MODEL_MESSAGE: &str =
+    "Connect a model in Settings → Models, and then I can chat with you here.";
+
+/// The chat profile to use: the first saved chat connection that
+/// names a model. Its key is read from the credential store here
+/// and nowhere else.
+fn resolve_chat_provider(
+    store: &Store,
+    secrets: &dyn SecretStore,
+) -> Result<Option<OpenAiCompatibleProvider>, String> {
+    let profiles = store.list_profiles().map_err(|e| e.to_string())?;
+    let Some(profile) = profiles.iter().find(|p| {
+        p.kind == models::profiles::KIND_CHAT
+            && p.model_id.as_deref().is_some_and(|m| !m.trim().is_empty())
+    }) else {
+        return Ok(None);
+    };
+    let model_id = profile.model_id.clone().expect("checked above");
+    let key = models::profiles::profile_key(secrets, &profile.id);
+    Ok(Some(OpenAiCompatibleProvider::new(
+        &profile.base_url,
+        &model_id,
+        key,
+    )))
+}
+
 /// Streams one chat reply from the Rust core to the UI, token by token,
-/// through a Tauri channel. The provider is behind
-/// [`ChatStreamProvider`]; Milestone 2 swaps the fake for a real
-/// OpenAI-compatible streaming provider without touching this command.
+/// through a Tauri channel. With a chat profile saved, the reply
+/// comes from the real OpenAI-compatible provider speaking as Molly
+/// (see [`agents::persona`]); without one, the app shows the plain
+/// connect-a-model message. Dropping the channel stops the reply.
 #[tauri::command]
 async fn chat_stream(
+    state: tauri::State<'_, AppState>,
     prompt: String,
     on_token: Channel<ChatStreamEvent>,
 ) -> Result<ChatStreamResult, String> {
     let started = Instant::now();
-    let provider = FakeChatProvider::default();
-    let messages = vec![ChatMessage::user(&prompt)];
+    let provider = resolve_chat_provider(&state.store, state.secrets.as_ref())?;
 
     let (tx, mut rx) = mpsc::channel::<String>(32);
-    let provider_task = tokio::spawn(async move { provider.stream_reply(&messages, tx).await });
+    let provider_task = match provider {
+        Some(provider) => {
+            let mut messages = vec![agents::persona::system_message()];
+            messages.push(ChatMessage::user(&prompt));
+            tokio::spawn(async move { provider.stream_reply(&messages, tx).await })
+        }
+        None => {
+            let words: Vec<String> = NO_CHAT_MODEL_MESSAGE
+                .split_inclusive(' ')
+                .map(str::to_string)
+                .collect();
+            tokio::spawn(async move {
+                for word in words {
+                    if tx.send(word).await.is_err() {
+                        return Err("the reply was stopped".to_string());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Ok(())
+            })
+        }
+    };
 
     let mut first_token_ms: Option<u64> = None;
     let mut token_count: usize = 0;
@@ -153,14 +290,10 @@ async fn chat_stream(
 
     provider_task
         .await
-        .map_err(|e| format!("chat provider task failed: {e}"))??;
+        .map_err(|_| "the chat reply stopped unexpectedly".to_string())??;
 
     let total_ms = started.elapsed().as_millis() as u64;
     let first = first_token_ms.unwrap_or(total_ms);
-    eprintln!(
-        "M0_MEASURE chat_first_token_ms={} chat_total_ms={} chat_tokens={}",
-        first, total_ms, token_count
-    );
     Ok(ChatStreamResult {
         first_token_ms: first,
         total_ms,
@@ -281,28 +414,104 @@ async fn list_assets(
         .map_err(|e| e.to_string())
 }
 
-/// Runs the `generate` tool (Milestone 1 stub backend) as a durable job
-/// and returns the new asset and version with inspected traits.
+/// Builds the `generate` provider for the selected generation
+/// profile: the protocol client for a direct service, the workflow
+/// adapter for that kind of address. No profile, no placeholder:
+/// the caller explains the missing connection instead.
+fn generation_provider_for(
+    profile: &ConnectionProfile,
+    key: Option<String>,
+) -> Result<Arc<dyn tools::GenerationProvider>, String> {
+    match profile.adapter.as_str() {
+        models::profiles::ADAPTER_WORKFLOW => {
+            let template = workflow_template_for(profile);
+            let provider =
+                adapters::comfyui::ComfyUiGenerationProvider::new(&profile.base_url, template)?;
+            Ok(Arc::new(provider))
+        }
+        _ => {
+            let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?;
+            Ok(Arc::new(
+                service_protocol::provider::ProtocolGenerationProvider::with_planner(
+                    client,
+                    Arc::new(models::NoopResidencyPlanner),
+                    profile.id.clone(),
+                ),
+            ))
+        }
+    }
+}
+
+/// Workflow template for a profile: the file named by
+/// `options_json.workflowPath` when set and readable, otherwise the
+/// bundled example template.
+fn workflow_template_for(profile: &ConnectionProfile) -> String {
+    let options: serde_json::Value =
+        serde_json::from_str(&profile.options_json).unwrap_or(serde_json::Value::Null);
+    if let Some(path) = options.get("workflowPath").and_then(|v| v.as_str()) {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            return text;
+        }
+    }
+    adapters::comfyui::EXAMPLE_WORKFLOW_TEMPLATE.to_string()
+}
+
+/// Runs the `generate` tool as a durable job through the selected
+/// generation service and returns the new asset and version with
+/// inspected traits.
 #[tauri::command]
 async fn run_generate(
     state: tauri::State<'_, AppState>,
     workspace_id: String,
     prompt: String,
     name: Option<String>,
+    profile_id: Option<String>,
+    image_base64: Option<String>,
 ) -> Result<GenerateOutcome, String> {
     let store = state.store.clone();
     let engine = state.engine.clone();
-    let registry = state.registry.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        tools::run_generate(
-            &store,
-            &engine,
-            &registry,
-            &workspace_id,
-            &prompt,
-            name.as_deref(),
-        )
-        .map(|outcome| -> std::result::Result<GenerateOutcome, String> {
+    let profile = models::profiles::resolve_generation_profile(&store, profile_id.as_deref())?
+        .ok_or_else(|| {
+            "Connect a generation service in Settings → Models first, and then \
+         Molly can make your model there."
+                .to_string()
+        })?;
+    let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
+    let provider = generation_provider_for(&profile, key)?;
+    let registry =
+        tools::registry_with_generate_provider(store.clone(), Some(engine.clone()), provider)
+            .map_err(|e| e.to_string())?;
+
+    let mut params = serde_json::json!({ "prompt": prompt });
+    if let Some(image) = image_base64.filter(|i| !i.trim().is_empty()) {
+        params["imageBase64"] = serde_json::Value::String(image);
+    }
+
+    // Register a cancellation flag the cancel command can flip.
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let outcome = tools::run_tool_job(
+        &store,
+        &engine,
+        &registry,
+        &tools::RunJobRequest {
+            workspace_id: workspace_id.clone(),
+            tool_id: "generate".to_string(),
+            params,
+            input_version_id: None,
+            asset_id: None,
+            asset_name: Some(
+                name.filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| "Model".to_string()),
+            ),
+            lease_ms: 1_800_000,
+            cancel_flag: Some(cancel_flag.clone()),
+            cancel_registry: Some(state.cancel_flags.clone()),
+        },
+    )
+    .await;
+    let _ = cancel_flag;
+    match outcome {
+        Ok(outcome) => {
             let asset = outcome
                 .asset
                 .ok_or_else(|| "generate did not report its asset".to_string())?;
@@ -314,11 +523,9 @@ async fn run_generate(
                 asset,
                 version,
             })
-        })
-        .map_err(|e| e.to_string())?
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Exports the chosen asset version. This command is the only export
@@ -331,45 +538,261 @@ async fn export_asset_version(
     let store = state.store.clone();
     let engine = state.engine.clone();
     let registry = state.registry.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        // Go through the job engine and the registered export tool so
-        // the export is a durable, recorded job like every other tool.
-        let version = store
-            .get_version(&version_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("asset version {version_id} not found"))?;
-        let outcome = tools::run_tool_job(
-            &store,
-            &engine,
-            &registry,
-            &tools::RunJobRequest {
-                workspace_id: version.workspace_id.clone(),
-                tool_id: "export".to_string(),
-                params: serde_json::json!({}),
-                input_version_id: Some(version_id.clone()),
-                asset_id: None,
-                asset_name: None,
-                lease_ms: 300_000,
-            },
-        )
-        .map_err(|e| e.to_string())?;
-        let exported = outcome
-            .exported_path
-            .ok_or_else(|| "the export did not produce a file".to_string())?;
-        let file_name = exported
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let records = store.list_exports(&version_id).map_err(|e| e.to_string())?;
-        let record = records
-            .into_iter()
-            .rev()
-            .find(|r| r.path == exported.to_string_lossy())
-            .ok_or_else(|| "the export was not recorded".to_string())?;
-        Ok(ExportOutcome { record, file_name })
-    })
+    // Go through the job engine and the registered export tool so
+    // the export is a durable, recorded job like every other tool.
+    let version = store
+        .get_version(&version_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("asset version {version_id} not found"))?;
+    let outcome = tools::run_tool_job(
+        &store,
+        &engine,
+        &registry,
+        &tools::RunJobRequest {
+            workspace_id: version.workspace_id.clone(),
+            tool_id: "export".to_string(),
+            params: serde_json::json!({}),
+            input_version_id: Some(version_id.clone()),
+            asset_id: None,
+            asset_name: None,
+            lease_ms: 300_000,
+            cancel_flag: None,
+            cancel_registry: None,
+        },
+    )
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    let exported = outcome
+        .exported_path
+        .ok_or_else(|| "the export did not produce a file".to_string())?;
+    let file_name = exported
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let records = store.list_exports(&version_id).map_err(|e| e.to_string())?;
+    let record = records
+        .into_iter()
+        .rev()
+        .find(|r| r.path == exported.to_string_lossy())
+        .ok_or_else(|| "the export was not recorded".to_string())?;
+    Ok(ExportOutcome { record, file_name })
+}
+
+// -- Milestone 2 commands: profiles, catalog, connectivity, cancel ----
+
+fn profile_dto(state: &AppState, profile: &ConnectionProfile) -> ProfileDto {
+    ProfileDto::from_profile(
+        profile,
+        models::profiles::profile_has_key(state.secrets.as_ref(), &profile.id),
+    )
+}
+
+#[tauri::command]
+fn list_profiles(state: tauri::State<'_, AppState>) -> Result<Vec<ProfileDto>, String> {
+    Ok(state
+        .store
+        .list_profiles()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map(|p| profile_dto(&state, p))
+        .collect())
+}
+
+#[tauri::command]
+fn save_profile(
+    state: tauri::State<'_, AppState>,
+    input: SaveProfileRequest,
+) -> Result<ProfileDto, String> {
+    let saved = models::profiles::save_profile(
+        &state.store,
+        state.secrets.as_ref(),
+        &models::profiles::SaveProfileInput {
+            id: input.id,
+            label: input.label,
+            kind: input.kind,
+            base_url: input.base_url,
+            model_id: input.model_id,
+            adapter: input.adapter,
+            options_json: input.options_json,
+            api_key: input.api_key,
+        },
+    )?;
+    Ok(profile_dto(&state, &saved))
+}
+
+#[tauri::command]
+fn delete_profile(state: tauri::State<'_, AppState>, profile_id: String) -> Result<(), String> {
+    models::profiles::delete_profile(&state.store, state.secrets.as_ref(), &profile_id)
+}
+
+fn load_profile(state: &AppState, profile_id: &str) -> Result<ConnectionProfile, String> {
+    state
+        .store
+        .get_profile(profile_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "That connection no longer exists.".to_string())
+}
+
+/// Tests a saved profile's address: the chat model list for chat
+/// profiles, protocol capabilities for a direct generation service,
+/// the queue endpoint for the workflow adapter. The reply is a plain
+/// sentence either way; nothing about keys or addresses leaks.
+#[tauri::command]
+async fn test_profile(
+    state: tauri::State<'_, AppState>,
+    profile_id: String,
+) -> Result<ConnectionTestResult, String> {
+    let profile = load_profile(&state, &profile_id)?;
+    let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
+    let outcome: Result<String, String> = if profile.kind == models::profiles::KIND_CHAT {
+        let provider = OpenAiCompatibleProvider::new(&profile.base_url, "probe", key);
+        match provider.test_connectivity().await {
+            Ok(count) => Ok(format!("Connected. Molly can see {count} model(s) there.")),
+            Err(message) => Err(message),
+        }
+    } else if profile.adapter == models::profiles::ADAPTER_WORKFLOW {
+        let provider = adapters::comfyui::ComfyUiGenerationProvider::new(
+            &profile.base_url,
+            adapters::comfyui::EXAMPLE_WORKFLOW_TEMPLATE.to_string(),
+        )?;
+        match provider.test_connectivity().await {
+            Ok(()) => Ok("Connected. That service answered.".to_string()),
+            Err(message) => Err(message),
+        }
+    } else {
+        let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?;
+        match client.capabilities().await {
+            Ok(caps) => {
+                let what = match (caps.takes_text(), caps.takes_image()) {
+                    (true, true) => "takes a description or a reference picture",
+                    (true, false) => "takes a written description",
+                    (false, true) => "needs a reference picture first",
+                    (false, false) => "doesn't say what it takes yet",
+                };
+                Ok(format!("Connected. That service {what}."))
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    Ok(match outcome {
+        Ok(message) => ConnectionTestResult { ok: true, message },
+        Err(message) => ConnectionTestResult { ok: false, message },
+    })
+}
+
+/// Fetches a chat profile's model list, keeps only vision-capable
+/// models, stores the catalog, and returns it for the picker.
+#[tauri::command]
+async fn fetch_model_catalog(
+    state: tauri::State<'_, AppState>,
+    profile_id: String,
+) -> Result<Vec<CatalogModel>, String> {
+    let profile = load_profile(&state, &profile_id)?;
+    if profile.kind != models::profiles::KIND_CHAT {
+        return Err("Model lists are for chat connections.".to_string());
+    }
+    let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
+    let provider = OpenAiCompatibleProvider::new(&profile.base_url, "probe", key);
+    let raw = provider.list_models().await?;
+    let candidates = models::filter_vision_models(raw.iter().map(|m| (m.id.as_str(), m.vision)));
+    let models: Vec<CatalogModel> = candidates
+        .into_iter()
+        .map(|c| c.into_catalog_model(&profile.id))
+        .collect();
+    state
+        .store
+        .replace_catalog(&profile.id, models.clone())
+        .map_err(|e| e.to_string())?;
+    Ok(models)
+}
+
+#[tauri::command]
+fn list_model_catalog(
+    state: tauri::State<'_, AppState>,
+    profile_id: String,
+) -> Result<Vec<CatalogModel>, String> {
+    state
+        .store
+        .list_catalog(&profile_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Adds a model by hand to a chat profile's catalog. The user's own
+/// word is the capability claim here; it is marked as manual.
+#[tauri::command]
+fn add_manual_model(
+    state: tauri::State<'_, AppState>,
+    profile_id: String,
+    model_id: String,
+) -> Result<CatalogModel, String> {
+    let profile = load_profile(&state, &profile_id)?;
+    let model_id = model_id.trim().to_string();
+    if model_id.is_empty() {
+        return Err("Type the model's name exactly as the service knows it.".to_string());
+    }
+    let model = CatalogModel {
+        profile_id: profile.id.clone(),
+        model_id,
+        vision_capable: true,
+        source: "manual".to_string(),
+    };
+    state
+        .store
+        .upsert_catalog_model(model.clone())
+        .map_err(|e| e.to_string())?;
+    Ok(model)
+}
+
+/// Reads one generation profile's reported capabilities, for the
+/// "which service receives what" detail in Settings.
+#[tauri::command]
+async fn service_capabilities(
+    state: tauri::State<'_, AppState>,
+    profile_id: String,
+) -> Result<service_protocol::ServiceCapabilities, String> {
+    let profile = load_profile(&state, &profile_id)?;
+    if profile.kind != models::profiles::KIND_GENERATION {
+        return Err("Capabilities are for generation services.".to_string());
+    }
+    if profile.adapter == models::profiles::ADAPTER_WORKFLOW {
+        let provider = adapters::comfyui::ComfyUiGenerationProvider::new(
+            &profile.base_url,
+            adapters::comfyui::EXAMPLE_WORKFLOW_TEMPLATE.to_string(),
+        )?;
+        return Ok(provider.capabilities());
+    }
+    let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
+    let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?;
+    client.capabilities().await.map_err(|e| e.to_string())
+}
+
+/// Cancels a running job: flips its cancellation flag (the running
+/// provider then deletes the remote job), voids the local lease so
+/// a late result can never be accepted, and best-effort tells the
+/// generation service directly. Stop-reply (chat) stays separate.
+#[tauri::command]
+async fn cancel_job(
+    state: tauri::State<'_, AppState>,
+    job_id: String,
+) -> Result<CancelOutcome, String> {
+    if let Ok(flags) = state.cancel_flags.lock() {
+        if let Some(flag) = flags.get(&job_id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+    state.engine.cancel(&job_id).map_err(|e| e.to_string())?;
+    // Best effort: the remote job id is the local job id.
+    if let Ok(Some(profile)) = models::profiles::resolve_generation_profile(&state.store, None) {
+        if profile.adapter != models::profiles::ADAPTER_WORKFLOW {
+            let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
+            if let Ok(client) = service_protocol::MollyServiceClient::new(&profile.base_url, key) {
+                let _ = client.cancel_job(&job_id).await;
+            }
+        }
+    }
+    Ok(CancelOutcome {
+        message: "Cancelling that job now. Nothing from it will appear later.".to_string(),
+    })
 }
 
 pub fn run() {
@@ -393,6 +816,8 @@ pub fn run() {
                 store,
                 registry,
                 engine,
+                secrets: Arc::new(secrets::KeyringSecretStore::default()),
+                cancel_flags: Arc::new(Mutex::new(HashMap::new())),
             });
             Ok(())
         })
@@ -406,7 +831,16 @@ pub fn run() {
             create_workspace,
             list_assets,
             run_generate,
-            export_asset_version
+            export_asset_version,
+            list_profiles,
+            save_profile,
+            delete_profile,
+            test_profile,
+            fetch_model_catalog,
+            list_model_catalog,
+            add_manual_model,
+            service_capabilities,
+            cancel_job
         ])
         .run(tauri::generate_context!())
         .expect("error while running Molly");
@@ -423,8 +857,8 @@ mod tests {
     /// from disk, see the same assets/versions, export to a temporary
     /// Downloads folder, re-read and validate the exported file, and
     /// confirm a second export does not overwrite the first.
-    #[test]
-    fn acceptance_workspace_generate_reopen_export() {
+    #[tokio::test]
+    async fn acceptance_workspace_generate_reopen_export() {
         let root = std::env::temp_dir().join(format!("molly-m1-acc-{}", uuid::Uuid::new_v4()));
         let downloads = std::env::temp_dir().join(format!("molly-m1-dl-{}", uuid::Uuid::new_v4()));
 
@@ -444,6 +878,7 @@ mod tests {
                 "a brass key",
                 Some("Key"),
             )
+            .await
             .expect("run generate");
             let version = outcome.version.expect("generated version");
             assert_eq!(outcome.job.status.as_str(), "succeeded");

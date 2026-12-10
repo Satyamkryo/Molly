@@ -180,6 +180,7 @@ impl ExportTool {
     }
 }
 
+#[async_trait::async_trait]
 impl Tool for ExportTool {
     fn manifest(&self) -> ToolManifest {
         ToolManifest {
@@ -197,7 +198,7 @@ impl Tool for ExportTool {
         }
     }
 
-    fn run(&self, ctx: &ToolContext, input: &ToolInput) -> Result<ToolOutput> {
+    async fn run(&self, ctx: &ToolContext, input: &ToolInput) -> Result<ToolOutput> {
         if ctx.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
@@ -249,8 +250,8 @@ mod tests {
         assert_eq!(sanitize_stem("my_model-2"), "my_model-2");
     }
 
-    #[test]
-    fn export_validates_and_never_overwrites() {
+    #[tokio::test]
+    async fn export_validates_and_never_overwrites() {
         let (store, engine, registry, workspace_id, root) = setup();
         let downloads = temp_downloads("a");
         let outcome = run_generate(
@@ -261,6 +262,7 @@ mod tests {
             "a small boat",
             Some("Boat"),
         )
+        .await
         .expect("generate");
         let version = outcome.version.expect("version");
 
@@ -284,8 +286,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&downloads);
     }
 
-    #[test]
-    fn export_through_job_engine_records_outcome() {
+    #[tokio::test]
+    async fn export_through_job_engine_records_outcome() {
         let (store, engine, registry, workspace_id, root) = setup();
         let downloads = temp_downloads("b");
         // Export tool configured with an explicit folder via a fresh
@@ -305,6 +307,7 @@ mod tests {
             "a tall lamp",
             Some("Lamp"),
         )
+        .await
         .expect("generate");
         let version = generated.version.expect("version");
         let outcome = crate::tools::run_tool_job(
@@ -319,8 +322,11 @@ mod tests {
                 asset_id: None,
                 asset_name: None,
                 lease_ms: 60_000,
+                cancel_flag: None,
+                cancel_registry: None,
             },
         )
+        .await
         .expect("run export tool");
         assert!(outcome.exported_path.expect("exported").exists());
         assert_eq!(outcome.job.status.as_str(), "succeeded");

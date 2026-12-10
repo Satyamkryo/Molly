@@ -11,8 +11,9 @@ Direct dependencies:
 - Rust: `tauri`, `tauri-plugin-dialog`, `tauri-build`, `serde`,
   `serde_json`, `tokio`, `async-trait`, `gltf`, `wgpu`, `png`, `base64`,
   `bytemuck`, `rusqlite` (bundled SQLite), `keyring` (with the
-  `windows-native` feature), `sha2`, `uuid`, plus `windows-sys` on
-  Windows and `pollster` for tests.
+  `windows-native` feature), `sha2`, `uuid`, `reqwest` (rustls only,
+  no native TLS), plus `windows-sys` on Windows and `pollster`,
+  `axum` and `futures-util` for tests only.
 - npm: `react`, `react-dom`, `three`, `@react-three/fiber`,
   `@react-three/drei`, `@tauri-apps/api`, `@tauri-apps/plugin-dialog`;
   dev: `vite`, `@vitejs/plugin-react`, `typescript`, `@types/three`,
@@ -29,6 +30,9 @@ Flagged with GPL/AGPL/LGPL in the licence string:
   project elects the MIT / Apache-2.0 terms only; the LGPL alternative is
   not taken. It arrives transitively through the Rust standard library's
   Windows support crates.
+- `webpki-roots` (a `reqwest` rustls dependency) is published under
+  CDLA-Permissive-2.0, a permissive data licence for the root
+  certificate bundle. It contains data only, no code.
 - `webgl-constants` (a transitive `wgpu` crate for the WebGL backend only)
   publishes no licence field in its crate metadata, so it shows as
   UNKNOWN above. It is not compiled into the Windows build (the WebGL
@@ -37,7 +41,7 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 - Packages with no licence metadata at all:
   - webgl-constants 1.1.1
 
-## Rust crates (526)
+## Rust crates (554)
 
 | Package | Version | License |
 |---|---|---|
@@ -56,6 +60,8 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | atk-sys | 0.19.0 | MIT |
 | atomic-waker | 1.1.2 | Apache-2.0 OR MIT |
 | autocfg | 1.5.1 | Apache-2.0 OR MIT |
+| axum | 0.8.9 | MIT |
+| axum-core | 0.5.6 | MIT |
 | base64 | 0.13.1 | MIT/Apache-2.0 |
 | base64 | 0.21.7 | MIT OR Apache-2.0 |
 | base64 | 0.22.1 | MIT OR Apache-2.0 |
@@ -91,6 +97,7 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | cfg-expr | 0.20.11 | MIT OR Apache-2.0 |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 |
 | cfg_aliases | 0.2.2 | MIT |
+| chacha20 | 0.10.2 | MIT OR Apache-2.0 |
 | chrono | 0.4.46 | MIT OR Apache-2.0 |
 | codespan-reporting | 0.11.1 | Apache-2.0 |
 | combine | 4.6.10 | MIT |
@@ -171,6 +178,7 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | gdkx11 | 0.19.0 | MIT |
 | gdkx11-sys | 0.19.0 | MIT |
 | generic-array | 0.14.7 | MIT |
+| getrandom | 0.2.17 | MIT OR Apache-2.0 |
 | getrandom | 0.3.4 | MIT OR Apache-2.0 |
 | getrandom | 0.4.4 | MIT OR Apache-2.0 |
 | gio | 0.22.11 | MIT |
@@ -208,8 +216,10 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | http-body-util | 0.1.5 | MIT |
 | http-range | 0.1.6 | MIT |
 | httparse | 1.10.1 | MIT OR Apache-2.0 |
+| httpdate | 1.0.3 | MIT OR Apache-2.0 |
 | hybrid-array | 0.4.16 | MIT OR Apache-2.0 |
 | hyper | 1.13.1 | MIT |
+| hyper-rustls | 0.27.10 | Apache-2.0 OR ISC OR MIT |
 | hyper-util | 0.1.22 | MIT |
 | iana-time-zone | 0.1.65 | MIT OR Apache-2.0 |
 | iana-time-zone-haiku | 0.1.2 | MIT OR Apache-2.0 |
@@ -268,8 +278,10 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | litrs | 1.1.0 | MIT OR Apache-2.0 |
 | lock_api | 0.4.14 | MIT OR Apache-2.0 |
 | log | 0.4.35 | MIT OR Apache-2.0 |
+| lru-slab | 0.1.3 | MIT OR Apache-2.0 OR Zlib |
 | malloc_buf | 0.0.6 | MIT |
 | markup5ever | 0.40.0 | MIT OR Apache-2.0 |
+| matchit | 0.8.4 | MIT AND BSD-3-Clause |
 | memchr | 2.8.4 | Unlicense OR MIT |
 | memoffset | 0.9.1 | MIT |
 | metal | 0.31.0 | MIT OR Apache-2.0 |
@@ -341,9 +353,15 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | profiling | 1.0.18 | MIT OR Apache-2.0 |
 | pxfm | 0.1.30 | BSD-3-Clause OR Apache-2.0 |
 | quick-xml | 0.42.0 | MIT |
+| quinn | 0.11.12 | MIT OR Apache-2.0 |
+| quinn-proto | 0.11.19 | MIT OR Apache-2.0 |
+| quinn-udp | 0.5.16 | MIT OR Apache-2.0 |
 | quote | 1.0.47 | MIT OR Apache-2.0 |
 | r-efi | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | r-efi | 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
+| rand | 0.10.5 | MIT OR Apache-2.0 |
+| rand_core | 0.10.1 | MIT OR Apache-2.0 |
+| rand_pcg | 0.10.3 | MIT OR Apache-2.0 |
 | range-alloc | 0.1.5 | MIT OR Apache-2.0 |
 | raw-window-handle | 0.6.2 | MIT OR Apache-2.0 OR Zlib |
 | redox_syscall | 0.5.18 | MIT |
@@ -354,13 +372,19 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | regex-automata | 0.4.19 | MIT OR Apache-2.0 |
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 |
 | renderdoc-sys | 1.1.0 | MIT OR Apache-2.0 |
+| reqwest | 0.12.28 | MIT OR Apache-2.0 |
 | reqwest | 0.13.5 | MIT OR Apache-2.0 |
 | rfd | 0.18.0 | MIT |
+| ring | 0.17.14 | Apache-2.0 AND ISC |
 | rusqlite | 0.32.1 | MIT |
 | rustc-hash | 1.1.0 | Apache-2.0/MIT |
 | rustc-hash | 2.1.4 | Apache-2.0 OR MIT |
 | rustc_version | 0.4.1 | MIT OR Apache-2.0 |
+| rustls | 0.23.48 | Apache-2.0 OR ISC OR MIT |
+| rustls-pki-types | 1.16.0 | MIT OR Apache-2.0 |
+| rustls-webpki | 0.103.17 | ISC |
 | rustversion | 1.0.23 | MIT OR Apache-2.0 |
+| ryu | 1.0.23 | Apache-2.0 OR BSL-1.0 |
 | same-file | 1.0.6 | Unlicense/MIT |
 | schemars | 0.8.22 | MIT |
 | schemars | 0.9.0 | MIT |
@@ -375,8 +399,10 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | serde_derive | 1.0.230 | MIT OR Apache-2.0 |
 | serde_derive_internals | 0.29.1 | MIT OR Apache-2.0 |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 |
+| serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 |
 | serde_repr | 0.1.21 | MIT OR Apache-2.0 |
 | serde_spanned | 1.1.3 | MIT OR Apache-2.0 |
+| serde_urlencoded | 0.7.1 | MIT/Apache-2.0 |
 | serde_with | 3.25.0 | MIT OR Apache-2.0 |
 | serde_with_macros | 3.25.0 | MIT OR Apache-2.0 |
 | serialize-to-javascript | 0.1.2 | MIT OR Apache-2.0 |
@@ -403,6 +429,7 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | strsim | 0.11.1 | MIT |
 | strum | 0.26.3 | MIT |
 | strum_macros | 0.26.4 | MIT |
+| subtle | 2.6.1 | BSD-3-Clause |
 | swift-rs | 1.0.9 | MIT OR Apache-2.0 |
 | syn | 2.0.119 | MIT OR Apache-2.0 |
 | syn | 3.0.10 | MIT OR Apache-2.0 |
@@ -437,6 +464,7 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | tinyvec | 1.13.3 | Zlib OR Apache-2.0 OR MIT |
 | tokio | 1.54.1 | MIT |
 | tokio-macros | 2.7.2 | MIT |
+| tokio-rustls | 0.26.6 | MIT OR Apache-2.0 |
 | tokio-util | 0.7.20 | MIT |
 | toml | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_datetime | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 |
@@ -457,6 +485,7 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | unicode-segmentation | 1.14.0 | MIT OR Apache-2.0 |
 | unicode-width | 0.1.14 | MIT OR Apache-2.0 |
 | unicode-xid | 0.2.6 | MIT OR Apache-2.0 |
+| untrusted | 0.9.0 | ISC |
 | url | 2.5.9 | MIT OR Apache-2.0 |
 | urlencoding | 2.1.3 | MIT |
 | urlpattern | 0.6.0 | MIT |
@@ -477,12 +506,14 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | wasm-bindgen-macro | 0.2.130 | MIT OR Apache-2.0 |
 | wasm-bindgen-macro-support | 0.2.130 | MIT OR Apache-2.0 |
 | wasm-bindgen-shared | 0.2.130 | MIT OR Apache-2.0 |
+| wasm-streams | 0.4.2 | MIT OR Apache-2.0 |
 | wasm-streams | 0.5.0 | MIT OR Apache-2.0 |
 | web-sys | 0.3.107 | MIT OR Apache-2.0 |
 | web-time | 1.1.0 | MIT OR Apache-2.0 |
 | web_atoms | 0.3.0 | MIT OR Apache-2.0 |
 | webkit2gtk | 3.1.0 | MIT |
 | webkit2gtk-sys | 3.1.0 | MIT |
+| webpki-roots | 1.0.12 | CDLA-Permissive-2.0 |
 | webview2-com | 0.39.1 | MIT |
 | webview2-com-macros | 0.8.1 | MIT |
 | webview2-com-sys | 0.39.1 | MIT |
@@ -514,6 +545,7 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 | windows-strings | 0.5.1 | MIT OR Apache-2.0 |
 | windows-sys | 0.101.0 | MIT OR Apache-2.0 |
 | windows-sys | 0.45.0 | MIT OR Apache-2.0 |
+| windows-sys | 0.52.0 | MIT OR Apache-2.0 |
 | windows-sys | 0.59.0 | MIT OR Apache-2.0 |
 | windows-sys | 0.60.2 | MIT OR Apache-2.0 |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 |

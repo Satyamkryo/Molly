@@ -1,0 +1,183 @@
+//! The `generate` tool's real backend: a [`GenerationProvider`] that
+//! speaks Molly service protocol v1 to a user-configured service.
+//! Capabilities are fetched per run, routing follows
+//! [`route_for`](super::route_for), the local job id is the
+//! client-chosen remote id, and the residency planner is consulted
+//! before the step (empty in version 1).
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use super::{route_for, MollyServiceClient, ProtocolError, Route, SubmitJobRequest};
+use crate::models::{GenerationStep, NoopResidencyPlanner, ResidencyAction, ResidencyPlanner};
+use crate::tools::stub::{
+    GenerationError, GenerationProgress, GenerationProvider, GenerationRequest,
+};
+
+/// Wire a protocol client into the generate tool.
+pub struct ProtocolGenerationProvider {
+    client: MollyServiceClient,
+    planner: Arc<dyn ResidencyPlanner>,
+    profile_id: String,
+}
+
+impl ProtocolGenerationProvider {
+    pub fn new(client: MollyServiceClient) -> Self {
+        Self::with_planner(client, Arc::new(NoopResidencyPlanner), String::new())
+    }
+
+    pub fn with_planner(
+        client: MollyServiceClient,
+        planner: Arc<dyn ResidencyPlanner>,
+        profile_id: String,
+    ) -> Self {
+        ProtocolGenerationProvider {
+            client,
+            planner,
+            profile_id,
+        }
+    }
+}
+
+impl std::fmt::Debug for ProtocolGenerationProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProtocolGenerationProvider")
+            .field("client", &self.client)
+            .field("profile_id", &self.profile_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl GenerationProvider for ProtocolGenerationProvider {
+    async fn generate_glb(
+        &self,
+        request: &GenerationRequest,
+        cancelled: &AtomicBool,
+        progress: &Arc<dyn Fn(GenerationProgress) + Send + Sync>,
+        on_submission_unknown: &Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Vec<u8>, GenerationError> {
+        // Residency seam (section 7.3): asked before the step; the
+        // version 1 planner always answers "do nothing".
+        let _action: ResidencyAction = self.planner.plan(&GenerationStep {
+            profile_id: self.profile_id.clone(),
+            adapter: "protocol".to_string(),
+            model_id: None,
+            local: false,
+        });
+
+        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(GenerationError::Cancelled);
+        }
+
+        let capabilities = self
+            .client
+            .capabilities()
+            .await
+            .map_err(|e| GenerationError::Message(e.to_string()))?;
+
+        let has_text = request
+            .prompt
+            .as_deref()
+            .map(|p| !p.trim().is_empty())
+            .unwrap_or(false);
+        let has_image = !request.image_base64.is_empty();
+        let route = route_for(&capabilities, has_text, has_image)
+            .map_err(|e| GenerationError::Message(e.to_string()))?;
+
+        progress(GenerationProgress {
+            stage: match route {
+                Route::Text => "Sending your description to the service…".to_string(),
+                Route::Image => "Sending your reference picture to the service…".to_string(),
+            },
+            percent: None,
+        });
+
+        let submit = SubmitJobRequest {
+            id: request.external_job_id.clone(),
+            prompt: match route {
+                Route::Text => request.prompt.clone(),
+                Route::Image => None,
+            },
+            images: match route {
+                Route::Image => request.image_base64.clone(),
+                Route::Text => Vec::new(),
+            },
+            params: request.params.clone(),
+        };
+
+        self.client
+            .submit_and_wait(
+                &submit,
+                cancelled,
+                progress,
+                Some(on_submission_unknown.as_ref()),
+            )
+            .await
+            .map_err(|error| match error {
+                ProtocolError::Cancelled => GenerationError::Cancelled,
+                other => GenerationError::Message(other.to_string()),
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testsupport::{MockMollyServer, MollyMode};
+
+    fn noop_progress() -> Arc<dyn Fn(GenerationProgress) + Send + Sync> {
+        Arc::new(|_| {})
+    }
+
+    #[tokio::test]
+    async fn provider_routes_by_capabilities_to_image_only_service() {
+        let server = MockMollyServer::start(MollyMode::ImageOnly).await;
+        let client = MollyServiceClient::new(&server.base_url(), None)
+            .expect("client")
+            .with_poll_interval(std::time::Duration::from_millis(10));
+        let provider = ProtocolGenerationProvider::new(client);
+        let request = GenerationRequest {
+            prompt: Some("a red wagon".to_string()),
+            image_base64: vec!["QUJD".to_string()],
+            external_job_id: "job-img".to_string(),
+            params: serde_json::json!({}),
+        };
+        let cancelled = AtomicBool::new(false);
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let bytes = provider
+            .generate_glb(&request, &cancelled, &noop_progress(), &hook)
+            .await
+            .expect("image route generates");
+        assert!(bytes.starts_with(b"glTF"));
+        let submitted = server.last_submission().await.expect("submission");
+        assert_eq!(submitted["images"].as_array().expect("images").len(), 1);
+        assert!(
+            submitted["prompt"].is_null(),
+            "image route sends no prompt: {submitted}"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_refuses_text_only_request_to_image_service() {
+        let server = MockMollyServer::start(MollyMode::ImageOnly).await;
+        let client = MollyServiceClient::new(&server.base_url(), None).expect("client");
+        let provider = ProtocolGenerationProvider::new(client);
+        let request = GenerationRequest {
+            prompt: Some("a red wagon".to_string()),
+            image_base64: Vec::new(),
+            external_job_id: "job-txt".to_string(),
+            params: serde_json::json!({}),
+        };
+        let cancelled = AtomicBool::new(false);
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let error = provider
+            .generate_glb(&request, &cancelled, &noop_progress(), &hook)
+            .await
+            .expect_err("must refuse before submitting");
+        assert!(error.to_string().contains("reference picture"));
+        assert_eq!(server.submission_count().await, 0, "nothing was submitted");
+    }
+}

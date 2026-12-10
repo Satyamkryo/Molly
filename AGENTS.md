@@ -24,7 +24,7 @@ Read before building. If code and docs disagree, stop and flag it; do not guess.
 - Tauri 2 app, Rust core (jobs, store, tools, agents, offscreen renderer), React + TypeScript UI.
 - Viewer: three.js through react-three-fiber.
 - Windows first. Keep platform-specific code behind a `platform` module.
-- Repo layout: `src/` React UI (`src/design-system/` holds copies of the generated tokens — refresh from `design/design-system/` when they change; `src/agents/` chat client, `src/viewer/` three.js viewer), `src-tauri/` Rust core (`src/lib.rs` commands, `src/clock` time seam, `src/store/` SQLite + blob store with numbered `migrations/`, `src/secrets.rs` credential store, `src/jobs/` durable job engine with leases, `src/tools/` registry + generate/export tools, `src/inspector/` GLB traits, `src/agents/chat_stream`, `src/render/glb` + `src/render/offscreen`, `src/platform/` incl. `downloads`), `scripts/` helpers, `docs/` reports and licence inventory, `generated/` git-ignored big test fixtures. Specs stay in `doc/`. Local data lives under `%USERPROFILE%\.molly` (override with `MOLLY_HOME`); exports default to the Downloads known folder (override with `MOLLY_EXPORT_DIR`).
+- Repo layout: `src/` React UI (`src/design-system/` holds copies of the generated tokens — refresh from `design/design-system/` when they change; `src/agents/` chat client, `src/settings/` Settings → Models screen, `src/viewer/` three.js viewer), `src-tauri/` Rust core (`src/lib.rs` commands, `src/net.rs` the one HTTP place — reqwest+rustls, reconnects, secret masking, plain-language errors, `src/clock` time seam, `src/store/` SQLite + blob store with numbered `migrations/`, `src/secrets.rs` credential store, `src/jobs/` durable job engine with leases, `src/tools/` registry + async generate/export tools, `src/models/` connection profiles + model catalog + known-vision list + empty residency seam, `src/service_protocol/` Molly service protocol v1 client + its generate provider, `src/adapters/` ComfyUI adapter + workflow template, `src/inspector/` GLB traits, `src/agents/` chat providers (`chat_stream`, `openai` OpenAI-compatible, `persona` Molly instructions) + fake kept for tests, `src/testsupport/` test-only mock servers, `src/render/glb` + `src/render/offscreen`, `src/platform/` incl. `downloads`), `deploy/` NOT ACCEPTED deployment recipe templates + `reference_server.py` protocol skeleton, `scripts/` helpers, `docs/` reports and licence inventory, `generated/` git-ignored big test fixtures. Specs stay in `doc/`. Local data lives under `%USERPROFILE%\.molly` (override with `MOLLY_HOME`); exports default to the Downloads known folder (override with `MOLLY_EXPORT_DIR`).
 
 ## Commands
 
@@ -44,6 +44,7 @@ Milestone 0 sets these (Rust may need `%USERPROFILE%\.cargo\bin` added to PATH; 
 - Regenerate app icons: `py scripts/generate_icons.py`
 - Regenerate the licence inventory: `py scripts/list_licenses.py` (see `docs/dependency-licenses.md`)
 - Measure footprint/FPS/timings on the debug build: `pwsh -File scripts/measure-m0.ps1` (see `docs/milestone-0-report.md`)
+- Reference protocol server skeleton (plumbing only — every `deploy/` recipe stays NOT ACCEPTED until a real generation verifies it): `py deploy/reference_server.py` (set `MOLLY_DEMO_CUBE=1` only to check the wiring with a demo cube)
 
 ## Rules
 

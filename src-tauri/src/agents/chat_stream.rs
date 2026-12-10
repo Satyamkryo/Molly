@@ -1,27 +1,83 @@
 //! Chat streaming behind a provider trait.
 //!
-//! Milestone 0 ships [`FakeChatProvider`], a deterministic stand-in that
-//! streams a canned reply token by token. In Milestone 2 an
-//! OpenAI-compatible streaming provider implements the same
-//! [`ChatStreamProvider`] trait and nothing above this module changes:
-//! the Tauri command only forwards tokens from the channel to the UI.
+//! [`FakeChatProvider`] is a deterministic stand-in that streams a
+//! canned reply token by token (kept for tests and for offline use).
+//! [`crate::agents::openai::OpenAiCompatibleProvider`] implements the
+//! same trait against any OpenAI-compatible streaming endpoint.
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, Duration};
 
-/// One message in a chat exchange, shaped like provider APIs expect.
+/// One function/tool a model may call. `parameters` is a JSON Schema
+/// object, exactly as provider APIs expect it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+
+/// A tool call produced by a model: an id to answer by, the tool
+/// name, and its JSON arguments as text.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// One message in a chat exchange, shaped like provider APIs expect.
+/// `content` stays the plain text; image URLs (data URLs included)
+/// ride alongside and are serialized as content parts by a provider
+/// that supports them. A reply to a tool call carries `tool_call_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// Image URLs attached to this message (may be `data:` URLs).
+    pub images: Vec<String>,
+    /// Tool calls made by the assistant in this message, if any.
+    pub tool_calls: Vec<ToolCall>,
+    /// Set on a tool-result message: the call it answers.
+    pub tool_call_id: Option<String>,
+    /// Set on a tool-result message: the tool that produced the result.
+    pub name: Option<String>,
 }
 
 impl ChatMessage {
+    pub fn system(content: &str) -> Self {
+        ChatMessage {
+            role: "system".to_string(),
+            content: content.to_string(),
+            ..Default::default()
+        }
+    }
+
     pub fn user(content: &str) -> Self {
-        Self {
+        ChatMessage {
             role: "user".to_string(),
             content: content.to_string(),
+            ..Default::default()
+        }
+    }
+
+    pub fn user_with_image(content: &str, image_url: &str) -> Self {
+        ChatMessage {
+            role: "user".to_string(),
+            content: content.to_string(),
+            images: vec![image_url.to_string()],
+            ..Default::default()
+        }
+    }
+
+    pub fn tool_result(tool_call_id: &str, name: &str, content: &str) -> Self {
+        ChatMessage {
+            role: "tool".to_string(),
+            content: content.to_string(),
+            tool_call_id: Some(tool_call_id.to_string()),
+            name: Some(name.to_string()),
+            ..Default::default()
         }
     }
 }
@@ -38,6 +94,21 @@ pub trait ChatStreamProvider: Send + Sync {
         messages: &[ChatMessage],
         tx: mpsc::Sender<String>,
     ) -> Result<(), String>;
+
+    /// Streams a reply for a model that may call `tools`. Text tokens
+    /// go down the channel exactly like [`Self::stream_reply`]; any
+    /// tool calls the model produced are returned once the stream
+    /// ends. The default implementation ignores tools. Cancellation
+    /// is by dropping the receiver: a closed channel stops the stream.
+    async fn stream_reply_with_tools(
+        &self,
+        messages: &[ChatMessage],
+        _tools: &[ToolDefinition],
+        tx: mpsc::Sender<String>,
+    ) -> Result<Vec<ToolCall>, String> {
+        self.stream_reply(messages, tx).await?;
+        Ok(Vec::new())
+    }
 }
 
 /// Deterministic fake provider for the spike and for tests.

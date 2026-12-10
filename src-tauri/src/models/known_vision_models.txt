@@ -1,0 +1,29 @@
+# Built-in known vision-capable model ids (Milestone 2).
+# One model id per line. Blank lines and lines starting with # are ignored.
+# Molly uses this list only when a provider does not report input types.
+# An id listed here is NOT inferred from a brand name; the full id must
+# match (an optional provider prefix before the final slash is ignored).
+gpt-4o
+gpt-4o-mini
+gpt-4-turbo
+gpt-4.1
+gpt-4.1-mini
+gpt-4-vision-preview
+chatgpt-4o-latest
+claude-3-5-sonnet-20241022
+claude-3-5-haiku-20241022
+claude-3-opus-20240229
+claude-3-sonnet-20240229
+claude-3-haiku-20240307
+gemini-1.5-pro
+gemini-1.5-flash
+gemini-2.0-flash
+gemini-2.5-pro
+gemini-2.5-flash
+llama-3.2-90b-vision-instruct
+llama-3.2-11b-vision-instruct
+llava-v1.6-mistral-7b
+pixtral-12b-2409
+qwen2-vl-7b-instruct
+qwen2.5-vl-7b-instruct
+qwen2.5-vl-72b-instruct

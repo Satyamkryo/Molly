@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import Viewer from "./viewer/Viewer";
+import ModelsSettings from "./settings/ModelsSettings";
+import { streamChat } from "./agents/chat";
 
 interface Workspace {
   id: string;
@@ -55,6 +57,18 @@ interface ExportOutcome {
   fileName: string;
 }
 
+interface ProfileSummary {
+  id: string;
+  kind: string;
+  modelId: string | null;
+  adapter: string;
+}
+
+interface ChatLine {
+  who: "user" | "assistant";
+  text: string;
+}
+
 function traitSummary(traits: AssetTraits): string {
   const present: string[] = [];
   if (traits.hasTexture) present.push("textured");
@@ -76,6 +90,33 @@ export default function App() {
   const [glbUrl, setGlbUrl] = useState<string | null>(null);
   const [triangles, setTriangles] = useState<number | null>(null);
   const [fps, setFps] = useState<number | null>(null);
+  const [view, setView] = useState<"chat" | "settings">("chat");
+  const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
+  const [chatLines, setChatLines] = useState<ChatLine[]>([
+    {
+      who: "assistant",
+      text: "I'm Molly. Tell me what you'd like to make, and we'll shape it together.",
+    },
+  ]);
+  const [chatInput, setChatInput] = useState("");
+  const [chatBusy, setChatBusy] = useState(false);
+
+  const chatProfile = profiles.find((p) => p.kind === "chat" && p.modelId);
+  const chatModelName = chatProfile?.modelId ?? null;
+  const generationProfile = profiles.find((p) => p.kind === "generation");
+
+  const loadProfiles = useCallback(async () => {
+    try {
+      const list = await invoke<ProfileSummary[]>("list_profiles");
+      setProfiles(list);
+    } catch {
+      setProfiles([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadProfiles();
+  }, [loadProfiles]);
 
   const refreshAssets = useCallback(async (id: string) => {
     const result = await invoke<AssetBundle[]>("list_assets", { workspaceId: id });
@@ -166,6 +207,8 @@ export default function App() {
         workspaceId,
         prompt: text,
         name: modelName.trim() ? modelName.trim() : null,
+        profileId: generationProfile?.id ?? null,
+        imageBase64: null,
       });
       setPrompt("");
       await refreshAssets(workspaceId);
@@ -196,6 +239,48 @@ export default function App() {
     }
   };
 
+  const sendChat = async () => {
+    const text = chatInput.trim();
+    if (!text || chatBusy) return;
+    setChatInput("");
+    setChatBusy(true);
+    setChatLines((prev) => [
+      ...prev,
+      { who: "user", text },
+      { who: "assistant", text: "" },
+    ]);
+    try {
+      await streamChat(text, (event) => {
+        if (!event.token) return;
+        setChatLines((prev) => {
+          const next = [...prev];
+          const last = next[next.length - 1];
+          if (last && last.who === "assistant") {
+            next[next.length - 1] = { ...last, text: last.text + event.token };
+          }
+          return next;
+        });
+      });
+    } catch (error) {
+      const message = String(error);
+      setChatLines((prev) => {
+        const next = [...prev];
+        const last = next[next.length - 1];
+        if (last && last.who === "assistant" && !last.text) {
+          next[next.length - 1] = { ...last, text: message };
+        } else if (last && last.who === "assistant") {
+          next[next.length - 1] = {
+            ...last,
+            text: `${last.text}\n${message}`,
+          };
+        }
+        return next;
+      });
+    } finally {
+      setChatBusy(false);
+    }
+  };
+
   const handleTriangles = useCallback((n: number) => setTriangles(n), []);
   const handleFps = useCallback((n: number) => setFps(n), []);
 
@@ -204,6 +289,72 @@ export default function App() {
       <section className="chat" aria-label="Your workspace">
         <h1>Molly</h1>
         <p className="subtitle">What would you like to make?</p>
+
+        {view === "settings" ? (
+          <ModelsSettings
+            onBack={() => setView("chat")}
+            onChanged={() => void loadProfiles()}
+          />
+        ) : (
+          <>
+            <div className="toggle-row">
+              <button
+                type="button"
+                className="primary"
+                aria-pressed={view === "chat"}
+                onClick={() => setView("chat")}
+              >
+                Chat
+              </button>
+              <button
+                type="button"
+                aria-pressed={false}
+                onClick={() => setView("settings")}
+              >
+                Settings → Models
+              </button>
+            </div>
+
+            <div className="chat-panel">
+              <div className="transcript" aria-label="Conversation">
+                {chatLines.map((line, index) => (
+                  <div key={index} className={`message ${line.who}`}>
+                    <span className="who">{line.who === "assistant" ? "Molly" : "You"}</span>
+                    {line.text}
+                  </div>
+                ))}
+              </div>
+              {chatModelName ? (
+                <p className="subtitle">{chatModelName}</p>
+              ) : (
+                <button type="button" onClick={() => setView("settings")}>
+                  Connect a model in Settings
+                </button>
+              )}
+              <div className="composer">
+                <textarea
+                  value={chatInput}
+                  onChange={(event) => setChatInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.shiftKey) {
+                      event.preventDefault();
+                      void sendChat();
+                    }
+                  }}
+                  placeholder="Tell Molly what you'd like to make…"
+                  rows={2}
+                  aria-label="Message Molly"
+                />
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => void sendChat()}
+                  disabled={chatBusy || !chatInput.trim()}
+                >
+                  {chatBusy ? "Sending…" : "Send"}
+                </button>
+              </div>
+            </div>
 
         <div className="field">
           <label htmlFor="workspace-select">Workspace</label>
@@ -302,6 +453,8 @@ export default function App() {
         <p className="statusline" role="status">
           {status}
         </p>
+          </>
+        )}
       </section>
 
       <section className="stage" aria-label="3D viewer">

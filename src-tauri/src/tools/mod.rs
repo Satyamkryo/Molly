@@ -3,8 +3,10 @@
 //! engine under a lease, taking an immutable asset version in and
 //! producing a new asset version out. Nothing is overwritten.
 //!
-//! Built-ins registered at start: `generate` (stub provider in
-//! Milestone 1; real adapters arrive in Milestone 2) and `export`.
+//! Built-ins registered at start: `generate` (behind a pluggable
+//! async [`GenerationProvider`]; the deterministic stub serves
+//! tests, the protocol and adapter providers serve the app) and
+//! `export`.
 
 pub mod export;
 pub mod stub;
@@ -15,6 +17,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::clock::system_now_ms;
@@ -22,7 +25,10 @@ use crate::inspector::inspect_glb_bytes;
 use crate::jobs::{Job, JobEngine};
 use crate::store::{Asset, AssetVersion, NewVersion, Store};
 
-pub use stub::{build_cube_glb, GenerationProvider, StubGenerationProvider};
+pub use stub::{
+    build_cube_glb, stub_bytes_for_prompt, GenerationError, GenerationProgress, GenerationProvider,
+    GenerationRequest, ProgressCallback, StubGenerationProvider,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
@@ -65,17 +71,38 @@ pub struct ToolManifest {
 
 /// Run context handed to a tool: job identity, lease token, a
 /// cancellation flag, and a scratch folder that is swept afterwards.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ToolContext {
     pub job_id: String,
     pub lease_token: String,
     pub cancelled: Arc<AtomicBool>,
     pub scratch_dir: PathBuf,
+    /// Receives provider progress (plain stage, real percent only).
+    pub progress: ProgressCallback,
+}
+
+impl std::fmt::Debug for ToolContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolContext")
+            .field("job_id", &self.job_id)
+            .field("scratch_dir", &self.scratch_dir)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ToolContext {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn new(job_id: &str, lease_token: &str, scratch_dir: PathBuf) -> Self {
+        ToolContext {
+            job_id: job_id.to_string(),
+            lease_token: lease_token.to_string(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            scratch_dir,
+            progress: Arc::new(|_| {}),
+        }
     }
 }
 
@@ -148,9 +175,10 @@ pub type Result<T> = std::result::Result<T, ToolError>;
 /// The run contract (Architecture section 6.3): receive input versions,
 /// parameters and a context; finish with new-version bytes or an error;
 /// stop when cancelled.
+#[async_trait]
 pub trait Tool: Send + Sync {
     fn manifest(&self) -> ToolManifest;
-    fn run(&self, ctx: &ToolContext, input: &ToolInput) -> Result<ToolOutput>;
+    async fn run(&self, ctx: &ToolContext, input: &ToolInput) -> Result<ToolOutput>;
 }
 
 /// Registered tools by id. Built-ins are registered at start; optional
@@ -199,13 +227,27 @@ impl Registry {
     }
 }
 
-/// The built-in tool set for Milestone 1: `generate` behind the stub
-/// provider, and `export`.
+/// The built-in tool set with the stub generate provider (tests and
+/// offline fixtures), and `export`.
 pub fn builtin_registry(store: Store) -> Result<Registry> {
+    registry_with_generate_provider(store, None, Arc::new(StubGenerationProvider))
+}
+
+/// Built-ins with a caller-chosen generate provider: the app passes
+/// the protocol or adapter provider resolved from the selected
+/// generation profile, plus the job engine so an unknown remote
+/// submission is recorded on the local job.
+pub fn registry_with_generate_provider(
+    store: Store,
+    engine: Option<JobEngine>,
+    provider: Arc<dyn GenerationProvider>,
+) -> Result<Registry> {
     let mut registry = Registry::new();
-    registry.register(Arc::new(stub::GenerateTool::new(Arc::new(
-        StubGenerationProvider,
-    ))))?;
+    let generate_tool = match engine {
+        Some(engine) => stub::GenerateTool::with_engine(provider, engine),
+        None => stub::GenerateTool::new(provider),
+    };
+    registry.register(Arc::new(generate_tool))?;
     registry.register(Arc::new(export::ExportTool::new(store, None)))?;
     Ok(registry)
 }
@@ -222,6 +264,30 @@ pub struct RunJobRequest {
     pub asset_id: Option<String>,
     pub asset_name: Option<String>,
     pub lease_ms: i64,
+    /// Shared cancellation flag. When set, the caller (the app's
+    /// cancel command) flips it and the running provider stops and
+    /// cancels its remote job. `None` creates a private flag.
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    /// When set, the run's flag is published here under the job id
+    /// for the duration of the run, so a cancel command can find it.
+    pub cancel_registry: Option<CancelRegistry>,
+}
+
+/// Shared map from running job id to its cancellation flag.
+pub type CancelRegistry = Arc<std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
+/// Removes a cancellation-flag registration when the run ends.
+struct CancelRegistration {
+    registry: CancelRegistry,
+    job_id: String,
+}
+
+impl Drop for CancelRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.registry.lock() {
+            map.remove(&self.job_id);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -237,7 +303,7 @@ pub struct ToolRunOutcome {
 /// inspect and persist any blob as a new immutable version → complete
 /// with the lease token. A stale or expired token means the result is
 /// not accepted.
-pub fn run_tool_job(
+pub async fn run_tool_job(
     store: &Store,
     engine: &JobEngine,
     registry: &Registry,
@@ -297,15 +363,35 @@ pub fn run_tool_job(
     let ctx = ToolContext {
         job_id: claim.job.id.clone(),
         lease_token: claim.lease_token.clone(),
-        cancelled: Arc::new(AtomicBool::new(false)),
+        cancelled: request
+            .cancel_flag
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
         scratch_dir: scratch_dir.clone(),
+        progress: Arc::new(|progress: GenerationProgress| match progress.percent {
+            Some(percent) => {
+                eprintln!("generate progress {} ({}%)", progress.stage, percent)
+            }
+            None => eprintln!("generate progress {}", progress.stage),
+        }),
     };
     let input = ToolInput {
         version: input_version.clone(),
         params: request.params.clone(),
     };
 
-    let output = match tool.run(&ctx, &input) {
+    // Publish the cancel flag under the job id while running.
+    let _cancel_registration = request.cancel_registry.as_ref().map(|registry| {
+        if let Ok(mut map) = registry.lock() {
+            map.insert(claim.job.id.clone(), ctx.cancelled.clone());
+        }
+        CancelRegistration {
+            registry: registry.clone(),
+            job_id: claim.job.id.clone(),
+        }
+    });
+
+    let output = match tool.run(&ctx, &input).await {
         Ok(output) => output,
         Err(error) => {
             let _ = engine.fail(&claim.job.id, &claim.lease_token, &error.to_string(), false);
@@ -314,6 +400,17 @@ pub fn run_tool_job(
         }
     };
     let _ = std::fs::remove_dir_all(&scratch_dir);
+
+    // Stale-lease guard before anything is persisted: if the job
+    // was cancelled or its lease superseded while the tool ran, the
+    // result must not become a version. (The completion below still
+    // validates the token; this check keeps a rejected late result
+    // from leaving an orphan version behind.)
+    if output.blob_bytes.is_some()
+        && !engine.heartbeat(&claim.job.id, &claim.lease_token, request.lease_ms)
+    {
+        return Err(crate::jobs::JobError::StaleToken(claim.job.id.clone()).into());
+    }
 
     let mut outcome = ToolRunOutcome {
         job: claim.job.clone(),
@@ -407,10 +504,10 @@ fn resolve_asset(
     Ok(store.create_asset(&request.workspace_id, &name)?)
 }
 
-/// Convenience wrapper for the `generate` tool with the stub backend:
-/// creates the job, runs it, and returns the new asset and version with
-/// traits inspected and stored.
-pub fn run_generate(
+/// Convenience wrapper for the `generate` tool: creates the job,
+/// runs it, and returns the new asset and version with traits
+/// inspected and stored.
+pub async fn run_generate(
     store: &Store,
     engine: &JobEngine,
     registry: &Registry,
@@ -435,8 +532,11 @@ pub fn run_generate(
                     .to_string(),
             ),
             lease_ms: 300_000,
+            cancel_flag: None,
+            cancel_registry: None,
         },
     )
+    .await
 }
 
 #[cfg(test)]
@@ -475,8 +575,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn generate_creates_version_with_traits_and_completed_job() {
+    #[tokio::test]
+    async fn generate_creates_version_with_traits_and_completed_job() {
         let (store, engine, registry, workspace_id, root) = setup();
         let outcome = run_generate(
             &store,
@@ -486,6 +586,7 @@ mod tests {
             "a sturdy wooden chest",
             Some("Chest"),
         )
+        .await
         .expect("run generate");
         let version = outcome.version.expect("new version");
         assert_eq!(version.version_number, 1);
@@ -501,8 +602,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn generate_is_deterministic_for_the_same_prompt() {
+    #[tokio::test]
+    async fn generate_is_deterministic_for_the_same_prompt() {
         let (store, engine, registry, workspace_id, root) = setup();
         let first = run_generate(
             &store,
@@ -512,6 +613,7 @@ mod tests {
             "a cup",
             Some("Cup"),
         )
+        .await
         .expect("first");
         let second = run_generate(
             &store,
@@ -521,6 +623,7 @@ mod tests {
             "a cup",
             Some("Cup"),
         )
+        .await
         .expect("second");
         let v1 = first.version.expect("v1");
         let v2 = second.version.expect("v2");
@@ -532,8 +635,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn unknown_tool_is_rejected_before_any_job() {
+    #[tokio::test]
+    async fn unknown_tool_is_rejected_before_any_job() {
         let (store, engine, registry, workspace_id, root) = setup();
         let result = run_tool_job(
             &store,
@@ -547,9 +650,92 @@ mod tests {
                 asset_id: None,
                 asset_name: None,
                 lease_ms: 1_000,
+                cancel_flag: None,
+                cancel_registry: None,
             },
-        );
+        )
+        .await;
         assert!(matches!(result, Err(ToolError::NoSuchTool(_))));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn protocol_generate_cancel_through_engine_leaves_no_version() {
+        use crate::service_protocol::provider::ProtocolGenerationProvider;
+        use crate::service_protocol::MollyServiceClient;
+        use crate::testsupport::{MockMollyServer, MollyMode};
+        use std::time::Duration;
+
+        let (store, engine, _registry, workspace_id, root) = setup();
+        let server = MockMollyServer::start(MollyMode::SlowRunning).await;
+        let client = MollyServiceClient::new(&server.base_url(), None)
+            .expect("client")
+            .with_poll_interval(Duration::from_millis(10));
+        let registry = registry_with_generate_provider(
+            store.clone(),
+            Some(engine.clone()),
+            Arc::new(ProtocolGenerationProvider::new(client)),
+        )
+        .expect("registry");
+
+        // Start the run, then cancel it through the engine (and the
+        // shared cancel flag, as the app's cancel command does)
+        // while the remote job is still running: the provider must
+        // stop, DELETE the remote job, and save no version.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let store2 = store.clone();
+        let engine2 = engine.clone();
+        let registry2 = registry.clone();
+        let workspace2 = workspace_id.clone();
+        let flag2 = cancel_flag.clone();
+        let run = tokio::spawn(async move {
+            run_tool_job(
+                &store2,
+                &engine2,
+                &registry2,
+                &RunJobRequest {
+                    workspace_id: workspace2,
+                    tool_id: "generate".to_string(),
+                    params: serde_json::json!({ "prompt": "a slow model" }),
+                    input_version_id: None,
+                    asset_id: None,
+                    asset_name: Some("Slow".to_string()),
+                    lease_ms: 300_000,
+                    cancel_flag: Some(flag2),
+                    cancel_registry: None,
+                },
+            )
+            .await
+        });
+        for _ in 0..200 {
+            if server.submission_count().await >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The remote job id is the local job id; find it in the store.
+        let remote = server.last_submission().await.expect("remote submission");
+        let job_id = remote["id"].as_str().expect("id").to_string();
+        engine.cancel(&job_id).expect("cancel job");
+        cancel_flag.store(true, Ordering::SeqCst);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("run finishes")
+            .expect("task ok");
+        // Either the provider saw the cancellation, or it finished
+        // and the engine rejected its stale-token completion. Both
+        // are correct; neither may leave a version or a success.
+        if let Ok(finished) = &outcome {
+            assert_ne!(finished.job.status.as_str(), "succeeded");
+        }
+        let bundles = store
+            .list_assets_with_versions(&workspace_id)
+            .expect("list assets");
+        assert!(
+            bundles.iter().all(|b| b.versions.is_empty()),
+            "a cancelled job must not produce a version: {bundles:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

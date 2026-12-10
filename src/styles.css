@@ -162,6 +162,89 @@ button.primary:hover:not(:disabled) {
   color: var(--ink-muted);
 }
 
+.chat-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  flex: 1;
+  min-height: 160px;
+}
+
+.chat-panel .transcript {
+  flex: 1;
+}
+
+.toggle-row {
+  display: flex;
+  gap: var(--space-2);
+}
+
+/* Settings → Models */
+
+.settings {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: var(--space-2);
+}
+
+.settings-title {
+  font-family: var(--font-display);
+  font-size: 20px;
+  line-height: 26px;
+  font-weight: 500;
+  margin: 0;
+}
+
+.profile-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.profile-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+}
+
+.profile-card .row {
+  flex-wrap: wrap;
+}
+
+.settings input,
+.settings select,
+.profile-card input,
+.profile-card select {
+  background: var(--surface);
+  color: var(--ink);
+  border: none;
+  outline: none;
+  border-radius: var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.settings select,
+.profile-card select {
+  width: 100%;
+}
+
+.profile-card .row input,
+.profile-card .row select {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
+
 .field textarea,
 .field input,
 .field select {

@@ -39,6 +39,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         2,
         include_str!("migrations/0002_indexes_and_immutability.sql"),
     ),
+    (3, include_str!("migrations/0003_profiles.sql")),
 ];
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -130,6 +131,34 @@ pub struct ExportRecord {
     pub path: String,
     pub byte_len: i64,
     pub created_at_ms: i64,
+}
+
+/// A connection profile (Settings → Models). Holds no secret: the
+/// API key, if any, lives in the system credential store under
+/// `profile:<id>:api-key` and is never serialized with the profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionProfile {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub base_url: String,
+    pub model_id: Option<String>,
+    pub adapter: String,
+    pub options_json: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// One model in a profile's catalog. `source` is `"provider"`,
+/// `"builtin"` or `"manual"`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogModel {
+    pub profile_id: String,
+    pub model_id: String,
+    pub vision_capable: bool,
+    pub source: String,
 }
 
 /// The persisted shape of a job. The job engine owns the semantics
@@ -226,6 +255,27 @@ enum Request {
         kind: String,
         amount: i64,
         unit: String,
+        now_ms: i64,
+        reply: SyncSender<Result<()>>,
+    },
+    UpsertProfile {
+        profile: ConnectionProfile,
+        now_ms: i64,
+        reply: SyncSender<Result<ConnectionProfile>>,
+    },
+    DeleteProfile {
+        id: String,
+        now_ms: i64,
+        reply: SyncSender<Result<()>>,
+    },
+    ReplaceCatalog {
+        profile_id: String,
+        models: Vec<CatalogModel>,
+        now_ms: i64,
+        reply: SyncSender<Result<()>>,
+    },
+    UpsertCatalogModel {
+        model: CatalogModel,
         now_ms: i64,
         reply: SyncSender<Result<()>>,
     },
@@ -647,12 +697,114 @@ impl Store {
         })
     }
 
+    // -- Connection profiles and catalog ---------------------------------
+
+    /// Inserts or fully replaces one profile row (the caller keeps
+    /// `created_at_ms` for updates). Never touches secrets.
+    pub fn upsert_profile(&self, profile: ConnectionProfile) -> Result<ConnectionProfile> {
+        let now_ms = profile.updated_at_ms;
+        self.send(move |reply| Request::UpsertProfile {
+            profile,
+            now_ms,
+            reply,
+        })
+    }
+
+    /// Deletes a profile and its catalog rows. Deleting the saved
+    /// key is the caller's job (the credential store is separate).
+    pub fn delete_profile(&self, id: &str) -> Result<()> {
+        let now_ms = system_now_ms();
+        let id = id.to_string();
+        self.send(move |reply| Request::DeleteProfile { id, now_ms, reply })
+    }
+
+    pub fn get_profile(&self, id: &str) -> Result<Option<ConnectionProfile>> {
+        let conn = self.open_read_connection()?;
+        conn.query_row(
+            "SELECT id, label, kind, base_url, model_id, adapter, options_json, \
+             created_at, updated_at FROM connection_profiles WHERE id = ?1",
+            params![id],
+            row_to_profile,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn list_profiles(&self) -> Result<Vec<ConnectionProfile>> {
+        let conn = self.open_read_connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, label, kind, base_url, model_id, adapter, options_json, \
+             created_at, updated_at FROM connection_profiles \
+             ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map([], row_to_profile)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Replaces a profile's provider/builtin catalog entries with a
+    /// fresh fetch. Manually added models are always preserved.
+    pub fn replace_catalog(&self, profile_id: &str, models: Vec<CatalogModel>) -> Result<()> {
+        let now_ms = system_now_ms();
+        let profile_id = profile_id.to_string();
+        self.send(move |reply| Request::ReplaceCatalog {
+            profile_id,
+            models,
+            now_ms,
+            reply,
+        })
+    }
+
+    /// Inserts or replaces one catalog entry (manual adds).
+    pub fn upsert_catalog_model(&self, model: CatalogModel) -> Result<()> {
+        let now_ms = system_now_ms();
+        self.send(move |reply| Request::UpsertCatalogModel {
+            model,
+            now_ms,
+            reply,
+        })
+    }
+
+    pub fn list_catalog(&self, profile_id: &str) -> Result<Vec<CatalogModel>> {
+        let conn = self.open_read_connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT profile_id, model_id, vision_capable, source \
+             FROM catalog_models WHERE profile_id = ?1 ORDER BY model_id",
+        )?;
+        let rows = stmt.query_map(params![profile_id], row_to_catalog_model)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Current schema version (`PRAGMA user_version`).
     pub fn schema_version(&self) -> Result<i64> {
         let conn = self.open_read_connection()?;
         conn.query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(StoreError::from)
     }
+}
+
+fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionProfile> {
+    Ok(ConnectionProfile {
+        id: row.get(0)?,
+        label: row.get(1)?,
+        kind: row.get(2)?,
+        base_url: row.get(3)?,
+        model_id: row.get(4)?,
+        adapter: row.get(5)?,
+        options_json: row.get(6)?,
+        created_at_ms: row.get(7)?,
+        updated_at_ms: row.get(8)?,
+    })
+}
+
+fn row_to_catalog_model(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogModel> {
+    Ok(CatalogModel {
+        profile_id: row.get(0)?,
+        model_id: row.get(1)?,
+        vision_capable: row.get::<_, i64>(2)? != 0,
+        source: row.get(3)?,
+    })
 }
 
 fn row_to_asset(row: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
@@ -893,8 +1045,114 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                     .map_err(StoreError::from);
                 let _ = reply.send(result);
             }
+            Request::UpsertProfile {
+                profile,
+                now_ms,
+                reply,
+            } => {
+                let result = conn
+                    .execute(
+                        "INSERT INTO connection_profiles \
+                         (id, label, kind, base_url, model_id, adapter, options_json, created_at, updated_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                         ON CONFLICT(id) DO UPDATE SET label = excluded.label, \
+                         kind = excluded.kind, base_url = excluded.base_url, \
+                         model_id = excluded.model_id, adapter = excluded.adapter, \
+                         options_json = excluded.options_json, updated_at = excluded.updated_at",
+                        params![
+                            profile.id,
+                            profile.label,
+                            profile.kind,
+                            profile.base_url,
+                            profile.model_id,
+                            profile.adapter,
+                            profile.options_json,
+                            profile.created_at_ms,
+                            profile.updated_at_ms,
+                        ],
+                    )
+                    .and_then(|_| log_change(&conn, "connection_profile", &profile.id, "upsert", now_ms))
+                    .map(|()| profile.clone())
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
+            Request::DeleteProfile { id, now_ms, reply } => {
+                let result = conn
+                    .execute(
+                        "DELETE FROM catalog_models WHERE profile_id = ?1",
+                        params![id],
+                    )
+                    .and_then(|_| {
+                        conn.execute("DELETE FROM connection_profiles WHERE id = ?1", params![id])
+                    })
+                    .and_then(|_| log_change(&conn, "connection_profile", &id, "delete", now_ms))
+                    .map(|_| ())
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
+            Request::ReplaceCatalog {
+                profile_id,
+                models,
+                now_ms,
+                reply,
+            } => {
+                let result = catalog_replace(&conn, &profile_id, &models)
+                    .and_then(|()| {
+                        log_change(&conn, "catalog_model", &profile_id, "replace", now_ms)
+                    })
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
+            Request::UpsertCatalogModel {
+                model,
+                now_ms,
+                reply,
+            } => {
+                let result = catalog_insert(&conn, &model)
+                    .and_then(|()| {
+                        log_change(&conn, "catalog_model", &model.profile_id, "upsert", now_ms)
+                    })
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
         }
     }
+}
+
+fn catalog_insert(conn: &Connection, model: &CatalogModel) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO catalog_models (profile_id, model_id, vision_capable, source) \
+         VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(profile_id, model_id) DO UPDATE SET \
+         vision_capable = excluded.vision_capable, source = excluded.source",
+        params![
+            model.profile_id,
+            model.model_id,
+            i64::from(model.vision_capable),
+            model.source,
+        ],
+    )?;
+    Ok(())
+}
+
+fn catalog_replace(
+    conn: &Connection,
+    profile_id: &str,
+    models: &[CatalogModel],
+) -> rusqlite::Result<()> {
+    // A fresh provider fetch replaces provider/builtin rows only;
+    // models the user added by hand always survive.
+    conn.execute(
+        "DELETE FROM catalog_models WHERE profile_id = ?1 AND source != 'manual'",
+        params![profile_id],
+    )?;
+    for model in models {
+        if model.source == "manual" {
+            continue;
+        }
+        catalog_insert(conn, model)?;
+    }
+    Ok(())
 }
 
 fn create_version_in_writer(conn: &Connection, new: &NewVersion) -> Result<AssetVersion> {
@@ -1012,10 +1270,10 @@ mod tests {
     fn migrations_from_empty_are_idempotent() {
         let root = temp_root("migrations");
         let store = Store::open(root.clone()).expect("open fresh store");
-        assert_eq!(store.schema_version().expect("version"), 2);
+        assert_eq!(store.schema_version().expect("version"), 3);
         drop(store);
         let reopened = Store::open(root.clone()).expect("reopen store");
-        assert_eq!(reopened.schema_version().expect("version"), 2);
+        assert_eq!(reopened.schema_version().expect("version"), 3);
         drop(reopened);
         let _ = fs::remove_dir_all(&root);
     }
@@ -1142,6 +1400,64 @@ mod tests {
         assert_eq!(bundles[0].versions.len(), 1);
         assert_eq!(bundles[0].versions[0].id, version_id);
         assert_eq!(bundles[0].versions[0].traits.triangle_count, 12);
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profiles_and_catalog_persist_and_manual_models_survive_replace() {
+        let root = temp_root("profiles");
+        let store = Store::open(root.clone()).expect("open store");
+        let profile = ConnectionProfile {
+            id: "p1".to_string(),
+            label: "Chat".to_string(),
+            kind: "chat".to_string(),
+            base_url: "http://localhost:1234/v1".to_string(),
+            model_id: None,
+            adapter: "protocol".to_string(),
+            options_json: String::new(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        store.upsert_profile(profile).expect("upsert");
+        store
+            .upsert_catalog_model(CatalogModel {
+                profile_id: "p1".to_string(),
+                model_id: "mine".to_string(),
+                vision_capable: true,
+                source: "manual".to_string(),
+            })
+            .expect("manual");
+        store
+            .upsert_catalog_model(CatalogModel {
+                profile_id: "p1".to_string(),
+                model_id: "vision-a".to_string(),
+                vision_capable: true,
+                source: "provider".to_string(),
+            })
+            .expect("provider");
+        store
+            .replace_catalog(
+                "p1",
+                vec![CatalogModel {
+                    profile_id: "p1".to_string(),
+                    model_id: "vision-b".to_string(),
+                    vision_capable: true,
+                    source: "provider".to_string(),
+                }],
+            )
+            .expect("replace");
+        let catalog = store.list_catalog("p1").expect("catalog");
+        let ids: Vec<&str> = catalog.iter().map(|m| m.model_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["mine", "vision-b"],
+            "manual survives, stale provider row replaced"
+        );
+
+        store.delete_profile("p1").expect("delete");
+        assert!(store.list_profiles().expect("list").is_empty());
+        assert!(store.list_catalog("p1").expect("catalog").is_empty());
         drop(store);
         let _ = fs::remove_dir_all(&root);
     }
