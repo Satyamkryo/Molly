@@ -1,0 +1,248 @@
+/* Milestone 0 spike styles. Colors, spacing and radii only via design tokens.
+   No borders or rules anywhere (see AGENTS.md). */
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-body);
+  overflow: hidden;
+}
+
+.app {
+  display: grid;
+  grid-template-columns: minmax(320px, 420px) 1fr;
+  height: 100vh;
+}
+
+/* Chat column */
+
+.chat {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg);
+  padding: var(--space-5);
+  gap: var(--space-4);
+}
+
+.chat h1 {
+  font-family: var(--font-display);
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 500;
+  margin: 0;
+}
+
+.chat .subtitle {
+  color: var(--ink-muted);
+  font-size: 13px;
+  line-height: 18px;
+  margin: 0;
+}
+
+.transcript {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-right: var(--space-2);
+}
+
+.message {
+  border-radius: var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
+  font-size: 15px;
+  line-height: 22px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.message.user {
+  background: var(--accent-soft);
+  align-self: flex-end;
+  max-width: 92%;
+}
+
+.message.assistant {
+  background: var(--surface);
+  align-self: flex-start;
+  max-width: 92%;
+}
+
+.message .who {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  margin-bottom: var(--space-1);
+}
+
+.composer {
+  display: flex;
+  gap: var(--space-2);
+  align-items: flex-end;
+}
+
+.composer textarea {
+  flex: 1;
+  background: var(--surface);
+  color: var(--ink);
+  border: none;
+  outline: none;
+  border-radius: var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
+  font-family: var(--font-body);
+  font-size: 15px;
+  line-height: 22px;
+  resize: none;
+}
+
+.composer textarea:focus {
+  background: var(--surface-raised);
+}
+
+/* Buttons */
+
+button {
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 600;
+  border: none;
+  outline: none;
+  cursor: pointer;
+  border-radius: var(--radius-pill);
+  padding: var(--space-2) var(--space-4);
+  background: var(--surface-raised);
+  color: var(--ink);
+}
+
+button:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+button.primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+button.primary:hover:not(:disabled) {
+  background: var(--accent);
+  opacity: 0.88;
+}
+
+/* Viewer column */
+
+.stage {
+  position: relative;
+  background: var(--podium);
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+  padding: var(--space-4) var(--space-5) var(--space-2);
+}
+
+.viewer-wrap {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
+.viewer-wrap canvas {
+  touch-action: none;
+}
+
+.hud {
+  position: absolute;
+  top: var(--space-3);
+  left: var(--space-3);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 18px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.hud .muted {
+  color: var(--ink-muted);
+}
+
+.notice {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-muted);
+  font-size: 15px;
+  line-height: 22px;
+  padding: var(--space-6);
+  text-align: center;
+  pointer-events: none;
+}
+
+.statusline {
+  padding: var(--space-2) var(--space-5) var(--space-4);
+  color: var(--ink-muted);
+  font-size: 13px;
+  line-height: 18px;
+  min-height: 36px;
+}
+
+.statusline .good {
+  color: var(--success);
+}
+
+.render-result {
+  display: flex;
+  gap: var(--space-4);
+  align-items: flex-start;
+  padding: 0 var(--space-5) var(--space-4);
+}
+
+.render-result img {
+  width: 192px;
+  height: 192px;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  object-fit: cover;
+}
+
+.render-result .meta {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ink-muted);
+}
+
+.render-result .meta strong {
+  color: var(--ink);
+}
