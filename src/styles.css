@@ -25,6 +25,10 @@ body {
   height: 100vh;
 }
 
+.app.podium-closed {
+  grid-template-columns: minmax(320px, 420px) 64px;
+}
+
 /* Chat column */
 
 .chat {
@@ -312,6 +316,10 @@ button.primary:hover:not(:disabled) {
 .version-label {
   font-size: 13px;
   font-weight: 600;
+}
+
+.version-row.selected .version-label {
+  color: var(--accent);
 }
 
 .version-meta .subtitle {
@@ -721,4 +729,190 @@ button.primary:hover:not(:disabled) {
   font-size: 14px;
   line-height: 20px;
   resize: vertical;
+}
+
+/* Milestone 5: podium panel. Layout follows the design/ui podium
+   screen (name top-left, version selector top-right, export
+   centred at the bottom); tokens only, no borders or rules. */
+
+.podium {
+  position: relative;
+  background: var(--podium);
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.podium-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-5) var(--space-2);
+}
+
+.podium-title {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.podium-name {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 22px;
+}
+
+.podium-meta {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ink-muted);
+}
+
+.podium-head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.podium-pill {
+  min-height: 40px;
+  padding: 0 var(--space-4);
+  background: var(--surface-raised);
+}
+
+.version-picker {
+  position: relative;
+}
+
+.version-menu {
+  position: absolute;
+  top: calc(100% + var(--space-2));
+  right: 0;
+  z-index: 6;
+  min-width: 200px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  background: var(--surface-raised);
+  border-radius: var(--radius-lg);
+  padding: var(--space-2);
+  box-shadow: var(--shadow-card);
+}
+
+.version-menu button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  background: transparent;
+  text-align: left;
+  padding: var(--space-2) var(--space-3);
+}
+
+.version-menu button:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+
+.version-menu button.selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.version-menu-meta {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ink-muted);
+  font-weight: 400;
+}
+
+.podium-controls {
+  position: absolute;
+  left: var(--space-4);
+  right: var(--space-4);
+  bottom: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  z-index: 3;
+  pointer-events: none;
+}
+
+.podium-controls > * {
+  pointer-events: auto;
+}
+
+.podium-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-2);
+}
+
+.podium-row button {
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-card);
+}
+
+.podium-row button.primary {
+  background: var(--accent);
+}
+
+.podium-export {
+  min-height: 48px;
+  padding: 0 var(--space-5);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.export-confirmation {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  justify-content: center;
+  background: var(--surface-raised);
+  color: var(--ink);
+  border-radius: var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
+  font-size: 14px;
+  line-height: 20px;
+  box-shadow: var(--shadow-card);
+}
+
+.podium-footer {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: var(--space-3) var(--space-5) var(--space-4);
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.podium-footer input {
+  flex: 1;
+  min-width: 160px;
+  background: var(--surface);
+  color: var(--ink);
+  border: none;
+  outline: none;
+  border-radius: var(--radius-lg);
+  padding: var(--space-2) var(--space-3);
+  font-family: var(--font-body);
+  font-size: 13px;
+}
+
+.podium-rail {
+  background: var(--podium);
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding-top: var(--space-4);
+  min-width: 0;
 }

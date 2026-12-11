@@ -1,42 +1,140 @@
 import { Suspense, useEffect, useMemo, useRef } from "react";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
-import { Center, OrbitControls, useGLTF } from "@react-three/drei";
+import {
+  Center,
+  GizmoHelper,
+  GizmoViewport,
+  OrbitControls,
+  useAnimations,
+  useGLTF,
+} from "@react-three/drei";
 import * as THREE from "three";
+import {
+  boundingSphereRadius,
+  cameraPositionForView,
+  fitDistance,
+  type PresetView,
+} from "../podium/camera";
+
+export interface ViewRequest {
+  view: PresetView;
+  nonce: number;
+}
 
 interface ViewerProps {
   /** Asset-protocol URL of the GLB to show, or null for the empty stage. */
   url: string | null;
+  /** When false the canvas never draws (podium collapsed). */
+  active: boolean;
+  /** 0 = uncapped, otherwise the animation frame-rate cap (30 while a generation runs). */
+  fpsCap: number;
+  /** Preset-view / axis snap request from the podium controls. */
+  viewRequest: ViewRequest | null;
+  /** Increment to refit the camera to the model (iso view). */
+  fitNonce: number;
   onTriangles: (triangles: number) => void;
   onFps: (fps: number) => void;
 }
 
-function Model({ url, onTriangles }: { url: string; onTriangles: (n: number) => void }) {
-  const { scene } = useGLTF(url);
+function countTriangles(scene: THREE.Object3D): number {
+  let total = 0;
+  scene.traverse((object) => {
+    const mesh = object as THREE.Mesh;
+    if (mesh.isMesh && mesh.geometry) {
+      const geometry = mesh.geometry as THREE.BufferGeometry;
+      const indexCount = geometry.index
+        ? geometry.index.count
+        : geometry.attributes.position?.count ?? 0;
+      total += Math.floor(indexCount / 3);
+    }
+  });
+  return total;
+}
 
-  const triangles = useMemo(() => {
-    let total = 0;
-    scene.traverse((object) => {
-      const mesh = object as THREE.Mesh;
-      if (mesh.isMesh && mesh.geometry) {
-        const geometry = mesh.geometry as THREE.BufferGeometry;
-        const indexCount = geometry.index
-          ? geometry.index.count
-          : geometry.attributes.position?.count ?? 0;
-        total += Math.floor(indexCount / 3);
-      }
-    });
-    return total;
+function Model({
+  url,
+  fpsCap,
+  onTriangles,
+  radiusRef,
+}: {
+  url: string;
+  fpsCap: number;
+  onTriangles: (n: number) => void;
+  radiusRef: { current: number };
+}) {
+  const gltf = useGLTF(url);
+  const { scene, animations } = gltf;
+
+  const triangles = useMemo(() => countTriangles(scene), [scene]);
+
+  const radius = useMemo(() => {
+    const box = new THREE.Box3().setFromObject(scene);
+    if (box.isEmpty()) return 1;
+    return boundingSphereRadius(
+      [box.min.x, box.min.y, box.min.z],
+      [box.max.x, box.max.y, box.max.z],
+    );
   }, [scene]);
 
   useEffect(() => {
+    radiusRef.current = radius;
     onTriangles(triangles);
-  }, [triangles, onTriangles]);
+  }, [radius, triangles, onTriangles, radiusRef]);
 
+  // Skinned-animation preview through the standard mixer: wired
+  // here, but only plays when the asset actually carries clips.
   return (
-    <Center>
-      <primitive object={scene} />
-    </Center>
+    <>
+      <Center>
+        <primitive object={scene} />
+      </Center>
+      <AnimationPlayer scene={scene} animations={animations} fpsCap={fpsCap} />
+    </>
   );
+}
+
+function AnimationPlayer({
+  scene,
+  animations,
+  fpsCap,
+}: {
+  scene: THREE.Object3D;
+  animations: THREE.AnimationClip[];
+  fpsCap: number;
+}) {
+  const { actions, mixer } = useAnimations(animations, scene);
+  const invalidate = useThree((state) => state.invalidate);
+  const hasClips = Object.keys(actions).length > 0;
+
+  useEffect(() => {
+    const names = Object.keys(actions);
+    if (names.length === 0) return;
+    const action = actions[names[0]];
+    if (!action) return;
+    action.reset().setLoop(THREE.LoopRepeat, Infinity).play();
+    return () => {
+      action.stop();
+    };
+  }, [actions]);
+
+  // While a generation runs, animation redraws are capped: a
+  // plain ticker requests frames at the cap instead of every
+  // vsync. (In demand mode a throttled invalidate from inside
+  // useFrame would stall, because no frame runs to retry.) When
+  // uncapped the mixer drives frames itself below.
+  useEffect(() => {
+    if (!hasClips || fpsCap <= 0) return;
+    const id = window.setInterval(() => invalidate(), 1000 / fpsCap);
+    return () => window.clearInterval(id);
+  }, [hasClips, fpsCap, invalidate]);
+
+  useFrame((_, delta) => {
+    if (!mixer || !hasClips) return;
+    mixer.update(Math.min(delta, 0.05));
+    if (fpsCap <= 0) invalidate();
+  });
+
+  return null;
 }
 
 /** Reports frames per second roughly twice a second. */
@@ -53,49 +151,146 @@ function FpsMeter({ onFps }: { onFps: (fps: number) => void }) {
   return null;
 }
 
-/** Keeps the camera framing fitted to the loaded model. */
-function FitCamera({ url }: { url: string | null }) {
+/**
+ * Orbit controls with demand-mode redraws: any camera change
+ * requests a frame, and idle frames cost nothing because no
+ * frames are produced at all. The 30 fps generation cap applies
+ * to animation-driven redraws (see AnimationPlayer's ticker);
+ * drag frames are user-driven demand frames.
+ */
+function Controls() {
+  const invalidate = useThree((state) => state.invalidate);
+  return (
+    <OrbitControls
+      makeDefault
+      enableDamping
+      dampingFactor={0.12}
+      onChange={() => invalidate()}
+    />
+  );
+}
+
+/** Applies preset-view, axis-snap and fit requests to the camera. */
+function CameraRig({
+  url,
+  viewRequest,
+  fitNonce,
+  radiusRef,
+}: {
+  url: string | null;
+  viewRequest: ViewRequest | null;
+  fitNonce: number;
+  radiusRef: { current: number };
+}) {
   const camera = useThree((state) => state.camera);
+  const size = useThree((state) => state.size);
+  const invalidate = useThree((state) => state.invalidate);
   const controls = useThree((state) => state.controls) as unknown as
     | { target: THREE.Vector3; update: () => void }
     | null;
+
+  const viewNonce = viewRequest?.nonce ?? 0;
   useEffect(() => {
     if (!url) return;
-    camera.position.set(3.4, 2.1, 4.4);
+    const view: PresetView = viewRequest?.view ?? "iso";
+    const perspective = camera as THREE.PerspectiveCamera;
+    const fov = perspective.fov ?? 45;
+    const aspect = size.width > 0 ? size.width / size.height : 1;
+    const distance = fitDistance(radiusRef.current, fov, aspect);
+    const position = cameraPositionForView(view, [0, 0, 0], distance);
+    camera.position.set(position[0], position[1], position[2]);
     camera.lookAt(0, 0, 0);
     if (controls) {
       controls.target.set(0, 0, 0);
       controls.update();
     }
-  }, [url, camera, controls]);
+    invalidate();
+    // fitNonce/viewNonce/url stand in for the request identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [url, viewNonce, fitNonce]);
+
   return null;
 }
 
-export default function Viewer({ url, onTriangles, onFps }: ViewerProps) {
-  // Scene background comes from the design token at runtime, not a literal.
-  const background = useMemo(() => {
-    const value = getComputedStyle(document.documentElement)
-      .getPropertyValue("--podium")
-      .trim();
-    return value || undefined;
-  }, []);
+function tokenColor(name: string, fallback: string): string {
+  const value = getComputedStyle(document.documentElement)
+    .getPropertyValue(name)
+    .trim();
+  return value || fallback;
+}
+
+export default function Viewer({
+  url,
+  active,
+  fpsCap,
+  viewRequest,
+  fitNonce,
+  onTriangles,
+  onFps,
+}: ViewerProps) {
+  const radiusRef = useRef(1.6);
+
+  // Scene background and gizmo axis colours come from the design
+  // tokens at runtime, not literals. Gizmo details follow the
+  // owner's description of the recorded example; owner to confirm.
+  const palette = useMemo(
+    () => ({
+      background: tokenColor("--podium", ""),
+      axisX: tokenColor("--danger", ""),
+      axisY: tokenColor("--success", ""),
+      axisZ: tokenColor("--running", ""),
+      label: tokenColor("--ink", ""),
+    }),
+    [],
+  );
+  const axisColors = useMemo(
+    () =>
+      [
+        palette.axisX || undefined,
+        palette.axisY || undefined,
+        palette.axisZ || undefined,
+      ] as [string, string, string],
+    [palette],
+  );
+  const hasAxisColors = axisColors.every((c) => typeof c === "string" && c.length > 0);
 
   return (
     <Canvas
-      camera={{ position: [3.4, 2.1, 4.4], fov: 45, near: 0.1, far: 100 }}
+      camera={{ position: [3.4, 2.1, 4.4], fov: 45, near: 0.05, far: 500 }}
       gl={{ antialias: true }}
       dpr={[1, 2]}
+      frameloop={active ? "demand" : "never"}
     >
-      {background ? <color attach="background" args={[background]} /> : null}
+      {palette.background ? (
+        <color attach="background" args={[palette.background]} />
+      ) : null}
       <ambientLight intensity={0.9} />
       <directionalLight position={[4, 6, 3]} intensity={1.6} />
       <directionalLight position={[-4, 2, -3]} intensity={0.5} />
       <Suspense fallback={null}>
-        {url ? <Model url={url} onTriangles={onTriangles} /> : null}
+        {url ? (
+          <Model
+            url={url}
+            fpsCap={fpsCap}
+            onTriangles={onTriangles}
+            radiusRef={radiusRef}
+          />
+        ) : null}
       </Suspense>
-      <FitCamera url={url} />
-      <OrbitControls makeDefault autoRotate autoRotateSpeed={1.1} enableDamping />
+      <CameraRig
+        url={url}
+        viewRequest={viewRequest}
+        fitNonce={fitNonce}
+        radiusRef={radiusRef}
+      />
+      <Controls />
       <FpsMeter onFps={onFps} />
+      <GizmoHelper alignment="bottom-right" margin={[72, 72]}>
+        <GizmoViewport
+          {...(hasAxisColors ? { axisColors } : {})}
+          {...(palette.label ? { labelColor: palette.label } : {})}
+        />
+      </GizmoHelper>
     </Canvas>
   );
 }

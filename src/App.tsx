@@ -1,8 +1,22 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import Viewer from "./viewer/Viewer";
 import ModelsSettings from "./settings/ModelsSettings";
+import Podium from "./podium/Podium";
+import {
+  initialPodiumState,
+  podiumActionForDelivery,
+  podiumFpsCap,
+  podiumReducer,
+  podiumShouldRender,
+} from "./podium/state";
+import {
+  traitSummary,
+  type AssetBundleView as AssetBundle,
+  type AssetVersionView as AssetVersion,
+  type ExportDirView,
+  type ExportOutcomeView,
+} from "./podium/types";
 import {
   approveImage as approveImageCmd,
   commentOnImage,
@@ -36,41 +50,6 @@ interface Workspace {
   updatedAtMs: number;
 }
 
-interface AssetTraits {
-  triangleCount: number;
-  vertexCount: number;
-  hasTexture: boolean;
-  hasUv: boolean;
-  hasRigOrSkin: boolean;
-  hasNamedParts: boolean;
-  namedParts: string[];
-  boundsMin: [number, number, number];
-  boundsMax: [number, number, number];
-}
-
-interface AssetVersion {
-  id: string;
-  assetId: string;
-  workspaceId: string;
-  versionNumber: number;
-  parentVersionId: string | null;
-  blobHash: string;
-  kind: string;
-  mime: string;
-  toolId: string;
-  jobId: string | null;
-  paramsJson: string;
-  traits: AssetTraits;
-  byteLen: number;
-  createdAtMs: number;
-  path: string;
-}
-
-interface AssetBundle {
-  asset: { id: string; workspaceId: string; name: string; createdAtMs: number };
-  versions: AssetVersion[];
-}
-
 interface ExportOutcome {
   record: { id: string; versionId: string; path: string; byteLen: number };
   fileName: string;
@@ -83,14 +62,7 @@ interface ProfileSummary {
   adapter: string;
 }
 
-function traitSummary(traits: AssetTraits): string {
-  const present: string[] = [];
-  if (traits.hasTexture) present.push("textured");
-  if (traits.hasUv) present.push("UV-ready");
-  if (traits.hasRigOrSkin) present.push("rigged");
-  if (traits.hasNamedParts) present.push("named parts");
-  return present.length > 0 ? present.join(" · ") : "plain mesh";
-}
+
 
 export default function App() {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
@@ -99,7 +71,6 @@ export default function App() {
   const [bundles, setBundles] = useState<AssetBundle[]>([]);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("Loading your workspace…");
-  const [glbUrl, setGlbUrl] = useState<string | null>(null);
   const [triangles, setTriangles] = useState<number | null>(null);
   const [fps, setFps] = useState<number | null>(null);
   const [view, setView] = useState<"chat" | "settings">("chat");
@@ -107,6 +78,16 @@ export default function App() {
   // Chat state lives in the pure reducer: job events update items
   // only, so the draft, caret and focus survive any background job.
   const [chatState, dispatch] = useReducer(chatReducer, initialChatState);
+  // Podium state (Milestone 5): auto-opens at delivery, never
+  // reopens on progress, and unmounts the viewer while collapsed.
+  const [podiumState, dispatchPodium] = useReducer(
+    podiumReducer,
+    initialPodiumState,
+  );
+  const [exportOutcome, setExportOutcome] = useState<ExportOutcomeView | null>(null);
+  const [exportDir, setExportDir] = useState<ExportDirView | null>(null);
+  const workspaceIdRef = useRef<string | null>(null);
+  workspaceIdRef.current = workspaceId;
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [budgetInput, setBudgetInput] = useState("");
   const bundlesRef = useRef<AssetBundle[]>([]);
@@ -150,6 +131,8 @@ export default function App() {
     void listen<DeliveryEvent>("molly-delivery", (event) => {
       const delivery = event.payload;
       dispatch({ type: "delivery", event: delivery });
+      const podiumAction = podiumActionForDelivery(delivery);
+      if (podiumAction) dispatchPodium(podiumAction);
       const kind = delivery.kind;
       if (kind.kind === "cardMoved" && delivery.cardId && kind.versionId) {
         const cardId = delivery.cardId;
@@ -167,12 +150,22 @@ export default function App() {
           .catch(() => {});
       }
       if (kind.kind === "completed" && kind.versionId) {
-        for (const bundle of bundlesRef.current) {
-          const version = bundle.versions.find((v) => v.id === kind.versionId);
-          if (version) {
-            viewVersionRef.current(version);
-            break;
-          }
+        // Refresh so the delivered version is in the bundles the
+        // podium derives its selection from.
+        const ws = workspaceIdRef.current;
+        if (ws) {
+          void refreshAssetsRef.current(ws)
+            .then((fresh) => {
+              const version = fresh
+                .flatMap((b) => b.versions)
+                .find((v) => v.id === kind.versionId);
+              if (version) {
+                setStatus(
+                  `Your model is ready — Version ${version.versionNumber}, ${version.traits.triangleCount.toLocaleString()} triangles.`,
+                );
+              }
+            })
+            .catch(() => {});
         }
       }
     })
@@ -241,18 +234,48 @@ export default function App() {
   const refreshAssets = useCallback(async (id: string) => {
     const result = await invoke<AssetBundle[]>("list_assets", { workspaceId: id });
     setBundles(result);
+    dispatchPodium({
+      type: "assets_loaded",
+      versions: result.flatMap((bundle) =>
+        bundle.versions.map((v) => ({
+          versionId: v.id,
+          assetId: v.assetId,
+          versionNumber: v.versionNumber,
+          createdAtMs: v.createdAtMs,
+        })),
+      ),
+    });
     return result;
   }, []);
 
-  const viewVersion = useCallback((version: AssetVersion) => {
-    setGlbUrl(convertFileSrc(version.path));
+  const refreshAssetsRef = useRef(refreshAssets);
+  refreshAssetsRef.current = refreshAssets;
+
+  /** Selects a version in the podium (and opens it when asked). */
+  const viewVersion = useCallback((version: AssetVersion, open = true) => {
+    dispatchPodium({
+      type: "select_version",
+      versionId: version.id,
+      assetId: version.assetId,
+      open,
+    });
     setStatus(
       `Version ${version.versionNumber} · ${version.traits.triangleCount.toLocaleString()} triangles · ${traitSummary(version.traits)}`,
     );
   }, []);
 
-  const viewVersionRef = useRef(viewVersion);
-  viewVersionRef.current = viewVersion;
+  const selectedVersion =
+    bundles
+      .flatMap((bundle) => bundle.versions)
+      .find((v) => v.id === podiumState.selectedVersionId) ?? null;
+  const glbUrl = selectedVersion ? convertFileSrc(selectedVersion.path) : null;
+  const generationRunning = podiumState.runningJobIds.length > 0;
+
+  useEffect(() => {
+    void invoke<ExportDirView>("get_export_dir")
+      .then((dir) => setExportDir(dir))
+      .catch(() => {});
+  }, []);
 
   // Load workspaces once; create a first one when there is none yet.
   useEffect(() => {
@@ -322,19 +345,51 @@ export default function App() {
     }
   };
 
-  const exportVersion = async (version: AssetVersion) => {
+  /**
+   * Exports on explicit user click only: the selected version, or
+   * (with exactOriginal) the untouched first version. The core
+   * copies the blob, re-reads and validates the written file, and
+   * never overwrites; the confirmation shows here in the podium.
+   */
+  const exportVersion = async (version: AssetVersion, exactOriginal = false) => {
     if (busy) return;
     setBusy(true);
     setStatus("Exporting your model…");
     try {
       const outcome = await invoke<ExportOutcome>("export_asset_version", {
         versionId: version.id,
+        exactOriginal,
       });
-      setStatus(`Saved as ${outcome.fileName} in your Downloads folder.`);
+      setExportOutcome({ fileName: outcome.fileName, path: outcome.record.path });
+      dispatchPodium({ type: "set_open", open: true });
+      setStatus(`Saved as ${outcome.fileName} in your export folder.`);
     } catch (error) {
       setStatus(`That export didn't work: ${String(error)}`);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const showExportInFolder = async () => {
+    if (!exportOutcome) return;
+    try {
+      await invoke("show_in_folder", { path: exportOutcome.path });
+    } catch (error) {
+      setStatus(`That folder couldn't be opened: ${String(error)}`);
+    }
+  };
+
+  const saveExportDir = async (path: string) => {
+    try {
+      const dir = await invoke<ExportDirView>("set_export_dir", { path });
+      setExportDir(dir);
+      setStatus(
+        dir.isCustom
+          ? "Exports will go to the folder you chose."
+          : "Exports will go to your Downloads folder.",
+      );
+    } catch (error) {
+      setStatus(`That export folder couldn't be saved: ${String(error)}`);
     }
   };
 
@@ -576,14 +631,16 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  for (const bundle of bundles) {
-                    const version = bundle.versions.find((v) => v.id === item.versionId);
-                    if (version) {
-                      viewVersion(version);
-                      break;
-                    }
-                  }
-                  void refreshAssets(workspaceId ?? "").catch(() => {});
+                  void (async () => {
+                    if (!workspaceId) return;
+                    const fresh = await refreshAssets(workspaceId).catch(
+                      () => bundlesRef.current,
+                    );
+                    const version = fresh
+                      .flatMap((b) => b.versions)
+                      .find((v) => v.id === item.versionId);
+                    if (version) viewVersion(version);
+                  })();
                 }}
               >
                 View model
@@ -613,7 +670,7 @@ export default function App() {
   const handleFps = useCallback((n: number) => setFps(n), []);
 
   return (
-    <div className="app">
+    <div className={podiumShouldRender(podiumState) ? "app" : "app podium-closed"}>
       <section className="chat" aria-label="Your workspace">
         <h1>Molly</h1>
         <p className="subtitle">What would you like to make?</p>
@@ -747,12 +804,22 @@ export default function App() {
             <div key={bundle.asset.id} className="asset-group">
               <div className="asset-name">{bundle.asset.name}</div>
               {bundle.versions.map((version) => (
-                <div key={version.id} className="version-row">
+                <div
+                  key={version.id}
+                  className={
+                    version.id === podiumState.selectedVersionId
+                      ? "version-row selected"
+                      : "version-row"
+                  }
+                >
                   <div className="version-meta">
                     <span className="version-label">Version {version.versionNumber}</span>
                     <span className="subtitle">
                       {version.traits.triangleCount.toLocaleString()} triangles ·{" "}
                       {traitSummary(version.traits)} · {(version.byteLen / 1024).toFixed(1)} KB
+                      {version.id === podiumState.selectedVersionId
+                        ? " · selected in podium"
+                        : ""}
                     </span>
                   </div>
                   <div className="version-actions">
@@ -781,24 +848,44 @@ export default function App() {
         )}
       </section>
 
-      <section className="stage" aria-label="3D viewer">
-        <div className="viewer-wrap">
-          <Viewer url={glbUrl} onTriangles={handleTriangles} onFps={handleFps} />
-          <div className="hud">
-            <div>
-              {triangles !== null
-                ? `${triangles.toLocaleString()} triangles`
-                : "0 triangles"}
-            </div>
-            <div>{fps !== null ? `${fps} fps` : "-- fps"}</div>
-          </div>
-          {!glbUrl ? (
-            <div className="notice">
-              Your finished model will appear here. Drag to look around it from every side.
-            </div>
-          ) : null}
-        </div>
-      </section>
+      {podiumShouldRender(podiumState) ? (
+        <Podium
+          bundles={bundles}
+          selectedVersion={selectedVersion}
+          selectedVersionId={podiumState.selectedVersionId}
+          viewerUrl={glbUrl}
+          triangles={triangles}
+          fps={fps}
+          generationRunning={generationRunning}
+          fpsCap={podiumFpsCap(podiumState)}
+          busy={busy}
+          exportOutcome={exportOutcome}
+          exportDir={exportDir}
+          onSelectVersion={(version) => viewVersion(version)}
+          onCollapse={() => dispatchPodium({ type: "set_open", open: false })}
+          onExportSelected={() => {
+            if (selectedVersion) void exportVersion(selectedVersion);
+          }}
+          onExportOriginal={() => {
+            if (selectedVersion) void exportVersion(selectedVersion, true);
+          }}
+          onShowInFolder={() => void showExportInFolder()}
+          onDismissExport={() => setExportOutcome(null)}
+          onSaveExportDir={(path) => void saveExportDir(path)}
+          onTriangles={handleTriangles}
+          onFps={handleFps}
+        />
+      ) : (
+        <aside className="podium-rail" aria-label="Podium collapsed">
+          <button
+            type="button"
+            onClick={() => dispatchPodium({ type: "set_open", open: true })}
+            aria-label="Open podium"
+          >
+            Podium
+          </button>
+        </aside>
+      )}
 
       {selectedCardId &&
       (() => {

@@ -2859,6 +2859,487 @@ mod tests {
         let _ = std::fs::remove_dir_all(&harness.root);
     }
 
+    /// Builds a chest-like GLB for the Milestone 5 scenario: a wood
+    /// body box, a lighter wood lid box, and two iron bands, each a
+    /// named mesh with its own material colour. `scale` varies the
+    /// size so a revision produces different bytes.
+    fn chest_glb(scale: f32) -> Vec<u8> {
+        // (centre, size, material index) — body, lid, two bands.
+        let boxes: [([f32; 3], [f32; 3], usize); 4] = [
+            ([0.0, -0.30 * scale, 0.0], [1.6, 0.9, 1.0], 0),
+            ([0.0, 0.35 * scale, 0.0], [1.6, 0.5, 1.0], 1),
+            ([-0.5, 0.05 * scale, 0.0], [0.18, 1.4, 1.08], 2),
+            ([0.5, 0.05 * scale, 0.0], [0.18, 1.4, 1.08], 2),
+        ];
+        let names = ["Body", "Lid", "BandLeft", "BandRight"];
+        let mut positions: Vec<[f32; 3]> = Vec::new();
+        let mut normals: Vec<[f32; 3]> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        for (centre, size, _) in &boxes {
+            let h = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
+            let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+                (
+                    [1.0, 0.0, 0.0],
+                    [
+                        [h[0], -h[1], -h[2]],
+                        [h[0], -h[1], h[2]],
+                        [h[0], h[1], h[2]],
+                        [h[0], h[1], -h[2]],
+                    ],
+                ),
+                (
+                    [-1.0, 0.0, 0.0],
+                    [
+                        [-h[0], -h[1], h[2]],
+                        [-h[0], -h[1], -h[2]],
+                        [-h[0], h[1], -h[2]],
+                        [-h[0], h[1], h[2]],
+                    ],
+                ),
+                (
+                    [0.0, 1.0, 0.0],
+                    [
+                        [-h[0], h[1], h[2]],
+                        [h[0], h[1], h[2]],
+                        [h[0], h[1], -h[2]],
+                        [-h[0], h[1], -h[2]],
+                    ],
+                ),
+                (
+                    [0.0, -1.0, 0.0],
+                    [
+                        [-h[0], -h[1], -h[2]],
+                        [h[0], -h[1], -h[2]],
+                        [h[0], -h[1], h[2]],
+                        [-h[0], -h[1], h[2]],
+                    ],
+                ),
+                (
+                    [0.0, 0.0, 1.0],
+                    [
+                        [-h[0], -h[1], h[2]],
+                        [-h[0], h[1], h[2]],
+                        [h[0], h[1], h[2]],
+                        [h[0], -h[1], h[2]],
+                    ],
+                ),
+                (
+                    [0.0, 0.0, -1.0],
+                    [
+                        [h[0], -h[1], -h[2]],
+                        [-h[0], h[1], -h[2]],
+                        [-h[0], h[1], h[2]],
+                        [h[0], -h[1], h[2]],
+                    ],
+                ),
+            ];
+            let mut local_base = 0u32;
+            for (normal, corners) in &faces {
+                let base = local_base;
+                local_base += 4;
+                for corner in corners {
+                    positions.push([
+                        centre[0] + corner[0],
+                        centre[1] + corner[1],
+                        centre[2] + corner[2],
+                    ]);
+                    normals.push(*normal);
+                }
+                indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        }
+        let mut bin: Vec<u8> = Vec::new();
+        for v in &positions {
+            for x in v {
+                bin.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        for v in &normals {
+            for x in v {
+                bin.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        let pos_len = positions.len() * 12;
+        let norm_len = normals.len() * 12;
+        let idx_offset = bin.len();
+        for i in &indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        let mut accessors: Vec<serde_json::Value> = Vec::new();
+        let mut meshes: Vec<serde_json::Value> = Vec::new();
+        let mut nodes: Vec<serde_json::Value> = Vec::new();
+        for (i, (centre, size, material)) in boxes.iter().enumerate() {
+            let min = [
+                centre[0] - size[0] * 0.5,
+                centre[1] - size[1] * 0.5,
+                centre[2] - size[2] * 0.5,
+            ];
+            let max = [
+                centre[0] + size[0] * 0.5,
+                centre[1] + size[1] * 0.5,
+                centre[2] + size[2] * 0.5,
+            ];
+            accessors.push(serde_json::json!({
+                "bufferView": 0, "byteOffset": i * 24 * 12, "componentType": 5126,
+                "count": 24, "type": "VEC3",
+                "min": min, "max": max,
+            }));
+            accessors.push(serde_json::json!({
+                "bufferView": 1, "byteOffset": i * 24 * 12, "componentType": 5126,
+                "count": 24, "type": "VEC3",
+            }));
+            accessors.push(serde_json::json!({
+                "bufferView": 2, "byteOffset": i * 36 * 4, "componentType": 5125,
+                "count": 36, "type": "SCALAR",
+            }));
+            meshes.push(serde_json::json!({"name": names[i], "primitives": [{
+                "attributes": {"POSITION": i * 3, "NORMAL": i * 3 + 1},
+                "indices": i * 3 + 2, "mode": 4, "material": material,
+            }]}));
+            nodes.push(serde_json::json!({"mesh": i, "name": names[i]}));
+        }
+        let json = serde_json::to_string(&serde_json::json!({
+            "asset": {"version": "2.0", "generator": "Molly chest scenario mock"},
+            "scene": 0,
+            "scenes": [{"nodes": [0, 1, 2, 3]}],
+            "nodes": nodes,
+            "meshes": meshes,
+            "materials": [
+                {"name": "Wood", "pbrMetallicRoughness": {"baseColorFactor": [0.48, 0.27, 0.12, 1.0]}},
+                {"name": "WoodLight", "pbrMetallicRoughness": {"baseColorFactor": [0.58, 0.36, 0.18, 1.0]}},
+                {"name": "Iron", "pbrMetallicRoughness": {"baseColorFactor": [0.28, 0.30, 0.34, 1.0]}},
+            ],
+            "accessors": accessors,
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": pos_len},
+                {"buffer": 0, "byteOffset": pos_len, "byteLength": norm_len},
+                {"buffer": 0, "byteOffset": idx_offset, "byteLength": indices.len() * 4},
+            ],
+            "buffers": [{"byteLength": bin.len()}],
+        }))
+        .expect("serialize chest glb json");
+        let mut json_bytes = json.into_bytes();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb: Vec<u8> = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    /// Mean colour of the non-background (foreground) pixels of a
+    /// rendered view PNG, plus the foreground pixel count.
+    fn foreground_mean(png: &[u8]) -> (usize, [f64; 3]) {
+        let image = image::load_from_memory(png)
+            .expect("decode render png")
+            .to_rgba8();
+        let bg = image.get_pixel(0, 0).0;
+        let (mut count, mut sum) = (0usize, [0f64; 3]);
+        for pixel in image.pixels() {
+            let c = pixel.0;
+            let differs = (0..3).any(|i| (c[i] as i32 - bg[i] as i32).abs() > 24);
+            if differs {
+                count += 1;
+                for i in 0..3 {
+                    sum[i] += c[i] as f64;
+                }
+            }
+        }
+        if count == 0 {
+            return (0, [0.0; 3]);
+        }
+        (
+            count,
+            [
+                sum[0] / count as f64,
+                sum[1] / count as f64,
+                sum[2] / count as f64,
+            ],
+        )
+    }
+
+    /// Milestone 5 acceptance: the Product Spec chest scenario with
+    /// mock services — scripted chat and a confirmed brief, mock
+    /// generation, Creator review, a delivery that opens the podium,
+    /// a validated export to the changed export folder, a re-read of
+    /// the exported GLB (inspector traits + renderer pixel check
+    /// against the source render), then a store reopen ("restart")
+    /// where the prior asset and its version stay readable,
+    /// re-exportable, and untouched by a later revision. Real-model
+    /// behaviour is not claimed by this test.
+    #[tokio::test]
+    async fn chest_scenario_end_to_end_with_mock_services() {
+        use crate::inspector::inspect_glb_file;
+        use crate::render::offscreen::{render_views_for_glb_bytes, ReviewView};
+        use crate::service_protocol::ServiceCapabilities;
+        use crate::tools::export::{export_version, EXPORT_DIR_SETTING};
+
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, _sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let workspace_id = harness.workspace_id.clone();
+        let root = harness.root.clone();
+        let downloads =
+            std::env::temp_dir().join(format!("molly-chest-dl-{}", uuid::Uuid::new_v4()));
+
+        // Scripted beginner chat: "a chest for my game". The brief
+        // is saved and then confirmed through the same preparation
+        // the app's Make button uses.
+        let brief = Brief {
+            title: "Treasure chest".to_string(),
+            intended_use: "a game".to_string(),
+            must_haves: vec!["curved lid".to_string(), "iron bands".to_string()],
+            preferences: vec!["worn edges".to_string()],
+            style: "stylised".to_string(),
+            materials: vec!["wood".to_string(), "iron".to_string()],
+            polygon_target: Some(5000),
+        };
+        save_brief(&harness.store, &workspace_id, &brief).expect("save scripted brief");
+        let capabilities = ServiceCapabilities {
+            inputs: vec!["text".to_string()],
+            outputs: vec!["glb".to_string()],
+            ..ServiceCapabilities::default()
+        };
+        let prepared = match harness
+            .core
+            .prepare_generation(&workspace_id, None, Some(&capabilities))
+            .await
+            .expect("prepare generation")
+        {
+            ConfirmOutcome::Prepared(prepared) => *prepared,
+            other => panic!("brief confirmation should prepare: {other:?}"),
+        };
+
+        // Mock generation service (chest bytes) + scripted Creator
+        // review (exact match first time, then again for revision).
+        let engine = JobEngine::with_system_clock(harness.store.clone());
+        let backend = ScriptedBackend::new(vec![Ok(chest_glb(1.0)), Ok(chest_glb(1.08))]);
+        let reviewer = ScriptedReviewer {
+            outcomes: Arc::new(Mutex::new(
+                vec![
+                    Ok(outcome(&brief, &[true, true], &[], 92)),
+                    Ok(outcome(&brief, &[true, true], &[], 90)),
+                ]
+                .into(),
+            )),
+            calls: Arc::new(Mutex::new(0)),
+            temp_seen: Arc::new(Mutex::new(Vec::new())),
+            store_root: root.clone(),
+            flip_cancel: None,
+        };
+        let (sink, events) = event_sink();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let executed = harness
+            .core
+            .execute_generation_reviewed(
+                &prepared,
+                &engine,
+                &backend,
+                &cancelled,
+                None,
+                &sink,
+                Some(Arc::new(reviewer)),
+                Some(Arc::new(FakeRenderer)),
+            )
+            .await
+            .expect("reviewed chest generation");
+        assert_eq!(executed.attempts, 1, "exact first candidate");
+
+        // Delivery opens the podium with the selected version.
+        let completed: Vec<_> = events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter_map(|e| match &e.kind {
+                DeliveryKind::Completed {
+                    version_id,
+                    opens_podium,
+                    ..
+                } => Some((version_id.clone(), *opens_podium)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed.len(), 1, "exactly one completion delivery");
+        assert_eq!(
+            completed[0].0.as_deref(),
+            Some(executed.version_id.as_str())
+        );
+        assert!(completed[0].1, "delivery must open the podium");
+
+        let source_version = harness
+            .store
+            .get_version(&executed.version_id)
+            .expect("load version")
+            .expect("version row");
+        let source_bytes = harness
+            .store
+            .read_blob(&source_version.blob_hash)
+            .expect("read source blob");
+        assert_eq!(source_bytes, chest_glb(1.0), "mock bytes stored untouched");
+        assert_eq!(source_version.traits.triangle_count, 48);
+
+        // Export the selected version into the changed export
+        // folder setting; the written file is re-read and validated.
+        harness
+            .store
+            .set_setting(EXPORT_DIR_SETTING, &downloads.to_string_lossy())
+            .expect("set export folder");
+        let record = export_version(&harness.store, &executed.version_id, None)
+            .expect("export selected version");
+        let exported_path = PathBuf::from(&record.path);
+        assert!(exported_path.starts_with(&downloads));
+        let exported_bytes = std::fs::read(&exported_path).expect("re-read export");
+        assert_eq!(
+            crate::store::hash_bytes(&exported_bytes),
+            source_version.blob_hash,
+            "export hash matches the source blob"
+        );
+        assert_eq!(exported_bytes, source_bytes, "export is a byte-exact copy");
+
+        // Reopen the exported GLB through the inspector: same traits
+        // as the stored version.
+        let exported_traits = inspect_glb_file(&exported_path).expect("inspect exported glb");
+        assert_eq!(
+            exported_traits.triangle_count,
+            source_version.traits.triangle_count
+        );
+        assert_eq!(
+            exported_traits.has_texture,
+            source_version.traits.has_texture
+        );
+        assert_eq!(exported_traits.has_uv, source_version.traits.has_uv);
+        assert_eq!(
+            exported_traits.has_named_parts,
+            source_version.traits.has_named_parts
+        );
+        assert!(exported_traits.has_named_parts, "chest parts are named");
+
+        // Expected appearance: render both source and export with
+        // the real offscreen renderer and compare key colours.
+        let source_views = render_views_for_glb_bytes(&source_bytes, 128)
+            .await
+            .expect("render source");
+        let exported_views = render_views_for_glb_bytes(&exported_bytes, 128)
+            .await
+            .expect("render exported");
+        let front = |views: &[(ReviewView, Vec<u8>)]| {
+            views
+                .iter()
+                .find(|(view, _)| *view == ReviewView::Front)
+                .map(|(_, png)| png.clone())
+                .expect("front view")
+        };
+        let (source_count, source_mean) = foreground_mean(&front(&source_views));
+        let (exported_count, exported_mean) = foreground_mean(&front(&exported_views));
+        assert!(
+            source_count > 200,
+            "source render drew a model: {source_count}"
+        );
+        assert!(
+            exported_count > 200,
+            "export render drew a model: {exported_count}"
+        );
+        for i in 0..3 {
+            assert!(
+                (source_mean[i] - exported_mean[i]).abs() < 14.0,
+                "channel {i} moved: source {:?} vs exported {:?}",
+                source_mean,
+                exported_mean
+            );
+        }
+        // Key colours read as wood: warm red over green over blue.
+        assert!(
+            exported_mean[0] > exported_mean[1] + 8.0 && exported_mean[1] > exported_mean[2] + 4.0,
+            "expected a warm wood foreground, got {exported_mean:?}"
+        );
+
+        // A revision run afterwards must not overwrite the accepted
+        // version or its export.
+        let prepared_revision = PreparedGeneration {
+            supports_edit: true,
+            ..prepared.clone()
+        };
+        harness
+            .core
+            .execute_generation_reviewed(
+                &prepared_revision,
+                &engine,
+                &backend,
+                &cancelled,
+                None,
+                &sink,
+                Some(Arc::new(ScriptedReviewer {
+                    outcomes: Arc::new(Mutex::new(
+                        vec![Ok(outcome(&brief, &[true, true], &[], 90))].into(),
+                    )),
+                    calls: Arc::new(Mutex::new(0)),
+                    temp_seen: Arc::new(Mutex::new(Vec::new())),
+                    store_root: root.clone(),
+                    flip_cancel: None,
+                })),
+                Some(Arc::new(FakeRenderer)),
+            )
+            .await
+            .expect("revision generation");
+        drop(engine);
+        drop(backend);
+        drop(harness);
+
+        // "Restart": reopen the same store. Prior assets and the
+        // delivered version are readable and exportable again, and
+        // the revision left the accepted bytes untouched.
+        let reopened = Store::open(root.clone()).expect("reopen store");
+        let bundles = reopened
+            .list_assets_with_versions(&workspace_id)
+            .expect("list reopened assets");
+        assert!(!bundles.is_empty(), "prior asset survives reopen");
+        let delivered = bundles
+            .iter()
+            .flat_map(|b| b.versions.iter())
+            .find(|v| v.id == executed.version_id)
+            .expect("delivered version still listed after reopen");
+        let reread = reopened
+            .read_blob(&delivered.blob_hash)
+            .expect("read delivered blob after reopen");
+        assert_eq!(
+            reread,
+            chest_glb(1.0),
+            "revision did not overwrite v1 bytes"
+        );
+        assert_eq!(
+            std::fs::read(&exported_path).expect("export still on disk"),
+            chest_glb(1.0),
+            "revision did not touch the exported file"
+        );
+        // The reopened version exports again (numbered name, setting
+        // persisted across the reopen).
+        let second =
+            export_version(&reopened, &executed.version_id, None).expect("export after reopen");
+        assert_ne!(
+            second.path, record.path,
+            "second export is numbered, not overwritten"
+        );
+        assert_eq!(
+            std::fs::read(&second.path).expect("read second export"),
+            chest_glb(1.0)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&downloads);
+    }
+
     #[tokio::test]
     async fn exact_first_candidate_means_no_second_submission() {
         let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;

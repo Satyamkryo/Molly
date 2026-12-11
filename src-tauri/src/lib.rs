@@ -138,6 +138,16 @@ pub struct ExportOutcome {
     pub file_name: String,
 }
 
+/// Where exports go right now: the folder exports will use, and
+/// whether that folder came from the user's setting (false means the
+/// system Downloads folder or the environment override).
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportDirOutcome {
+    pub path: String,
+    pub is_custom: bool,
+}
+
 /// A connection profile as the UI sees it. The API key is never in
 /// this shape: only whether one is saved.
 #[derive(Clone, Serialize)]
@@ -638,20 +648,28 @@ async fn run_generate(
 
 /// Exports the chosen asset version. This command is the only export
 /// path, and it runs only when the user clicks Export in the UI.
+/// With `exact_original`, the asset's first version — the untouched
+/// generator file — is exported instead of the selected one.
 #[tauri::command]
 async fn export_asset_version(
     state: tauri::State<'_, AppState>,
     version_id: String,
+    exact_original: Option<bool>,
 ) -> Result<ExportOutcome, String> {
     let store = state.store.clone();
     let engine = state.engine.clone();
     let registry = state.registry.clone();
+    let target_id = if exact_original.unwrap_or(false) {
+        tools::export::resolve_original_version_id(&store, &version_id)?
+    } else {
+        version_id.clone()
+    };
     // Go through the job engine and the registered export tool so
     // the export is a durable, recorded job like every other tool.
     let version = store
-        .get_version(&version_id)
+        .get_version(&target_id)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("asset version {version_id} not found"))?;
+        .ok_or_else(|| format!("asset version {target_id} not found"))?;
     let outcome = tools::run_tool_job(
         &store,
         &engine,
@@ -660,7 +678,7 @@ async fn export_asset_version(
             workspace_id: version.workspace_id.clone(),
             tool_id: "export".to_string(),
             params: serde_json::json!({}),
-            input_version_id: Some(version_id.clone()),
+            input_version_id: Some(target_id.clone()),
             asset_id: None,
             asset_name: None,
             lease_ms: 300_000,
@@ -677,13 +695,48 @@ async fn export_asset_version(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let records = store.list_exports(&version_id).map_err(|e| e.to_string())?;
+    let records = store.list_exports(&target_id).map_err(|e| e.to_string())?;
     let record = records
         .into_iter()
         .rev()
         .find(|r| r.path == exported.to_string_lossy())
         .ok_or_else(|| "the export was not recorded".to_string())?;
     Ok(ExportOutcome { record, file_name })
+}
+
+/// The folder exports currently go to (Downloads unless the user
+/// changed the setting).
+#[tauri::command]
+fn get_export_dir(state: tauri::State<'_, AppState>) -> Result<ExportDirOutcome, String> {
+    let stored = tools::export::stored_export_dir(&state.store);
+    let env_dir = std::env::var("MOLLY_EXPORT_DIR").ok();
+    let resolved =
+        tools::export::resolve_export_dir_with(None, stored.as_deref(), env_dir.as_deref())?;
+    Ok(ExportDirOutcome {
+        path: resolved.to_string_lossy().into_owned(),
+        is_custom: stored.is_some(),
+    })
+}
+
+/// Changes where exports go. An empty path clears the setting and
+/// exports return to the system Downloads folder.
+#[tauri::command]
+fn set_export_dir(
+    state: tauri::State<'_, AppState>,
+    path: String,
+) -> Result<ExportDirOutcome, String> {
+    state
+        .store
+        .set_setting(tools::export::EXPORT_DIR_SETTING, path.trim())
+        .map_err(|e| e.to_string())?;
+    get_export_dir(state)
+}
+
+/// Opens Explorer with an exported file selected ("Show in folder").
+/// The core validates the path; the UI cannot start anything else.
+#[tauri::command]
+fn show_in_folder(path: String) -> Result<(), String> {
+    platform::folder::show_in_folder(std::path::Path::new(&path))
 }
 
 // -- Milestone 2 commands: profiles, catalog, connectivity, cancel ----
@@ -1351,6 +1404,9 @@ pub fn run() {
             list_assets,
             run_generate,
             export_asset_version,
+            get_export_dir,
+            set_export_dir,
+            show_in_folder,
             list_profiles,
             save_profile,
             delete_profile,
@@ -1458,5 +1514,53 @@ mod tests {
         drop(store);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&downloads);
+    }
+
+    /// Manual screenshot/performance seed (not a CI test): builds a
+    /// workspace at `$MOLLY_HOME` holding one asset whose newest
+    /// version is the GLB at `$MOLLY_SEED_GLB` (the generated
+    /// 1M-triangle fixture), so the app can be launched against it
+    /// with `MOLLY_HOME` set and the podium measured. Ignored by
+    /// default; run with `--ignored` and both env vars set.
+    #[test]
+    #[ignore = "manual seed: needs MOLLY_HOME and MOLLY_SEED_GLB"]
+    fn seed_large_model_workspace() {
+        let home = std::env::var("MOLLY_HOME").expect("MOLLY_HOME must be set");
+        let glb_path = std::env::var("MOLLY_SEED_GLB").expect("MOLLY_SEED_GLB must be set");
+        let big_bytes = std::fs::read(&glb_path).expect("read seed GLB");
+        let store = Store::open(PathBuf::from(&home)).expect("open seed store");
+        let workspace = store
+            .create_workspace("Large model measure")
+            .expect("seed workspace");
+        let asset = store
+            .create_asset(&workspace.id, "Large test model")
+            .expect("seed asset");
+        let make_version = |bytes: &[u8], parent: Option<String>, now: i64| {
+            let hash = store.store_blob(bytes).expect("store seed blob");
+            store
+                .create_version(store::NewVersion {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    asset_id: asset.id.clone(),
+                    workspace_id: workspace.id.clone(),
+                    parent_version_id: parent,
+                    blob_hash: hash,
+                    kind: "glb".to_string(),
+                    mime: "model/gltf-binary".to_string(),
+                    tool_id: "generate".to_string(),
+                    job_id: None,
+                    params_json: "{}".to_string(),
+                    traits: crate::inspector::inspect_glb_bytes(bytes).expect("inspect seed"),
+                    byte_len: bytes.len() as i64,
+                    created_at_ms: now,
+                })
+                .expect("create seed version")
+        };
+        let first = make_version(&tools::stub::build_cube_glb(1.0), None, 1_000);
+        let big = make_version(&big_bytes, Some(first.id.clone()), 2_000);
+        assert_eq!(big.version_number, 2);
+        eprintln!(
+            "seeded workspace {} asset {} v2 triangles {}",
+            workspace.id, asset.id, big.traits.triangle_count
+        );
     }
 }

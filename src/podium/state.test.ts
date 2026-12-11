@@ -1,0 +1,179 @@
+import { describe, expect, it } from "vitest";
+import {
+  initialPodiumState,
+  podiumActionForDelivery,
+  podiumFpsCap,
+  podiumReducer,
+  podiumShouldRender,
+  type PodiumState,
+} from "./state";
+import type { DeliveryEvent } from "../chat/reducer";
+
+const v1 = { versionId: "v1", assetId: "a1", versionNumber: 1, createdAtMs: 100 };
+const v2 = { versionId: "v2", assetId: "a1", versionNumber: 2, createdAtMs: 200 };
+
+function delivery(kind: DeliveryEvent["kind"], jobId?: string): DeliveryEvent {
+  return { conversationId: "ws-1", jobId, kind };
+}
+
+describe("podium auto-open", () => {
+  it("opens on a delivered completion with the selected asset", () => {
+    const action = podiumActionForDelivery(
+      delivery({ kind: "completed", versionId: "v2", opensPodium: true }, "job-1"),
+    );
+    expect(action).not.toBeNull();
+    const next = podiumReducer(initialPodiumState, action!);
+    expect(next.open).toBe(true);
+    expect(next.selectedVersionId).toBe("v2");
+  });
+
+  it("does not open when the delivery says not to", () => {
+    const next = podiumReducer(initialPodiumState, {
+      type: "completed",
+      versionId: "v2",
+      opensPodium: false,
+    });
+    expect(next.open).toBe(false);
+    expect(next.selectedVersionId).toBe("v2");
+  });
+
+  it("progress never reopens a collapsed podium", () => {
+    const collapsed: PodiumState = { ...initialPodiumState, open: false };
+    const afterProgress = podiumReducer(collapsed, { type: "progress", jobId: "j1" });
+    expect(afterProgress.open).toBe(false);
+    const afterStart = podiumReducer(afterProgress, {
+      type: "job_started",
+      jobId: "j2",
+    });
+    expect(afterStart.open).toBe(false);
+
+    const action = podiumActionForDelivery(
+      delivery({ kind: "progress", stage: "Working", percent: 40 }, "j3"),
+    );
+    expect(podiumReducer(collapsed, action!).open).toBe(false);
+  });
+
+  it("progress does not collapse an open podium either", () => {
+    const open: PodiumState = { ...initialPodiumState, open: true };
+    const next = podiumReducer(open, { type: "progress", jobId: "j1" });
+    expect(next.open).toBe(true);
+  });
+});
+
+describe("collapse and rendering", () => {
+  it("toggle collapses and reopens without losing the selection", () => {
+    let state = podiumReducer(initialPodiumState, {
+      type: "select_version",
+      versionId: "v1",
+      assetId: "a1",
+      open: true,
+    });
+    expect(podiumShouldRender(state)).toBe(true);
+    state = podiumReducer(state, { type: "toggle_open" });
+    expect(state.open).toBe(false);
+    expect(podiumShouldRender(state)).toBe(false);
+    expect(state.selectedVersionId).toBe("v1");
+    state = podiumReducer(state, { type: "toggle_open" });
+    expect(state.open).toBe(true);
+  });
+});
+
+describe("30 fps cap while a generation runs", () => {
+  it("caps only while a job is running", () => {
+    expect(podiumFpsCap(initialPodiumState)).toBe(0);
+    let state = podiumReducer(initialPodiumState, {
+      type: "job_started",
+      jobId: "job-1",
+    });
+    expect(podiumFpsCap(state)).toBe(30);
+    state = podiumReducer(state, { type: "progress", jobId: "job-1" });
+    expect(podiumFpsCap(state)).toBe(30);
+    state = podiumReducer(state, { type: "progress", jobId: "job-2" });
+    expect(state.runningJobIds).toHaveLength(2);
+    state = podiumReducer(state, {
+      type: "completed",
+      jobId: "job-1",
+      versionId: "v1",
+      opensPodium: true,
+    });
+    expect(podiumFpsCap(state)).toBe(30);
+    state = podiumReducer(state, { type: "failed", jobId: "job-2" });
+    expect(podiumFpsCap(state)).toBe(0);
+  });
+
+  it("duplicate progress for one job does not double-count", () => {
+    let state = podiumReducer(initialPodiumState, { type: "progress", jobId: "j" });
+    state = podiumReducer(state, { type: "progress", jobId: "j" });
+    expect(state.runningJobIds).toEqual(["j"]);
+  });
+});
+
+describe("version selection", () => {
+  it("selecting a version updates the selection and can open", () => {
+    const next = podiumReducer(initialPodiumState, {
+      type: "select_version",
+      versionId: "v2",
+      assetId: "a1",
+      open: true,
+    });
+    expect(next.selectedVersionId).toBe("v2");
+    expect(next.selectedAssetId).toBe("a1");
+    expect(next.open).toBe(true);
+  });
+
+  it("assets_loaded picks the newest version when nothing is selected", () => {
+    const next = podiumReducer(initialPodiumState, {
+      type: "assets_loaded",
+      versions: [v1, v2],
+    });
+    expect(next.selectedVersionId).toBe("v2");
+    expect(next.selectedAssetId).toBe("a1");
+    // A loaded workspace with assets opens the podium on its
+    // selected version, so prior work is immediately readable.
+    expect(next.open).toBe(true);
+  });
+
+  it("assets_loaded with no versions clears the selection", () => {
+    const state: PodiumState = {
+      ...initialPodiumState,
+      selectedVersionId: "v1",
+      selectedAssetId: "a1",
+      open: true,
+    };
+    const next = podiumReducer(state, { type: "assets_loaded", versions: [] });
+    expect(next.selectedVersionId).toBeNull();
+    expect(next.selectedAssetId).toBeNull();
+  });
+
+  it("assets_loaded keeps a still-valid selection", () => {
+    const state: PodiumState = {
+      ...initialPodiumState,
+      selectedVersionId: "v1",
+      selectedAssetId: "stale",
+    };
+    const next = podiumReducer(state, { type: "assets_loaded", versions: [v1, v2] });
+    expect(next.selectedVersionId).toBe("v1");
+    expect(next.selectedAssetId).toBe("a1");
+  });
+
+  it("assets_loaded falls back when the selection went stale", () => {
+    const state: PodiumState = {
+      ...initialPodiumState,
+      selectedVersionId: "gone",
+      selectedAssetId: "a1",
+    };
+    const next = podiumReducer(state, { type: "assets_loaded", versions: [v1, v2] });
+    expect(next.selectedVersionId).toBe("v2");
+  });
+});
+
+describe("delivery mapping", () => {
+  it("ignores image-card events for podium purposes", () => {
+    expect(
+      podiumActionForDelivery(delivery({ kind: "cardStarted", stage: "Drawing" }, undefined)),
+    ).toBeNull();
+    expect(
+      podiumActionForDelivery(delivery({ kind: "notice", message: "hi" })),
+    ).toBeNull();
+  });
+});
