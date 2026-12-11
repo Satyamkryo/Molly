@@ -218,6 +218,9 @@ pub struct ConnectionTestResult {
     pub ok: bool,
     pub message: String,
     pub models: Vec<CatalogModel>,
+    /// Every model the service listed (for the picker's
+    /// “show all models” view; generation cards only).
+    pub all_models: Vec<CatalogModel>,
     pub listed_count: usize,
     pub unfiltered: bool,
 }
@@ -228,10 +231,23 @@ impl ConnectionTestResult {
             ok: false,
             message,
             models: Vec::new(),
+            all_models: Vec::new(),
             listed_count: 0,
             unfiltered: false,
         }
     }
+}
+
+/// Result of a model-list fetch: the picker models, every listed
+/// model (for “show all”), the listed total, and whether the
+/// picker list is the unfiltered fallback.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogFetchResult {
+    pub models: Vec<CatalogModel>,
+    pub all_models: Vec<CatalogModel>,
+    pub listed_count: usize,
+    pub unfiltered: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -1295,24 +1311,51 @@ async fn chat_catalog_for(
     ))
 }
 
-/// Fetches a generation service's model ids: first any models the
+/// One generation-service model as listed, with whatever output
+/// reporting the service gave (protocol capabilities advertise
+/// bare ids; an OpenAI-compatible `/models` list may report
+/// output modalities per model).
+struct GenerationRawModel {
+    id: String,
+    image_output: Option<bool>,
+    model3d_output: Option<bool>,
+}
+
+/// Fetches a generation service's models: first any models the
 /// service advertises in its Molly protocol capabilities, then an
 /// OpenAI-compatible `/models` list as a fallback. Services with
 /// no list endpoint answer with a plain "type the name" error.
-async fn generation_model_ids(base_url: &str, key: Option<String>) -> Result<Vec<String>, String> {
-    let mut ids: Vec<String> = Vec::new();
+async fn generation_raw_models(
+    base_url: &str,
+    key: Option<String>,
+) -> Result<Vec<GenerationRawModel>, String> {
+    let mut raw: Vec<GenerationRawModel> = Vec::new();
     let mut caps_reachable = false;
     if let Ok(client) = service_protocol::MollyServiceClient::new(base_url, key.clone()) {
         if let Ok(caps) = client.capabilities().await {
             caps_reachable = true;
-            ids = models::dedupe_model_ids(caps.models.iter().map(|m| m.as_str()));
+            raw = models::dedupe_model_ids(caps.models.iter().map(|m| m.as_str()))
+                .into_iter()
+                .map(|id| GenerationRawModel {
+                    id,
+                    image_output: None,
+                    model3d_output: None,
+                })
+                .collect();
         }
     }
-    if ids.is_empty() {
+    if raw.is_empty() {
         let provider = OpenAiCompatibleProvider::new(base_url, "probe", key);
         match provider.list_models().await {
-            Ok(raw) => {
-                ids = models::dedupe_model_ids(raw.iter().map(|m| m.id.as_str()));
+            Ok(listed) => {
+                raw = listed
+                    .into_iter()
+                    .map(|m| GenerationRawModel {
+                        id: m.id,
+                        image_output: m.image_output,
+                        model3d_output: m.model3d_output,
+                    })
+                    .collect();
             }
             Err(error) => {
                 if caps_reachable {
@@ -1326,23 +1369,68 @@ async fn generation_model_ids(base_url: &str, key: Option<String>) -> Result<Vec
             }
         }
     }
-    if ids.is_empty() {
+    if raw.is_empty() {
         return Err("That service didn't list any models. Type the model name \
              exactly as the service knows it."
             .to_string());
     }
-    Ok(ids)
+    Ok(raw)
 }
 
-fn generation_catalog_models(profile_id: &str, ids: Vec<String>) -> Vec<CatalogModel> {
-    ids.into_iter()
+/// The catalog entries (id, kind-relevant reported flag) for one
+/// generation list under `kind`.
+fn generation_entries<'a>(
+    raw: &'a [GenerationRawModel],
+    kind: models::CatalogKind,
+) -> Vec<(&'a str, Option<bool>)> {
+    raw.iter()
+        .map(|m| {
+            (
+                m.id.as_str(),
+                match kind {
+                    models::CatalogKind::Image => m.image_output,
+                    models::CatalogKind::Model3d => m.model3d_output,
+                    _ => None,
+                },
+            )
+        })
+        .collect()
+}
+
+/// The catalog kind a saved generation profile lists models for:
+/// its card role (picture profiles list image models, 3D profiles
+/// list 3D models); legacy/shared profiles list everything.
+fn kind_for_generation_profile(profile: &ConnectionProfile) -> models::CatalogKind {
+    match models::profiles::profile_role(profile).as_deref() {
+        Some("image") => models::CatalogKind::Image,
+        Some("model") => models::CatalogKind::Model3d,
+        _ => models::CatalogKind::Any,
+    }
+}
+
+/// Picker models + the full listed set (for “show all”) from one
+/// selection, stamped for `profile_id`.
+fn catalog_models_from(
+    selection: &models::CatalogSelection,
+    profile_id: &str,
+) -> (Vec<CatalogModel>, Vec<CatalogModel>) {
+    let models: Vec<CatalogModel> = selection
+        .candidates
+        .iter()
+        .cloned()
+        .map(|c| c.into_catalog_model(profile_id))
+        .collect();
+    let all_models: Vec<CatalogModel> = selection
+        .all_ids
+        .iter()
         .map(|model_id| CatalogModel {
             profile_id: profile_id.to_string(),
-            model_id,
+            model_id: model_id.clone(),
             vision_capable: false,
             source: "provider".to_string(),
         })
-        .collect()
+        .collect();
+    (models, all_models)
 }
 
 /// The key a test/fetch should use: a key typed into the form
@@ -1366,52 +1454,26 @@ fn effective_profile_key(
 /// counts in `message` come from the same selection the picker
 /// receives, so the words and the list can never disagree.
 async fn run_connection_test(
-    kind: &str,
+    kind: models::CatalogKind,
     adapter: &str,
     base_url: &str,
     key: Option<String>,
     profile_id: &str,
 ) -> ConnectionTestResult {
-    if kind == models::profiles::KIND_CHAT {
+    if kind == models::CatalogKind::Chat {
         return match chat_catalog_for(base_url, key).await {
             Ok(selection) => {
-                let listed = selection.listed_count;
-                let models: Vec<CatalogModel> = selection
-                    .candidates
-                    .into_iter()
-                    .map(|c| c.into_catalog_model(profile_id))
-                    .collect();
-                let message = if selection.unfiltered {
-                    if models.len() == listed {
-                        format!(
-                            "Connected. That service listed {listed} model(s). \
-                             This service doesn't say which models can see pictures — \
-                             pick one you know can."
-                        )
-                    } else {
-                        format!(
-                            "Connected. That service listed {listed} model(s), {} of them \
-                             look like chat models. This service doesn't say which models \
-                             can see pictures — pick one you know can.",
-                            models.len()
-                        )
-                    }
-                } else if listed == 0 {
-                    "Connected. That service listed no models Molly can use yet — \
-                     add one by hand below, then Save."
-                        .to_string()
-                } else {
-                    format!(
-                        "Connected. That service listed {listed} model(s), {} can see \
-                         pictures — pick one above, then Save.",
-                        models.len()
-                    )
-                };
+                let (models, all_models) = catalog_models_from(&selection, profile_id);
+                let message = format!(
+                    "Connected. {}",
+                    models::short_catalog_status(models::CatalogKind::Chat, &selection)
+                );
                 ConnectionTestResult {
                     ok: true,
                     message,
                     models,
-                    listed_count: listed,
+                    all_models,
+                    listed_count: selection.listed_count,
                     unfiltered: selection.unfiltered,
                 }
             }
@@ -1431,9 +1493,46 @@ async fn run_connection_test(
                 ok: true,
                 message: "Connected. That service answered.".to_string(),
                 models: Vec::new(),
+                all_models: Vec::new(),
                 listed_count: 0,
                 unfiltered: false,
             },
+            Err(message) => ConnectionTestResult::failure(message),
+        };
+    }
+    if adapter == models::profiles::ADAPTER_OPENAI {
+        // OpenAI-compatible image endpoint: the test is the model
+        // list (GET /models) with the typed or stored key.
+        let provider = OpenAiCompatibleProvider::new(base_url, "probe", key);
+        return match provider.list_models().await {
+            Ok(raw) => {
+                let entries: Vec<(&str, Option<bool>)> = raw
+                    .iter()
+                    .map(|m| {
+                        (
+                            m.id.as_str(),
+                            match kind {
+                                models::CatalogKind::Image => m.image_output,
+                                models::CatalogKind::Model3d => m.model3d_output,
+                                _ => None,
+                            },
+                        )
+                    })
+                    .collect();
+                let selection = models::catalog_from_raw_kind(kind, entries);
+                let (models, all_models) = catalog_models_from(&selection, profile_id);
+                ConnectionTestResult {
+                    ok: true,
+                    message: format!(
+                        "Connected. {}",
+                        models::short_catalog_status(kind, &selection)
+                    ),
+                    models,
+                    all_models,
+                    listed_count: selection.listed_count,
+                    unfiltered: selection.unfiltered,
+                }
+            }
             Err(message) => ConnectionTestResult::failure(message),
         };
     }
@@ -1450,27 +1549,28 @@ async fn run_connection_test(
                 (false, false) => "doesn't say what it takes yet",
             };
             let base = format!("Connected. That service {what}.");
-            match generation_model_ids(base_url, key).await {
-                Ok(ids) => {
-                    let count = ids.len();
+            match generation_raw_models(base_url, key).await {
+                Ok(raw) => {
+                    let entries = generation_entries(&raw, kind);
+                    let selection = models::catalog_from_raw_kind(kind, entries);
+                    let (models, all_models) = catalog_models_from(&selection, profile_id);
                     ConnectionTestResult {
                         ok: true,
                         message: format!(
-                            "{base} Molly found {count} model(s) there — pick one above, \
-                             then Save."
+                            "{base} {}",
+                            models::short_catalog_status(kind, &selection)
                         ),
-                        models: generation_catalog_models(profile_id, ids),
-                        listed_count: count,
-                        unfiltered: false,
+                        models,
+                        all_models,
+                        listed_count: selection.listed_count,
+                        unfiltered: selection.unfiltered,
                     }
                 }
                 Err(_) => ConnectionTestResult {
                     ok: true,
-                    message: format!(
-                        "{base} It didn't list models Molly can pick from — type the \
-                         model name by hand, then Save."
-                    ),
+                    message: format!("{base} It didn't list models."),
                     models: Vec::new(),
+                    all_models: Vec::new(),
                     listed_count: 0,
                     unfiltered: false,
                 },
@@ -1495,26 +1595,53 @@ async fn connection_test_for(
     kind: &str,
     adapter: &str,
 ) -> Result<ConnectionTestResult, String> {
-    let (resolved_base, resolved_kind, resolved_adapter, saved_id) =
+    // `kind` from the UI names the card slot ("chat", "image",
+    // "model3d", or legacy "generation"); a saved profile's own
+    // kind/role wins when the slot param is empty or generic.
+    let slot_kind = |profile: Option<&ConnectionProfile>| -> Result<models::CatalogKind, String> {
+        if let Some(profile) = profile {
+            if profile.kind == models::profiles::KIND_CHAT {
+                return Ok(models::CatalogKind::Chat);
+            }
+        }
+        match kind.trim() {
+            "chat" => Ok(models::CatalogKind::Chat),
+            "image" => Ok(models::CatalogKind::Image),
+            "model3d" | "model" => Ok(models::CatalogKind::Model3d),
+            "generation" => {
+                Ok(profile.map_or(models::CatalogKind::Any, |p| kind_for_generation_profile(p)))
+            }
+            "" => match profile {
+                Some(p) if p.kind == models::profiles::KIND_CHAT => Ok(models::CatalogKind::Chat),
+                Some(p) => Ok(kind_for_generation_profile(p)),
+                None => Err(
+                    "Choose whether this is a chat or a generation connection first.".to_string(),
+                ),
+            },
+            _ => Err("Choose whether this is a chat or a generation connection first.".to_string()),
+        }
+    };
+    let (resolved_base, resolved_adapter, saved_id, catalog_kind) =
         match profile_id.map(str::trim).filter(|id| !id.is_empty()) {
             Some(id) => {
                 let profile = store
                     .get_profile(id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "That connection no longer exists.".to_string())?;
+                let catalog_kind = slot_kind(Some(&profile))?;
                 (
                     base_url
                         .map(str::trim)
                         .filter(|u| !u.is_empty())
                         .map(str::to_string)
                         .unwrap_or(profile.base_url.clone()),
-                    profile.kind.clone(),
                     if adapter.trim().is_empty() {
                         profile.adapter.clone()
                     } else {
                         adapter.trim().to_string()
                     },
                     Some(profile.id.clone()),
+                    catalog_kind,
                 )
             }
             None => {
@@ -1525,22 +1652,13 @@ async fn connection_test_for(
                         "Add the service address first, then test the connection.".to_string()
                     })?
                     .to_string();
-                (
-                    url,
-                    kind.trim().to_string(),
-                    adapter.trim().to_string(),
-                    None,
-                )
+                let catalog_kind = slot_kind(None)?;
+                (url, adapter.trim().to_string(), None, catalog_kind)
             }
         };
-    if resolved_kind != models::profiles::KIND_CHAT
-        && resolved_kind != models::profiles::KIND_GENERATION
-    {
-        return Err("Choose whether this is a chat or a generation connection first.".to_string());
-    }
     let key = effective_profile_key(secrets, saved_id.as_deref(), typed_key);
     let result = run_connection_test(
-        &resolved_kind,
+        catalog_kind,
         &resolved_adapter,
         &resolved_base,
         key,
@@ -1592,23 +1710,24 @@ async fn test_profile(
 async fn fetch_model_catalog(
     state: tauri::State<'_, AppState>,
     profile_id: String,
-) -> Result<Vec<CatalogModel>, String> {
+) -> Result<CatalogFetchResult, String> {
     let profile = load_profile(&state, &profile_id)?;
     if profile.kind != models::profiles::KIND_CHAT {
         return Err("Model lists are for chat connections.".to_string());
     }
     let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
     let selection = chat_catalog_for(&profile.base_url, key).await?;
-    let models: Vec<CatalogModel> = selection
-        .candidates
-        .into_iter()
-        .map(|c| c.into_catalog_model(&profile.id))
-        .collect();
+    let (models, all_models) = catalog_models_from(&selection, &profile.id);
     state
         .store
         .replace_catalog(&profile.id, models.clone())
         .map_err(|e| e.to_string())?;
-    Ok(models)
+    Ok(CatalogFetchResult {
+        models,
+        all_models,
+        listed_count: selection.listed_count,
+        unfiltered: selection.unfiltered,
+    })
 }
 
 /// Fetches a generation profile's model list (see
@@ -1618,19 +1737,41 @@ async fn fetch_model_catalog(
 async fn fetch_generation_models(
     state: tauri::State<'_, AppState>,
     profile_id: String,
-) -> Result<Vec<CatalogModel>, String> {
+) -> Result<CatalogFetchResult, String> {
     let profile = load_profile(&state, &profile_id)?;
     if profile.kind != models::profiles::KIND_GENERATION {
         return Err("Model lists are for generation connections.".to_string());
     }
     let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
-    let ids = generation_model_ids(&profile.base_url, key).await?;
-    let models = generation_catalog_models(&profile.id, ids);
+    let kind = kind_for_generation_profile(&profile);
+    let raw = if profile.adapter == models::profiles::ADAPTER_OPENAI {
+        let provider = OpenAiCompatibleProvider::new(&profile.base_url, "probe", key);
+        provider
+            .list_models()
+            .await?
+            .into_iter()
+            .map(|m| GenerationRawModel {
+                id: m.id,
+                image_output: m.image_output,
+                model3d_output: m.model3d_output,
+            })
+            .collect()
+    } else {
+        generation_raw_models(&profile.base_url, key).await?
+    };
+    let entries = generation_entries(&raw, kind);
+    let selection = models::catalog_from_raw_kind(kind, entries);
+    let (models, all_models) = catalog_models_from(&selection, &profile.id);
     state
         .store
         .replace_catalog(&profile.id, models.clone())
         .map_err(|e| e.to_string())?;
-    Ok(models)
+    Ok(CatalogFetchResult {
+        models,
+        all_models,
+        listed_count: selection.listed_count,
+        unfiltered: selection.unfiltered,
+    })
 }
 
 #[tauri::command]
@@ -2212,6 +2353,12 @@ pub fn run() {
                 Err(error) => eprintln!("review cleanup failed: {error}"),
             }
             let secrets: Arc<dyn SecretStore> = Arc::new(secrets::KeyringSecretStore::default());
+            // One-time split of legacy shared ("both") generation
+            // profiles into per-card profiles. Best-effort: a
+            // failure leaves the shared profile working as before
+            // and retries next startup. Keys are copied through
+            // the credential store, never printed.
+            let _ = models::profiles::split_shared_generation_profiles(&store, secrets.as_ref());
             let budget = store
                 .get_setting("llm_token_budget")
                 .ok()
@@ -2450,15 +2597,8 @@ mod tests {
             .all(|m| m.source == "unreported" && !m.vision_capable));
         // The message count is the listed count, never a claim
         // that all listed models can see pictures.
-        assert!(
-            result.message.contains("listed 5 model(s)"),
-            "{:?}",
-            result.message
-        );
-        assert!(
-            result
-                .message
-                .contains("doesn't say which models can see pictures"),
+        assert_eq!(
+            result.message, "Connected. Listed 5; 4 look like chat models.",
             "{:?}",
             result.message
         );
@@ -2511,7 +2651,7 @@ mod tests {
         assert_eq!(gen_result.models.len(), 2);
         assert_eq!(gen_result.listed_count, 2);
         assert!(
-            gen_result.message.contains("found 2 model(s)"),
+            gen_result.message.contains("2 models."),
             "{:?}",
             gen_result.message
         );
@@ -2558,10 +2698,8 @@ mod tests {
         assert!(!result.unfiltered);
         assert_eq!(result.listed_count, 3);
         assert_eq!(result.models.len(), 2);
-        assert!(
-            result
-                .message
-                .contains("listed 3 model(s), 2 can see pictures"),
+        assert_eq!(
+            result.message, "Connected. Listed 3; 2 can see pictures.",
             "{:?}",
             result.message
         );

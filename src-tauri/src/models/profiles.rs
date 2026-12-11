@@ -15,6 +15,10 @@ pub const KIND_CHAT: &str = "chat";
 pub const KIND_GENERATION: &str = "generation";
 pub const ADAPTER_PROTOCOL: &str = "protocol";
 pub const ADAPTER_WORKFLOW: &str = "workflow";
+/// OpenAI-compatible HTTP adapter (chat models endpoint for image
+/// generation services: `/images/generations`). Generation profiles
+/// only; chat profiles always speak the OpenAI-compatible chat API.
+pub const ADAPTER_OPENAI: &str = "openai";
 
 /// Credential-store name for one profile's key.
 pub fn secret_name(profile_id: &str) -> String {
@@ -92,7 +96,7 @@ pub fn save_profile(
         (KIND_GENERATION, _) => ADAPTER_PROTOCOL.to_string(),
         _ => ADAPTER_PROTOCOL.to_string(),
     };
-    if adapter != ADAPTER_PROTOCOL && adapter != ADAPTER_WORKFLOW {
+    if adapter != ADAPTER_PROTOCOL && adapter != ADAPTER_WORKFLOW && adapter != ADAPTER_OPENAI {
         return Err(format!(
             "\"{adapter}\" isn't a generation adapter Molly knows. \
              Choose a direct service or the workflow adapter."
@@ -292,6 +296,10 @@ pub fn resolve_image_profile(store: &Store) -> Result<Option<ConnectionProfile>,
         .iter()
         .filter(|p| p.kind == KIND_GENERATION)
         .collect();
+    // Each card owns its profiles: a profile saved for 3D models
+    // (role "model") is never silently reused for pictures.
+    // Legacy profiles with no role (or a not-yet-split "both")
+    // still answer here so old setups keep working.
     if let Some(found) = generation
         .iter()
         .find(|p| matches!(profile_role(p).as_deref(), Some("image") | Some("both")))
@@ -300,9 +308,86 @@ pub fn resolve_image_profile(store: &Store) -> Result<Option<ConnectionProfile>,
     }
     Ok(generation
         .iter()
-        .find(|p| p.adapter != ADAPTER_WORKFLOW)
-        .or_else(|| generation.first())
+        .find(|p| profile_role(p).is_none() && p.adapter != ADAPTER_WORKFLOW)
         .map(|p| (*p).clone()))
+}
+
+fn with_role(options_json: &str, role: &str) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(options_json).unwrap_or(serde_json::Value::Null);
+    if !value.is_object() {
+        value = serde_json::json!({});
+    }
+    value["role"] = serde_json::Value::String(role.to_string());
+    value.to_string()
+}
+
+/// Migrates legacy shared generation profiles (one profile saved
+/// with role `"both"` for both the picture and 3D cards) into two
+/// independent profiles: the original keeps its id and becomes the
+/// picture profile; a copy becomes the 3D profile with the same
+/// label, address, chosen model, catalog and saved key (copied
+/// through the credential store — the key value never leaves this
+/// module and is never printed). Idempotent: profiles already
+/// split have no `"both"` role left. Returns how many were split.
+pub fn split_shared_generation_profiles(
+    store: &Store,
+    secrets: &dyn SecretStore,
+) -> Result<usize, String> {
+    let profiles = store.list_profiles().map_err(|e| e.to_string())?;
+    let mut split = 0usize;
+    for profile in &profiles {
+        if profile.kind != KIND_GENERATION || profile_role(profile).as_deref() != Some("both") {
+            continue;
+        }
+        let key = profile_key(secrets, &profile.id);
+        // Copy first: if anything here fails, the original "both"
+        // profile is untouched and the next startup retries.
+        let copy = save_profile(
+            store,
+            secrets,
+            &SaveProfileInput {
+                id: None,
+                label: profile.label.clone(),
+                kind: profile.kind.clone(),
+                base_url: profile.base_url.clone(),
+                model_id: profile.model_id.clone(),
+                clear_model: false,
+                adapter: Some(profile.adapter.clone()),
+                options_json: Some(with_role(&profile.options_json, "model")),
+                api_key: key,
+            },
+        )?;
+        let catalog = store.list_catalog(&profile.id).map_err(|e| e.to_string())?;
+        let copied: Vec<crate::store::CatalogModel> = catalog
+            .into_iter()
+            .map(|m| crate::store::CatalogModel {
+                profile_id: copy.id.clone(),
+                ..m
+            })
+            .collect();
+        store
+            .replace_catalog(&copy.id, copied)
+            .map_err(|e| e.to_string())?;
+        // Then narrow the original to the picture card only.
+        save_profile(
+            store,
+            secrets,
+            &SaveProfileInput {
+                id: Some(profile.id.clone()),
+                label: profile.label.clone(),
+                kind: profile.kind.clone(),
+                base_url: profile.base_url.clone(),
+                model_id: profile.model_id.clone(),
+                clear_model: profile.model_id.is_none(),
+                adapter: Some(profile.adapter.clone()),
+                options_json: Some(with_role(&profile.options_json, "image")),
+                api_key: None,
+            },
+        )?;
+        split += 1;
+    }
+    Ok(split)
 }
 
 /// Plain display kind for one saved connection, as Molly may name
@@ -512,13 +597,18 @@ pub fn resolve_model_profile(store: &Store) -> Result<Option<ConnectionProfile>,
         .iter()
         .filter(|p| p.kind == KIND_GENERATION)
         .collect();
+    // Mirror of [`resolve_image_profile`]: role "image" profiles
+    // are never silently reused for 3D models.
     if let Some(found) = generation
         .iter()
         .find(|p| matches!(profile_role(p).as_deref(), Some("model") | Some("both")))
     {
         return Ok(Some((*found).clone()));
     }
-    Ok(generation.first().map(|p| (*p).clone()))
+    Ok(generation
+        .iter()
+        .find(|p| profile_role(p).is_none())
+        .map(|p| (*p).clone()))
 }
 
 #[cfg(test)]
@@ -950,6 +1040,92 @@ mod tests {
                 .expect("setting")
                 .as_deref(),
             Some(created.id.as_str())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn split_shared_both_profile_into_independent_cards() {
+        let (store, secrets, root) = setup();
+        let shared = save_profile(
+            &store,
+            &secrets,
+            &SaveProfileInput {
+                label: "SharedGen".to_string(),
+                kind: KIND_GENERATION.to_string(),
+                base_url: "http://localhost:8000".to_string(),
+                model_id: Some("gen-model".to_string()),
+                api_key: Some("keep-me-secret".to_string()),
+                adapter: Some(ADAPTER_PROTOCOL.to_string()),
+                options_json: Some(
+                    "{\"role\":\"both\",\"connectionType\":\"protocol\"}".to_string(),
+                ),
+                ..Default::default()
+            },
+        )
+        .expect("shared");
+        store
+            .upsert_catalog_model(crate::store::CatalogModel {
+                profile_id: shared.id.clone(),
+                model_id: "gen-model".to_string(),
+                vision_capable: false,
+                source: "provider".to_string(),
+            })
+            .expect("catalog");
+
+        assert_eq!(
+            split_shared_generation_profiles(&store, &secrets).expect("split"),
+            1
+        );
+        // Idempotent: nothing left with role "both".
+        assert_eq!(
+            split_shared_generation_profiles(&store, &secrets).expect("again"),
+            0
+        );
+
+        let profiles = store.list_profiles().expect("list");
+        assert_eq!(profiles.len(), 2);
+        let image = profiles
+            .iter()
+            .find(|p| profile_role(p).as_deref() == Some("image"))
+            .expect("image profile");
+        let model = profiles
+            .iter()
+            .find(|p| profile_role(p).as_deref() == Some("model"))
+            .expect("model profile");
+        // Original keeps its id (now the picture profile); the
+        // copy is new. Both keep label/model and the saved key.
+        assert_eq!(image.id, shared.id);
+        assert_eq!(image.label, "SharedGen");
+        assert_eq!(model.label, "SharedGen");
+        assert_eq!(model.base_url, "http://localhost:8000");
+        assert_eq!(model.model_id.as_deref(), Some("gen-model"));
+        assert_eq!(
+            profile_key(&secrets, &image.id).as_deref(),
+            Some("keep-me-secret")
+        );
+        assert_eq!(
+            profile_key(&secrets, &model.id).as_deref(),
+            Some("keep-me-secret")
+        );
+        assert_eq!(
+            store.list_catalog(&model.id).expect("catalog copy").len(),
+            1
+        );
+        // Resolution now keeps the cards apart.
+        assert_eq!(
+            resolve_image_profile(&store)
+                .expect("resolve")
+                .expect("found")
+                .id,
+            image.id
+        );
+        assert_eq!(
+            resolve_model_profile(&store)
+                .expect("resolve")
+                .expect("found")
+                .id,
+            model.id
         );
         let _ = std::fs::remove_dir_all(&root);
     }

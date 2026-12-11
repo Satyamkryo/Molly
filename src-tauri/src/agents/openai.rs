@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::chat_stream::{ChatMessage, ChatStreamProvider, ToolCall, ToolDefinition};
-use crate::models::reported_vision;
+use crate::models::{reported_3d_output, reported_image_output, reported_vision};
 use crate::net;
 
 /// Raw model entry as a provider reported it, before catalog rules.
@@ -31,6 +31,12 @@ pub struct RawModel {
     /// `None` when it did not (the catalog then consults the
     /// built-in known-vision list).
     pub vision: Option<bool>,
+    /// `Some(true/false)` when the provider reported output types
+    /// including images, `None` when it did not.
+    pub image_output: Option<bool>,
+    /// `Some(true/false)` when the provider reported 3D/GLB
+    /// outputs, `None` when it did not.
+    pub model3d_output: Option<bool>,
 }
 
 /// Tuning for an [`OpenAiCompatibleProvider`]. Defaults: 10 s to
@@ -244,6 +250,8 @@ pub fn parse_model_list(body: &Value) -> Vec<RawModel> {
         out.push(RawModel {
             id: id.to_string(),
             vision: reported_vision(entry),
+            image_output: reported_image_output(entry),
+            model3d_output: reported_3d_output(entry),
         });
     }
     out

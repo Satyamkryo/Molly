@@ -219,6 +219,118 @@ pub fn reported_vision(entry: &Value) -> Option<bool> {
     None
 }
 
+const OUTPUT_KEYS: &[&str] = &[
+    "output_modalities",
+    "supported_output_types",
+    "output_types",
+    "outputs",
+    "output",
+];
+
+fn value_reports_word(value: &Value, words: &[&str]) -> Option<bool> {
+    fn text_matches(text: &str, words: &[&str]) -> bool {
+        let lower = text.trim().to_lowercase();
+        words.iter().any(|w| lower == *w || lower.contains(w))
+    }
+    if let Some(items) = value.as_array() {
+        let mut saw_any = false;
+        for item in items {
+            let Some(text) = modality_text(item) else {
+                continue;
+            };
+            saw_any = true;
+            if text_matches(&text, words) {
+                return Some(true);
+            }
+        }
+        return if saw_any { Some(false) } else { None };
+    }
+    if let Some(text) = value.as_str() {
+        if text.trim().is_empty() {
+            return None;
+        }
+        return Some(text_matches(text, words));
+    }
+    if let Some(obj) = value.as_object() {
+        let mut saw_word = false;
+        for (key, val) in obj {
+            let lower = key.trim().to_lowercase();
+            if words.iter().any(|w| lower == *w || lower.contains(w)) {
+                saw_word = true;
+                if val.as_bool() == Some(true) {
+                    return Some(true);
+                }
+            }
+        }
+        return if saw_word { Some(false) } else { None };
+    }
+    None
+}
+
+fn reported_output_words(entry: &Value, words: &[&str], bool_keys: &[&str]) -> Option<bool> {
+    if let Some(found) = bool_field(entry, bool_keys) {
+        return Some(found);
+    }
+    for key in OUTPUT_KEYS {
+        if let Some(value) = entry.get(*key) {
+            if let Some(result) = value_reports_word(value, words) {
+                return Some(result);
+            }
+        }
+    }
+    if let Some(caps) = entry.get("capabilities") {
+        if let Some(found) = bool_field(caps, bool_keys) {
+            return Some(found);
+        }
+        for key in OUTPUT_KEYS {
+            if let Some(value) = caps.get(*key) {
+                if let Some(result) = value_reports_word(value, words) {
+                    return Some(result);
+                }
+            }
+        }
+        if let Some(result) = value_reports_word(caps, words) {
+            return Some(result);
+        }
+    }
+    if let Some(arch) = entry.get("architecture") {
+        for key in OUTPUT_KEYS {
+            if let Some(value) = arch.get(*key) {
+                if let Some(result) = value_reports_word(value, words) {
+                    return Some(result);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether the provider reported that this model outputs images.
+/// `Some(false)` only when outputs were reported and image is not
+/// among them; `None` when nothing usable was reported.
+pub fn reported_image_output(entry: &Value) -> Option<bool> {
+    reported_output_words(
+        entry,
+        &["image"],
+        &["image_output", "outputs_image", "supports_image_output"],
+    )
+}
+
+/// Whether the provider reported that this model outputs 3D
+/// (glb/gltf/mesh/3d). Same contract as [`reported_image_output`].
+pub fn reported_3d_output(entry: &Value) -> Option<bool> {
+    reported_output_words(
+        entry,
+        &["3d", "glb", "gltf", "mesh"],
+        &[
+            "outputs_3d",
+            "model_output",
+            "supports_3d_output",
+            "glb_output",
+        ],
+    )
+}
+
 /// Shape keys worth recording when diagnosing a provider's model
 /// list. Values are only ever read from these whitelisted
 /// capability keys — never from headers or credentials.
@@ -238,6 +350,13 @@ const SHAPE_KEYS: &[&str] = &[
     "image_input",
     "imageInput",
     "supports_image_input",
+    "output_modalities",
+    "supported_output_types",
+    "output_types",
+    "outputs",
+    "output",
+    "image_output",
+    "outputs_3d",
     "capabilities",
     "architecture",
 ];
@@ -340,24 +459,57 @@ impl CatalogCandidate {
     }
 }
 
-/// True when a model id is *clearly* not a chat model: embeddings,
-/// moderation, rerankers, text-to-speech / transcription, and
-/// image/video generation ids. Only used in the all-unknown
-/// fallback, where the provider gave Molly nothing to go on; a
-/// false here never claims vision capability, it only keeps
-/// obvious non-chat ids out of an unfiltered picker. Matching is
-/// on the id suffix after the last slash, split into tokens.
-pub fn is_obviously_non_chat_model(model_id: &str) -> bool {
+fn normalized_id_suffix(model_id: &str) -> String {
     let suffix = model_id
         .trim()
         .rsplit('/')
         .next()
         .unwrap_or("")
         .to_lowercase();
-    let normalized: String = suffix
+    suffix
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
+        .collect()
+}
+
+/// True when a model id's own type words say it generates images
+/// (image, diffusion, flux, sdxl, …). This is a model-*type* word
+/// in the id the provider itself listed, never a brand guess: it
+/// is only consulted when the provider reported nothing.
+pub fn id_says_image_generation(model_id: &str) -> bool {
+    let normalized = normalized_id_suffix(model_id);
+    normalized.contains("image")
+        || normalized
+            .split('-')
+            .any(|token| matches!(token, "diffusion" | "flux" | "sdxl" | "imagen"))
+}
+
+/// True when a model id's own type words say it makes 3D models
+/// (3d, mesh, glb, trellis, shape, …), consulted only when the
+/// provider reported nothing.
+pub fn id_says_3d_model(model_id: &str) -> bool {
+    let normalized = normalized_id_suffix(model_id);
+    normalized.contains("3d")
+        || normalized.contains("mesh")
+        || normalized.contains("glb")
+        || normalized.contains("gltf")
+        || normalized.contains("trellis")
+        || normalized.split('-').any(|token| token == "shape")
+}
+
+/// True when a model id is *clearly* not a chat model: embeddings,
+/// moderation, rerankers, text-to-speech / transcription, and
+/// image/video/3D generation ids (by the same type words the
+/// picture and 3D cards use to include them). Only used in the
+/// all-unknown fallback, where the provider gave Molly nothing
+/// to go on; a false here never claims vision capability, it
+/// only keeps obvious non-chat ids out of an unfiltered picker.
+/// Matching is on the id suffix after the last slash.
+pub fn is_obviously_non_chat_model(model_id: &str) -> bool {
+    if id_says_image_generation(model_id) || id_says_3d_model(model_id) {
+        return true;
+    }
+    let normalized = normalized_id_suffix(model_id);
     for phrase in [
         "text-to-image",
         "text-to-video",
@@ -367,6 +519,8 @@ pub fn is_obviously_non_chat_model(model_id: &str) -> bool {
         "image-gen",
         "video-generation",
         "video-gen",
+        "text-to-3d",
+        "image-to-3d",
     ] {
         if normalized.contains(phrase) {
             return true;
@@ -397,29 +551,70 @@ pub fn looks_like_chat_model(model_id: &str) -> bool {
     !id.is_empty() && !is_obviously_non_chat_model(id)
 }
 
+/// Which card a catalog is for. The reported-capability flag in
+/// each raw entry means the thing that card needs: chat = accepts
+/// image input, image = outputs images, 3D = outputs 3D/GLB.
+/// `Any` is the legacy shared generation list (no filtering).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogKind {
+    Chat,
+    Image,
+    Model3d,
+    Any,
+}
+
+impl CatalogKind {
+    /// Short status label for counts: "can see pictures" for chat,
+    /// "image models" / "3D models" for the generation cards.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            CatalogKind::Chat => "can see pictures",
+            CatalogKind::Image => "image models",
+            CatalogKind::Model3d => "3D models",
+            CatalogKind::Any => "models",
+        }
+    }
+
+    fn id_matches_by_type_words(self, id: &str) -> bool {
+        match self {
+            CatalogKind::Chat => looks_like_chat_model(id),
+            CatalogKind::Image => id_says_image_generation(id),
+            CatalogKind::Model3d => id_says_3d_model(id),
+            CatalogKind::Any => true,
+        }
+    }
+}
+
 /// The outcome of applying catalog rules to one provider list:
-/// the picker models, how many models the provider listed in
-/// total, and whether the list is unfiltered (the provider
-/// reported no input-type info for *any* model).
+/// the picker models, every listed id (for a “show all” view),
+/// how many models the provider listed in total, and whether the
+/// list is unfiltered (the full list is shown because nothing
+/// matched by report or by type words).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogSelection {
     pub candidates: Vec<CatalogCandidate>,
+    pub all_ids: Vec<String>,
     pub listed_count: usize,
     pub unfiltered: bool,
 }
 
-/// Applies the full catalog rule to raw `(id, reported_vision)`
-/// pairs:
+/// Applies the catalog rule for one card kind to raw
+/// `(id, reported)` pairs, where `reported` is the kind-relevant
+/// provider report (see [`CatalogKind`]):
 ///
-/// - every model unknown (`None` for all): unfiltered fallback —
-///   every chat-like model is offered with source `"unreported"`
-///   so the UI can say the service does not say which models can
-///   see pictures and let the user pick (never auto-selected,
-///   never claimed vision-capable);
-/// - otherwise: the filtered rule of [`filter_vision_models`]
-///   (provider-reported vision, plus known-list matches among the
-///   unknowns; explicitly text-only models stay out).
-pub fn catalog_from_raw<'a>(
+/// 1. If the provider reports capabilities for any model, keep
+///    only models reported capable (chat additionally keeps
+///    known-list matches among the unknowns).
+/// 2. If it reports nothing for any model, keep models whose id
+///    type words match the card (chat-like for chat, image words
+///    for pictures, 3D words for models), sourced `"id-type"`.
+/// 3. If nothing matches either way, show the full list sourced
+///    `"unreported"` with `unfiltered: true` so the UI can say so
+///    plainly and let the user choose. Nothing is ever claimed
+///    capable unless the provider reported it (or, for chat, the
+///    known list matched).
+pub fn catalog_from_raw_kind<'a>(
+    kind: CatalogKind,
     raw: impl IntoIterator<Item = (&'a str, Option<bool>)>,
 ) -> CatalogSelection {
     let mut entries: Vec<(String, Option<bool>)> = Vec::new();
@@ -431,17 +626,57 @@ pub fn catalog_from_raw<'a>(
         entries.push((id.to_string(), reported));
     }
     let listed_count = entries.len();
+    let all_ids: Vec<String> = entries.iter().map(|(id, _)| id.clone()).collect();
     if listed_count == 0 {
         return CatalogSelection {
             candidates: Vec::new(),
+            all_ids,
             listed_count,
             unfiltered: false,
         };
     }
-    if entries.iter().all(|(_, reported)| reported.is_none()) {
+    if kind == CatalogKind::Any {
+        return CatalogSelection {
+            candidates: entries
+                .into_iter()
+                .map(|(id, _)| CatalogCandidate {
+                    model_id: id,
+                    source: "provider".to_string(),
+                    vision_capable: false,
+                })
+                .collect(),
+            all_ids,
+            listed_count,
+            unfiltered: false,
+        };
+    }
+    let all_unknown = entries.iter().all(|(_, reported)| reported.is_none());
+    if all_unknown {
+        let matched: Vec<(String, Option<bool>)> = entries
+            .iter()
+            .filter(|(id, _)| kind.id_matches_by_type_words(id))
+            .cloned()
+            .collect();
+        if !matched.is_empty() && kind != CatalogKind::Chat {
+            return CatalogSelection {
+                candidates: matched
+                    .into_iter()
+                    .map(|(id, _)| CatalogCandidate {
+                        model_id: id,
+                        source: "id-type".to_string(),
+                        vision_capable: false,
+                    })
+                    .collect(),
+                all_ids,
+                listed_count,
+                unfiltered: false,
+            };
+        }
+        // Chat (and generation with no type-word matches at all):
+        // the full chat-like/full list, flagged unreported.
         let candidates = entries
             .into_iter()
-            .filter(|(id, _)| looks_like_chat_model(id))
+            .filter(|(id, _)| kind.id_matches_by_type_words(id) || kind != CatalogKind::Chat)
             .map(|(id, _)| CatalogCandidate {
                 model_id: id,
                 source: "unreported".to_string(),
@@ -450,15 +685,65 @@ pub fn catalog_from_raw<'a>(
             .collect();
         return CatalogSelection {
             candidates,
+            all_ids,
             listed_count,
             unfiltered: true,
         };
     }
-    let candidates = filter_vision_models(entries.iter().map(|(id, r)| (id.as_str(), *r)));
+    let candidates = match kind {
+        CatalogKind::Chat => filter_vision_models(entries.iter().map(|(id, r)| (id.as_str(), *r))),
+        _ => entries
+            .iter()
+            .filter(|(_, reported)| *reported == Some(true))
+            .map(|(id, _)| CatalogCandidate {
+                model_id: id.clone(),
+                source: "provider".to_string(),
+                vision_capable: false,
+            })
+            .collect(),
+    };
     CatalogSelection {
         candidates,
+        all_ids,
         listed_count,
         unfiltered: false,
+    }
+}
+
+/// Chat catalog rules (see [`catalog_from_raw_kind`]).
+pub fn catalog_from_raw<'a>(
+    raw: impl IntoIterator<Item = (&'a str, Option<bool>)>,
+) -> CatalogSelection {
+    catalog_from_raw_kind(CatalogKind::Chat, raw)
+}
+
+/// The one short count sentence shared by backend messages and
+/// mirrored in the UI: counts come from the same selection the
+/// picker shows, so words and list can never disagree.
+pub fn short_catalog_status(kind: CatalogKind, selection: &CatalogSelection) -> String {
+    let picked = selection.candidates.len();
+    if selection.listed_count == 0 {
+        return "That service listed no models.".to_string();
+    }
+    if selection.unfiltered {
+        return if picked == selection.listed_count {
+            format!("{} models listed.", picked)
+        } else {
+            format!(
+                "Listed {}; {} look like chat models.",
+                selection.listed_count, picked
+            )
+        };
+    }
+    if picked == selection.listed_count {
+        format!("{} {}.", picked, kind.short_label())
+    } else {
+        format!(
+            "Listed {}; {} {}.",
+            selection.listed_count,
+            picked,
+            kind.short_label()
+        )
     }
 }
 
@@ -772,6 +1057,215 @@ mod tests {
         // Provider-reported plus known-list; mystery stays out.
         assert_eq!(ids, vec!["vision-a", "muse-ember-1.1"]);
         assert!(selection.candidates.iter().all(|c| c.vision_capable));
+    }
+
+    /// Follow-up B: five differently shaped lists per generation
+    /// card kind, reusing the Meta-like mix (chat models plus
+    /// `muse-image-1.0`). Reported outputs win; otherwise type
+    /// words in the id; otherwise the full list, flagged.
+    #[test]
+    fn per_kind_catalogs_filter_by_report_then_type_words_then_all() {
+        // --- Image card ---
+        // 1. Reported output modalities (string arrays).
+        let s = catalog_from_raw_kind(
+            CatalogKind::Image,
+            [
+                ("muse-image-1.0", Some(true)),
+                ("muse-ember-1.1", Some(false)),
+                ("mystery", None),
+            ],
+        );
+        assert_eq!(s.listed_count, 3);
+        assert!(!s.unfiltered);
+        assert_eq!(
+            s.candidates
+                .iter()
+                .map(|c| c.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["muse-image-1.0"]
+        );
+        assert_eq!(s.all_ids.len(), 3);
+
+        // 2. Reported outputs as objects / capabilities.
+        let body = serde_json::json!({"data": [
+            {"id": "muse-image-1.0", "output_modalities": [{"type": "image"}]},
+            {"id": "muse-ember-1.1", "capabilities": {"image_output": false}},
+        ]});
+        let entries: Vec<(String, Option<bool>)> = body["data"]
+            .as_array()
+            .expect("data")
+            .iter()
+            .map(|e| {
+                (
+                    e["id"].as_str().expect("id").to_string(),
+                    reported_image_output(e),
+                )
+            })
+            .collect();
+        let s = catalog_from_raw_kind(
+            CatalogKind::Image,
+            entries.iter().map(|(id, r)| (id.as_str(), *r)),
+        );
+        assert_eq!(
+            s.candidates
+                .iter()
+                .map(|c| c.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["muse-image-1.0"]
+        );
+
+        // 3. No info at all: type words pick the image model only.
+        let s = catalog_from_raw_kind(
+            CatalogKind::Image,
+            [
+                ("muse-ember-1.1", None),
+                ("muse-spark-1.3", None),
+                ("muse-image-1.0", None),
+                ("example-embedding-model", None),
+                ("flux-pro", None),
+            ],
+        );
+        assert!(!s.unfiltered);
+        assert_eq!(
+            s.candidates
+                .iter()
+                .map(|c| c.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["muse-image-1.0", "flux-pro"]
+        );
+        assert!(s.candidates.iter().all(|c| c.source == "id-type"));
+
+        // 4. No info and no image type words: the full list, flagged.
+        let s = catalog_from_raw_kind(CatalogKind::Image, [("chat-a", None), ("chat-b", None)]);
+        assert!(s.unfiltered);
+        assert_eq!(s.candidates.len(), 2);
+        assert!(s.candidates.iter().all(|c| c.source == "unreported"));
+
+        // 5. Mixed reported + unknown: reported wins; also the
+        // short status sentence agrees with the picker.
+        let s = catalog_from_raw_kind(
+            CatalogKind::Image,
+            [
+                ("text-out", Some(false)),
+                ("muse-image-1.0", None),
+                ("img-x", Some(true)),
+            ],
+        );
+        assert_eq!(
+            s.candidates
+                .iter()
+                .map(|c| c.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["img-x"]
+        );
+        assert_eq!(
+            short_catalog_status(CatalogKind::Image, &s),
+            "Listed 3; 1 image models."
+        );
+
+        // --- 3D card (same five shapes, 3D words) ---
+        let s = catalog_from_raw_kind(
+            CatalogKind::Model3d,
+            [
+                ("trellis-3d", Some(true)),
+                ("muse-image-1.0", Some(false)),
+                ("mystery", None),
+            ],
+        );
+        assert_eq!(
+            s.candidates
+                .iter()
+                .map(|c| c.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["trellis-3d"]
+        );
+        let s = catalog_from_raw_kind(
+            CatalogKind::Model3d,
+            [
+                ("muse-ember-1.1", None),
+                ("muse-image-1.0", None),
+                ("mesh-gen-2", None),
+                ("shape-model-x", None),
+            ],
+        );
+        assert!(!s.unfiltered);
+        assert_eq!(
+            s.candidates
+                .iter()
+                .map(|c| c.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mesh-gen-2", "shape-model-x"]
+        );
+        let s = catalog_from_raw_kind(
+            CatalogKind::Model3d,
+            [("chat-a", None), ("muse-image-1.0", None)],
+        );
+        assert!(s.unfiltered);
+        assert_eq!(s.candidates.len(), 2);
+        assert_eq!(
+            short_catalog_status(CatalogKind::Model3d, &s),
+            "2 models listed."
+        );
+
+        // --- Chat card on the Meta-like mixed list (all unknown):
+        // chat models only; the image model is excluded by the
+        // same type words the image card includes it by.
+        let s = catalog_from_raw_kind(
+            CatalogKind::Chat,
+            [
+                ("muse-ember-1.1", None),
+                ("muse-spark-1.3", None),
+                ("muse-image-1.0", None),
+                ("example-embedding-model", None),
+            ],
+        );
+        assert!(s.unfiltered);
+        assert_eq!(
+            s.candidates
+                .iter()
+                .map(|c| c.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["muse-ember-1.1", "muse-spark-1.3"]
+        );
+        assert_eq!(
+            short_catalog_status(CatalogKind::Chat, &s),
+            "Listed 4; 2 look like chat models."
+        );
+    }
+
+    #[test]
+    fn reported_outputs_read_common_spellings() {
+        assert_eq!(
+            reported_image_output(&serde_json::json!({"output_modalities": ["text", "image"]})),
+            Some(true)
+        );
+        assert_eq!(
+            reported_image_output(&serde_json::json!({"outputs": [{"type": "text"}]})),
+            Some(false)
+        );
+        assert_eq!(
+            reported_image_output(&serde_json::json!({"capabilities": {"image_output": true}})),
+            Some(true)
+        );
+        assert_eq!(
+            reported_3d_output(&serde_json::json!({"output_modalities": ["glb"]})),
+            Some(true)
+        );
+        assert_eq!(
+            reported_3d_output(&serde_json::json!({"outputs": ["image"]})),
+            Some(false)
+        );
+        // Input modalities must not count as outputs.
+        assert_eq!(
+            reported_image_output(&serde_json::json!({"input_modalities": ["image"]})),
+            None
+        );
+        assert!(id_says_image_generation("muse-image-1.0"));
+        assert!(id_says_image_generation("someone/flux-pro-1.1"));
+        assert!(!id_says_image_generation("muse-ember-1.1"));
+        assert!(id_says_3d_model("trellis-3d-v2"));
+        assert!(id_says_3d_model("shape-model-x"));
+        assert!(!id_says_3d_model("muse-image-1.0"));
     }
 
     #[test]
