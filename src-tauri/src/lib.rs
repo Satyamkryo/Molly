@@ -338,9 +338,21 @@ fn resolve_chat_provider(
     secrets: &dyn SecretStore,
 ) -> Result<Option<OpenAiCompatibleProvider>, String> {
     let profiles = store.list_profiles().map_err(|e| e.to_string())?;
-    let Some(profile) = profiles.iter().find(|p| {
+    // The profile the user picked in the composer model menu wins;
+    // otherwise the first saved chat connection that names a model.
+    let preferred = store
+        .get_setting("chat_profile_id")
+        .map_err(|e| e.to_string())?;
+    let picked = |p: &ConnectionProfile| {
         p.kind == models::profiles::KIND_CHAT
             && p.model_id.as_deref().is_some_and(|m| !m.trim().is_empty())
+            && preferred.as_deref() == Some(p.id.as_str())
+    };
+    let Some(profile) = profiles.iter().find(|p| picked(p)).or_else(|| {
+        profiles.iter().find(|p| {
+            p.kind == models::profiles::KIND_CHAT
+                && p.model_id.as_deref().is_some_and(|m| !m.trim().is_empty())
+        })
     }) else {
         return Ok(None);
     };
@@ -518,6 +530,243 @@ async fn create_workspace(
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn rename_workspace(
+    state: tauri::State<'_, AppState>,
+    workspace_id: String,
+    title: String,
+) -> Result<Workspace, String> {
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        return Err("Give this chat a name first.".to_string());
+    }
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.rename_workspace(&workspace_id, &title))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+/// Everything the Gallery shows, from the one store: every asset
+/// with its versions and every reference-image card, across all
+/// workspaces.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryDto {
+    pub assets: Vec<AssetWithVersions>,
+    pub image_cards: Vec<ImageCard>,
+}
+
+#[tauri::command]
+async fn list_gallery(state: tauri::State<'_, AppState>) -> Result<GalleryDto, String> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok::<GalleryDto, String>(GalleryDto {
+            assets: store
+                .list_all_assets_with_versions()
+                .map_err(|e| e.to_string())?,
+            image_cards: store.list_all_image_cards().map_err(|e| e.to_string())?,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Jobs recorded for one workspace. The UI shows the still-running
+/// ones as job cards when the workspace is reopened.
+#[tauri::command]
+fn list_jobs(
+    state: tauri::State<'_, AppState>,
+    workspace_id: String,
+) -> Result<Vec<JobDto>, String> {
+    let jobs = state
+        .store
+        .list_jobs_by_workspace(&workspace_id)
+        .map_err(|e| e.to_string())?;
+    Ok(jobs
+        .iter()
+        .map(|job| JobDto {
+            id: job.id.clone(),
+            workspace_id: job.workspace_id.clone(),
+            tool_id: job.tool_id.clone(),
+            status: job.status.clone(),
+            attempt: job.attempt,
+            result_version_id: job.result_version_id.clone(),
+            last_error: job.last_error.clone(),
+        })
+        .collect())
+}
+
+/// The saved colour theme id, if the user picked one in Settings →
+/// Appearance. The UI also caches it locally so the right theme is
+/// applied before the first render; this stored copy is the one
+/// that survives a fresh WebView profile.
+#[tauri::command]
+fn get_theme(state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
+    state.store.get_setting("theme").map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_theme(state: tauri::State<'_, AppState>, theme: String) -> Result<(), String> {
+    const THEMES: [&str; 8] = [
+        "charcoal-teal",
+        "charcoal-orange",
+        "charcoal-violet",
+        "midnight-mint",
+        "plum-apricot",
+        "navy-sky",
+        "espresso-gold",
+        "ivory-orange",
+    ];
+    if !THEMES.contains(&theme.as_str()) {
+        return Err(
+            "That theme isn't one Molly knows. Pick one in Settings → Appearance.".to_string(),
+        );
+    }
+    state
+        .store
+        .set_setting("theme", &theme)
+        .map_err(|e| e.to_string())
+}
+
+/// Chooses the chat model from the composer menu: saves the model
+/// on its profile and remembers that profile as the one to chat
+/// with, so later replies use the choice.
+#[tauri::command]
+fn set_chat_model(
+    state: tauri::State<'_, AppState>,
+    profile_id: String,
+    model_id: String,
+) -> Result<ProfileDto, String> {
+    let model_id = model_id.trim().to_string();
+    if model_id.is_empty() {
+        return Err("Choose a model first.".to_string());
+    }
+    let existing = state
+        .store
+        .get_profile(&profile_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "That connection no longer exists.".to_string())?;
+    if existing.kind != models::profiles::KIND_CHAT {
+        return Err("That connection isn't a chat model.".to_string());
+    }
+    let saved = models::profiles::save_profile(
+        &state.store,
+        state.secrets.as_ref(),
+        &models::profiles::SaveProfileInput {
+            id: Some(existing.id.clone()),
+            label: existing.label.clone(),
+            kind: existing.kind.clone(),
+            base_url: existing.base_url.clone(),
+            model_id: Some(model_id),
+            adapter: Some(existing.adapter.clone()),
+            options_json: Some(existing.options_json.clone()),
+            api_key: None,
+        },
+    )?;
+    state
+        .store
+        .set_setting("chat_profile_id", &saved.id)
+        .map_err(|e| e.to_string())?;
+    Ok(profile_dto(&state, &saved))
+}
+
+/// Imports a picture the user picked (the composer's + button) as
+/// a ready reference-image card in this workspace: the bytes are
+/// stored as a new image version and the card points at it, so the
+/// usual comment/approve flow applies. Accepts either a file path
+/// (the desktop picker) or base64 image data (the browser fallback).
+#[tauri::command]
+async fn import_reference_image(
+    state: tauri::State<'_, AppState>,
+    workspace_id: String,
+    path: Option<String>,
+    data_base64: Option<String>,
+    file_name: Option<String>,
+) -> Result<ImageCard, String> {
+    const MAX_BYTES: usize = 25 * 1024 * 1024;
+    let bytes = if let Some(path) = path.filter(|p| !p.trim().is_empty()) {
+        let read = tauri::async_runtime::spawn_blocking(move || std::fs::read(&path))
+            .await
+            .map_err(|e| e.to_string())?;
+        read.map_err(|e| format!("That picture couldn't be read: {e}"))?
+    } else if let Some(data) = data_base64.filter(|d| !d.trim().is_empty()) {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(data.trim())
+            .map_err(|_| "That picture couldn't be read. Try a PNG or JPEG file.".to_string())?
+    } else {
+        return Err("Choose a picture first.".to_string());
+    };
+    if bytes.len() > MAX_BYTES {
+        return Err("That picture is too large. Choose one under 25 MB.".to_string());
+    }
+    let looks_like_picture = bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xff, 0xd8, 0xff])
+        || bytes.starts_with(b"GIF8")
+        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"));
+    if !looks_like_picture {
+        return Err(
+            "That file doesn't look like a picture. Choose a PNG, JPEG, GIF or WebP file."
+                .to_string(),
+        );
+    }
+    let mime = agents::conversation::sniff_image_mime(&bytes);
+    let store = state.store.clone();
+    let workspace_id = workspace_id.clone();
+    let name = file_name
+        .as_deref()
+        .map(|n| {
+            Path::new(n)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Reference picture".to_string())
+        })
+        .unwrap_or_else(|| "Reference picture".to_string());
+    tauri::async_runtime::spawn_blocking(move || -> Result<ImageCard, String> {
+        let hash = store.store_blob(&bytes).map_err(|e| e.to_string())?;
+        let asset = store
+            .create_asset(&workspace_id, &name)
+            .map_err(|e| e.to_string())?;
+        let now = crate::clock::system_now_ms();
+        let version = store
+            .create_version(store::NewVersion {
+                id: uuid::Uuid::new_v4().to_string(),
+                asset_id: asset.id.clone(),
+                workspace_id: workspace_id.clone(),
+                parent_version_id: None,
+                blob_hash: hash,
+                kind: "image".to_string(),
+                mime: mime.to_string(),
+                tool_id: "import".to_string(),
+                job_id: None,
+                params_json: serde_json::json!({ "imported": true }).to_string(),
+                traits: Default::default(),
+                byte_len: bytes.len() as i64,
+                created_at_ms: now,
+            })
+            .map_err(|e| e.to_string())?;
+        let card = ImageCard {
+            id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: workspace_id.clone(),
+            asset_id: Some(asset.id.clone()),
+            version_id: Some(version.id.clone()),
+            state: "ready".to_string(),
+            stage: "Reference image ready".to_string(),
+            progress_percent: None,
+            prompt: String::new(),
+            error: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        store.upsert_image_card(&card).map_err(|e| e.to_string())?;
+        Ok(card)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1135,7 +1384,7 @@ async fn start_reference_image(
     app: tauri::AppHandle,
     workspace_id: String,
 ) -> Result<ImageCard, String> {
-    let profile = models::profiles::resolve_generation_profile(&state.store, None)?
+    let profile = models::profiles::resolve_image_profile(&state.store)?
         .ok_or_else(|| agents::conversation::MISSING_SERVICE_MESSAGE.to_string())?;
     if profile.adapter == models::profiles::ADAPTER_WORKFLOW {
         return Err(
@@ -1207,7 +1456,7 @@ async fn comment_on_image(
     if card.workspace_id != workspace_id {
         return Err("that picture belongs to a different workspace".to_string());
     }
-    let profile = models::profiles::resolve_generation_profile(&state.store, None)?
+    let profile = models::profiles::resolve_image_profile(&state.store)?
         .ok_or_else(|| agents::conversation::MISSING_SERVICE_MESSAGE.to_string())?;
     if profile.adapter == models::profiles::ADAPTER_WORKFLOW {
         return Err(
@@ -1287,6 +1536,35 @@ fn list_image_cards(
         .store
         .list_image_cards(&workspace_id)
         .map_err(|e| e.to_string())
+}
+
+/// Every image version id of one card's asset, oldest first, so
+/// the UI can label "Version N of M" honestly after a reload.
+#[tauri::command]
+fn list_image_card_versions(
+    state: tauri::State<'_, AppState>,
+    card_id: String,
+) -> Result<Vec<String>, String> {
+    let card = state
+        .store
+        .get_image_card(&card_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "that picture card no longer exists".to_string())?;
+    let Some(asset_id) = card.asset_id else {
+        return Ok(match card.version_id {
+            Some(version_id) => vec![version_id],
+            None => Vec::new(),
+        });
+    };
+    let versions = state
+        .store
+        .list_versions(&asset_id)
+        .map_err(|e| e.to_string())?;
+    Ok(versions
+        .into_iter()
+        .filter(|v| v.kind == "image")
+        .map(|v| v.id)
+        .collect())
 }
 
 #[tauri::command]
@@ -1401,6 +1679,13 @@ pub fn run() {
             spike_measure,
             list_workspaces,
             create_workspace,
+            rename_workspace,
+            list_gallery,
+            list_jobs,
+            get_theme,
+            set_theme,
+            set_chat_model,
+            import_reference_image,
             list_assets,
             run_generate,
             export_asset_version,
@@ -1426,6 +1711,7 @@ pub fn run() {
             approve_image,
             get_image_data,
             list_image_cards,
+            list_image_card_versions,
             list_messages,
             set_llm_token_budget,
             get_llm_token_budget
@@ -1562,5 +1848,237 @@ mod tests {
             "seeded workspace {} asset {} v2 triangles {}",
             workspace.id, asset.id, big.traits.triangle_count
         );
+    }
+
+    /// Manual showcase seed (not a CI test): builds a store at
+    /// `$MOLLY_HOME` holding a chest workspace (messages, brief,
+    /// reference-image card with two versions, a two-version GLB
+    /// asset and one still-pending job), a second robot workspace,
+    /// and saved chat/image/model profiles, so the rebuilt UI can
+    /// be screenshotted against real stored data. The GLB and PNG
+    /// bytes come from `$MOLLY_SEED_GLB` / `$MOLLY_SEED_IMAGE_V1` /
+    /// `$MOLLY_SEED_IMAGE_V2`. Run with `--ignored` and env vars set.
+    #[test]
+    #[ignore = "manual seed: needs MOLLY_HOME, MOLLY_SEED_GLB and seed images"]
+    fn seed_m5b_showcase() {
+        let home = std::env::var("MOLLY_HOME").expect("MOLLY_HOME must be set");
+        let glb_path = std::env::var("MOLLY_SEED_GLB").expect("MOLLY_SEED_GLB must be set");
+        let img_v1 = std::env::var("MOLLY_SEED_IMAGE_V1").expect("MOLLY_SEED_IMAGE_V1 must be set");
+        let img_v2 = std::env::var("MOLLY_SEED_IMAGE_V2").expect("MOLLY_SEED_IMAGE_V2 must be set");
+        let glb_bytes = std::fs::read(&glb_path).expect("read seed GLB");
+        let png1 = std::fs::read(&img_v1).expect("read seed image v1");
+        let png2 = std::fs::read(&img_v2).expect("read seed image v2");
+        let store = Store::open(PathBuf::from(&home)).expect("open seed store");
+        let now = crate::clock::system_now_ms();
+
+        let chest_ws = store.create_workspace("Worn treasure chest").expect("ws");
+        store
+            .insert_message(
+                &chest_ws.id,
+                "user",
+                "Yes, the lid should move independently",
+            )
+            .expect("user message");
+        store
+            .insert_message(
+                &chest_ws.id,
+                "assistant",
+                "Got it. A lid that opens on its own hinge, worn wood, iron bands, \
+                 a brass lock, light enough for a phone. Here is what I will build. \
+                 Tell me if anything is off before I start.",
+            )
+            .expect("assistant message");
+        let brief = agents::brief::Brief {
+            title: "Worn treasure chest".to_string(),
+            intended_use: "Mobile game prop".to_string(),
+            must_haves: vec!["Lid opens on a hinge".to_string()],
+            preferences: vec!["Light enough for a phone".to_string()],
+            style: "Worn wood, iron bands, brass lock".to_string(),
+            materials: vec!["wood".to_string(), "iron".to_string(), "brass".to_string()],
+            polygon_target: None,
+        };
+        agents::brief::save_brief(&store, &chest_ws.id, &brief).expect("save brief");
+
+        // Reference picture card with two image versions.
+        let img_asset = store
+            .create_asset(&chest_ws.id, "Reference picture")
+            .expect("image asset");
+        let make_image = |bytes: &[u8], parent: Option<String>, created: i64| {
+            let hash = store.store_blob(bytes).expect("store image blob");
+            store
+                .create_version(store::NewVersion {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    asset_id: img_asset.id.clone(),
+                    workspace_id: chest_ws.id.clone(),
+                    parent_version_id: parent,
+                    blob_hash: hash,
+                    kind: "image".to_string(),
+                    mime: "image/png".to_string(),
+                    tool_id: "reference_image".to_string(),
+                    job_id: None,
+                    params_json: "{}".to_string(),
+                    traits: Default::default(),
+                    byte_len: bytes.len() as i64,
+                    created_at_ms: created,
+                })
+                .expect("image version")
+        };
+        let iv1 = make_image(&png1, None, now - 3_000);
+        let iv2 = make_image(&png2, Some(iv1.id.clone()), now - 2_000);
+        store
+            .upsert_image_card(&ImageCard {
+                id: uuid::Uuid::new_v4().to_string(),
+                workspace_id: chest_ws.id.clone(),
+                asset_id: Some(img_asset.id.clone()),
+                version_id: Some(iv2.id.clone()),
+                state: "ready".to_string(),
+                stage: "Reference image ready".to_string(),
+                progress_percent: None,
+                prompt: "Worn wooden treasure chest with iron bands".to_string(),
+                error: None,
+                created_at_ms: now - 3_000,
+                updated_at_ms: now - 2_000,
+            })
+            .expect("image card");
+
+        // Two-version GLB asset (stub cube first, chest second).
+        let asset = store
+            .create_asset(&chest_ws.id, "Worn treasure chest")
+            .expect("asset");
+        let make_glb = |bytes: &[u8], parent: Option<String>, created: i64| {
+            let hash = store.store_blob(bytes).expect("store glb blob");
+            store
+                .create_version(store::NewVersion {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    asset_id: asset.id.clone(),
+                    workspace_id: chest_ws.id.clone(),
+                    parent_version_id: parent,
+                    blob_hash: hash,
+                    kind: "glb".to_string(),
+                    mime: "model/gltf-binary".to_string(),
+                    tool_id: "generate".to_string(),
+                    job_id: None,
+                    params_json: "{}".to_string(),
+                    traits: crate::inspector::inspect_glb_bytes(bytes).expect("inspect seed"),
+                    byte_len: bytes.len() as i64,
+                    created_at_ms: created,
+                })
+                .expect("glb version")
+        };
+        let gv1 = make_glb(&tools::stub::build_cube_glb(1.0), None, now - 3_000);
+        let _gv2 = make_glb(&glb_bytes, Some(gv1.id.clone()), now - 2_000);
+
+        // One still-pending job, shown as a running job card.
+        store
+            .insert_job(store::JobRow {
+                id: uuid::Uuid::new_v4().to_string(),
+                workspace_id: chest_ws.id.clone(),
+                tool_id: "generate".to_string(),
+                status: "pending".to_string(),
+                lease_token: None,
+                lease_expires_at: None,
+                input_version_id: None,
+                result_version_id: None,
+                submission_unknown: false,
+                external_job_id: None,
+                attempt: 1,
+                max_attempts: 3,
+                next_retry_at: None,
+                last_error: None,
+                params_json: "{}".to_string(),
+                created_at_ms: now - 1_000,
+                updated_at_ms: now - 1_000,
+            })
+            .expect("pending job");
+
+        // A second workspace with one asset, for the sidebar/Gallery.
+        let robot_ws = store.create_workspace("Homepage robot").expect("robot ws");
+        let robot_asset = store
+            .create_asset(&robot_ws.id, "Homepage robot")
+            .expect("robot asset");
+        let hash = store
+            .store_blob(&tools::stub::build_cube_glb(0.7))
+            .expect("robot blob");
+        store
+            .create_version(store::NewVersion {
+                id: uuid::Uuid::new_v4().to_string(),
+                asset_id: robot_asset.id.clone(),
+                workspace_id: robot_ws.id.clone(),
+                parent_version_id: None,
+                blob_hash: hash,
+                kind: "glb".to_string(),
+                mime: "model/gltf-binary".to_string(),
+                tool_id: "generate".to_string(),
+                job_id: None,
+                params_json: "{}".to_string(),
+                traits: crate::inspector::inspect_glb_bytes(&tools::stub::build_cube_glb(0.7))
+                    .expect("inspect robot"),
+                byte_len: tools::stub::build_cube_glb(0.7).len() as i64,
+                created_at_ms: now - 5_000,
+            })
+            .expect("robot version");
+
+        // Saved profiles for Settings -> Models and the composer menu.
+        let save = |label: &str,
+                    kind: &str,
+                    base_url: &str,
+                    model: Option<&str>,
+                    adapter: &str,
+                    options_json: &str| {
+            store
+                .upsert_profile(ConnectionProfile {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    label: label.to_string(),
+                    kind: kind.to_string(),
+                    base_url: base_url.to_string(),
+                    model_id: model.map(str::to_string),
+                    adapter: adapter.to_string(),
+                    options_json: options_json.to_string(),
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                })
+                .expect("profile")
+        };
+        let chat = save(
+            "Local chat model",
+            "chat",
+            "http://localhost:1234/v1",
+            Some("local-vision-model"),
+            "protocol",
+            "",
+        );
+        store
+            .upsert_catalog_model(CatalogModel {
+                profile_id: chat.id.clone(),
+                model_id: "local-vision-model".to_string(),
+                vision_capable: true,
+                source: "manual".to_string(),
+            })
+            .expect("catalog 1");
+        store
+            .upsert_catalog_model(CatalogModel {
+                profile_id: chat.id.clone(),
+                model_id: "local-vision-mini".to_string(),
+                vision_capable: true,
+                source: "manual".to_string(),
+            })
+            .expect("catalog 2");
+        save(
+            "Picture service",
+            "generation",
+            "http://localhost:8000",
+            Some("picture-model"),
+            "protocol",
+            "{\"role\":\"image\"}",
+        );
+        save(
+            "Model service",
+            "generation",
+            "http://localhost:8000",
+            Some("model-generator"),
+            "protocol",
+            "{\"role\":\"model\"}",
+        );
+        eprintln!("seeded showcase workspace {}", chest_ws.id);
     }
 }

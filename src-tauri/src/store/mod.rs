@@ -249,6 +249,12 @@ enum Request {
         now_ms: i64,
         reply: SyncSender<Result<Workspace>>,
     },
+    RenameWorkspace {
+        id: String,
+        title: String,
+        now_ms: i64,
+        reply: SyncSender<Result<Workspace>>,
+    },
     CreateAsset {
         id: String,
         workspace_id: String,
@@ -467,6 +473,25 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Renames one workspace (sidebar rename). The id and history
+    /// never change; only the title the user sees does.
+    pub fn rename_workspace(&self, id: &str, title: &str) -> Result<Workspace> {
+        let now_ms = system_now_ms();
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            return Err(StoreError::Database(
+                "Give this chat a name first.".to_string(),
+            ));
+        }
+        let id = id.to_string();
+        self.send(move |reply| Request::RenameWorkspace {
+            id,
+            title,
+            now_ms,
+            reply,
+        })
+    }
+
     pub fn get_workspace(&self, id: &str) -> Result<Option<Workspace>> {
         let conn = self.open_read_connection()?;
         conn.query_row(
@@ -541,6 +566,17 @@ impl Store {
         for asset in self.list_assets(workspace_id)? {
             let versions = self.list_versions(&asset.id)?;
             out.push(AssetWithVersions { asset, versions });
+        }
+        Ok(out)
+    }
+
+    /// Every asset with its versions, across all workspaces (the
+    /// Gallery reads everything from here, newest workspace order
+    /// matching `list_workspaces`).
+    pub fn list_all_assets_with_versions(&self) -> Result<Vec<AssetWithVersions>> {
+        let mut out = Vec::new();
+        for workspace in self.list_workspaces()? {
+            out.extend(self.list_assets_with_versions(&workspace.id)?);
         }
         Ok(out)
     }
@@ -689,6 +725,23 @@ impl Store {
              FROM jobs WHERE status = ?1 ORDER BY created_at, id",
         )?;
         let rows = stmt.query_map(params![status], row_to_job)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Every job recorded for one workspace, oldest first. The UI
+    /// uses this to show still-running jobs again when a workspace
+    /// is reopened.
+    pub fn list_jobs_by_workspace(&self, workspace_id: &str) -> Result<Vec<JobRow>> {
+        let conn = self.open_read_connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, workspace_id, tool_id, status, lease_token, \
+             lease_expires_at, input_version_id, result_version_id, \
+             submission_unknown, external_job_id, attempt, max_attempts, \
+             next_retry_at, last_error, params_json, created_at, updated_at \
+             FROM jobs WHERE workspace_id = ?1 ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![workspace_id], row_to_job)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }
@@ -944,6 +997,15 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Every reference-image card across all workspaces (Gallery).
+    pub fn list_all_image_cards(&self) -> Result<Vec<ImageCard>> {
+        let mut out = Vec::new();
+        for workspace in self.list_workspaces()? {
+            out.extend(self.list_image_cards(&workspace.id)?);
+        }
+        Ok(out)
+    }
+
     /// Records that the user approved this exact image version.
     /// Approval is separate from the version itself, so an edit
     /// request can never silently approve the new version.
@@ -1184,6 +1246,37 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                         updated_at_ms: now_ms,
                     })
                     .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
+            Request::RenameWorkspace {
+                id,
+                title,
+                now_ms,
+                reply,
+            } => {
+                let updated = conn.execute(
+                    "UPDATE workspaces SET title = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, title, now_ms],
+                );
+                let result = match updated {
+                    Ok(0) => Err(StoreError::NotFound(format!("workspace {id}"))),
+                    Ok(_) => log_change(&conn, "workspace", &id, "rename", now_ms)
+                        .and_then(|_| {
+                            conn.query_row(
+                                "SELECT created_at FROM workspaces WHERE id = ?1",
+                                params![id],
+                                |row| row.get::<_, i64>(0),
+                            )
+                        })
+                        .map(|created_at_ms| Workspace {
+                            id: id.clone(),
+                            title: title.clone(),
+                            created_at_ms,
+                            updated_at_ms: now_ms,
+                        })
+                        .map_err(StoreError::from),
+                    Err(e) => Err(StoreError::from(e)),
+                };
                 let _ = reply.send(result);
             }
             Request::CreateAsset {
@@ -1628,6 +1721,68 @@ mod tests {
         let reopened = Store::open(root.clone()).expect("reopen store");
         assert_eq!(reopened.schema_version().expect("version"), 4);
         drop(reopened);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_rename_persists_and_jobs_list_by_workspace() {
+        let root = temp_root("rename");
+        let store = Store::open(root.clone()).expect("open store");
+        let workspace = store.create_workspace("Old name").expect("workspace");
+        let renamed = store
+            .rename_workspace(&workspace.id, "  New name  ")
+            .expect("rename");
+        assert_eq!(renamed.title, "New name");
+        assert_eq!(renamed.id, workspace.id);
+        assert_eq!(
+            store
+                .get_workspace(&workspace.id)
+                .expect("get")
+                .expect("row")
+                .title,
+            "New name"
+        );
+        assert!(store.rename_workspace(&workspace.id, "   ").is_err());
+        assert!(store.rename_workspace("missing", "Name").is_err());
+
+        let other = store.create_workspace("Other").expect("other");
+        let mut row = JobRow {
+            id: "job-1".to_string(),
+            workspace_id: workspace.id.clone(),
+            tool_id: "generate".to_string(),
+            status: "pending".to_string(),
+            lease_token: None,
+            lease_expires_at: None,
+            input_version_id: None,
+            result_version_id: None,
+            submission_unknown: false,
+            external_job_id: None,
+            attempt: 1,
+            max_attempts: 3,
+            next_retry_at: None,
+            last_error: None,
+            params_json: "{}".to_string(),
+            created_at_ms: 10,
+            updated_at_ms: 10,
+        };
+        store.insert_job(row.clone()).expect("insert job");
+        row.id = "job-2".to_string();
+        row.workspace_id = other.id.clone();
+        store.insert_job(row).expect("insert other job");
+        let mine = store
+            .list_jobs_by_workspace(&workspace.id)
+            .expect("list jobs");
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].id, "job-1");
+        // Gallery-wide listings span workspaces.
+        assert_eq!(
+            store
+                .list_all_assets_with_versions()
+                .expect("all assets")
+                .len(),
+            0
+        );
+        drop(store);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -167,6 +167,31 @@ describe("version selection", () => {
   });
 });
 
+describe("podium toggle", () => {
+  it("toggles open and closed, and set_open is explicit", () => {
+    let state = podiumReducer(initialPodiumState, { type: "toggle_open" });
+    expect(state.open).toBe(true);
+    expect(podiumShouldRender(state)).toBe(true);
+    state = podiumReducer(state, { type: "toggle_open" });
+    expect(state.open).toBe(false);
+    expect(podiumShouldRender(state)).toBe(false);
+    state = podiumReducer(state, { type: "set_open", open: true });
+    expect(state.open).toBe(true);
+    state = podiumReducer(state, { type: "set_open", open: true });
+    expect(state.open).toBe(true);
+  });
+});
+
+describe("workspace switching", () => {
+  it("reset_running forgets the previous workspace's jobs", () => {
+    let state = podiumReducer(initialPodiumState, { type: "job_started", jobId: "old" });
+    expect(podiumFpsCap(state)).toBe(30);
+    state = podiumReducer(state, { type: "reset_running" });
+    expect(state.runningJobIds).toEqual([]);
+    expect(podiumFpsCap(state)).toBe(0);
+  });
+});
+
 describe("delivery mapping", () => {
   it("ignores image-card events for podium purposes", () => {
     expect(

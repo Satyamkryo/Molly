@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import SettingsHeader from "./SettingsHeader";
+import { getTokenBudget, setTokenBudget } from "../agents/chat";
 
 export interface ProfileDto {
   id: string;
@@ -34,51 +36,472 @@ interface ConnectionTestResult {
   message: string;
 }
 
+interface ExportDirView {
+  path: string;
+  isCustom: boolean;
+}
+
 interface Props {
-  onBack: () => void;
+  onOpenAppearance: () => void;
   onChanged: () => void;
 }
 
-function workflowPathOf(profile: ProfileDto): string {
+type Slot = "chat" | "image" | "model";
+type SlotIds = Record<Slot, string>;
+
+const SLOT_INFO: Record<
+  Slot,
+  { title: string; subtitle: string; urlLabel: string; intro: string }
+> = {
+  chat: {
+    title: "Vision compatible language model",
+    subtitle: "Chat",
+    urlLabel: "Base URL",
+    intro: "Molly chats with this model, and it must be able to see pictures.",
+  },
+  image: {
+    title: "Image generation",
+    subtitle: "Reference pictures",
+    urlLabel: "Base URL",
+    intro: "Makes the reference picture you approve before a model is made.",
+  },
+  model: {
+    title: "3D asset generation",
+    subtitle: "3D models",
+    urlLabel: "Endpoint",
+    intro: "Makes the finished GLB from your confirmed brief.",
+  },
+};
+
+function optionsOf(profile: ProfileDto | null): Record<string, unknown> {
+  if (!profile) return {};
   try {
     const parsed = JSON.parse(profile.optionsJson || "{}") as Record<string, unknown>;
-    return typeof parsed.workflowPath === "string" ? parsed.workflowPath : "";
+    return typeof parsed === "object" && parsed !== null ? parsed : {};
   } catch {
-    return "";
+    return {};
   }
 }
 
-function kindLabel(kind: string): string {
-  return kind === "generation" ? "Generation service" : "Chat model";
+function roleOf(profile: ProfileDto): string | null {
+  const role = optionsOf(profile).role;
+  return typeof role === "string" ? role : null;
 }
 
-export default function ModelsSettings({ onBack, onChanged }: Props) {
+function defaultSlotIds(profiles: ProfileDto[]): SlotIds {
+  const chats = profiles.filter((p) => p.kind === "chat");
+  const generation = profiles.filter((p) => p.kind === "generation");
+  const image =
+    generation.find((p) => ["image", "both"].includes(roleOf(p) ?? "")) ??
+    generation.find((p) => p.adapter !== "workflow") ??
+    generation[0];
+  const model =
+    generation.find((p) => ["model", "both"].includes(roleOf(p) ?? "")) ?? generation[0];
+  return {
+    chat: chats[0]?.id ?? "",
+    image: image?.id ?? "",
+    model: model?.id ?? "",
+  };
+}
+
+interface CardForm {
+  id: string;
+  label: string;
+  baseUrl: string;
+  apiKey: string;
+  modelId: string;
+  connectionType: string;
+  workflowPath: string;
+}
+
+interface SlotCardProps {
+  slot: Slot;
+  profile: ProfileDto | null;
+  candidates: ProfileDto[];
+  selectedId: string;
+  catalog: CatalogModel[];
+  busy: boolean;
+  sharedNote: string | null;
+  statusText: string | null;
+  testOk: boolean | null;
+  nonce: number;
+  onSelectConnection: (id: string) => void;
+  onSave: (slot: Slot, form: CardForm) => void;
+  onTest: (profile: ProfileDto) => void;
+  onDelete: (profile: ProfileDto) => void;
+  onFetchModels: (profile: ProfileDto) => void;
+  onAddManual: (profile: ProfileDto, modelId: string) => void;
+  onCapabilities: (profile: ProfileDto) => void;
+}
+
+function SlotCard(props: SlotCardProps) {
+  const {
+    slot,
+    profile,
+    candidates,
+    selectedId,
+    catalog,
+    busy,
+    sharedNote,
+    statusText,
+    testOk,
+    onSelectConnection,
+    onSave,
+    onTest,
+    onDelete,
+    onFetchModels,
+    onAddManual,
+    onCapabilities,
+  } = props;
+  const info = SLOT_INFO[slot];
+  const options = optionsOf(profile);
+  const [label, setLabel] = useState(profile?.label ?? "");
+  const [baseUrl, setBaseUrl] = useState(profile?.baseUrl ?? "");
+  const [apiKey, setApiKey] = useState("");
+  const [modelId, setModelId] = useState(profile?.modelId ?? "");
+  const [connectionType, setConnectionType] = useState<string>(() => {
+    if (slot === "chat") {
+      return typeof options.connectionType === "string"
+        ? options.connectionType
+        : profile?.baseUrl.includes("localhost") || profile?.baseUrl.includes("127.0.0.1")
+          ? "local"
+          : "openai-compatible";
+    }
+    if (slot === "image") return "protocol";
+    return profile?.adapter === "workflow" ? "workflow" : "protocol";
+  });
+  const [workflowPath, setWorkflowPath] = useState<string>(
+    typeof options.workflowPath === "string" ? options.workflowPath : "",
+  );
+  const [manualModel, setManualModel] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const form = (): CardForm => ({
+    id: profile?.id ?? "",
+    label: label.trim(),
+    baseUrl: baseUrl.trim(),
+    apiKey,
+    modelId: modelId.trim(),
+    connectionType,
+    workflowPath: workflowPath.trim(),
+  });
+
+  const badge = !profile
+    ? { text: "Not connected", tone: "muted" }
+    : testOk === true
+      ? { text: "Connected", tone: "success" }
+      : testOk === false
+        ? { text: "Needs attention", tone: "warning" }
+        : { text: "Saved", tone: "success" };
+
+  const modelOptions = Array.from(
+    new Map(
+      [
+        ...(modelId ? [{ modelId, visionCapable: false }] : []),
+        ...catalog.map((m) => ({ modelId: m.modelId, visionCapable: m.visionCapable })),
+      ].map((m) => [m.modelId, m]),
+    ).values(),
+  );
+
+  return (
+    <section className="model-card" aria-label={info.title}>
+      <div className="model-card-head">
+        <div>
+          <h2 className="model-card-title">{info.title}</h2>
+          <p className="model-card-subtitle">{info.subtitle}</p>
+        </div>
+        <span className={`badge badge-${badge.tone}`}>{badge.text}</span>
+      </div>
+      <p className="model-card-intro">{info.intro}</p>
+      {sharedNote ? <p className="model-card-note">{sharedNote}</p> : null}
+      {candidates.length > 0 || profile ? (
+        <div className="model-field">
+          <label htmlFor={`${slot}-connection`}>Connection</label>
+          <select
+            id={`${slot}-connection`}
+            value={selectedId}
+            onChange={(e) => onSelectConnection(e.target.value)}
+            aria-label={`Connection for ${info.title}`}
+          >
+            <option value="">New connection</option>
+            {candidates.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : null}
+      <div className="model-fields">
+        <div className="model-field">
+          <label htmlFor={`${slot}-provider`}>Provider</label>
+          <input
+            id={`${slot}-provider`}
+            value={label}
+            onChange={(e) => setLabel(e.target.value)}
+            placeholder={slot === "chat" ? "My chat service" : "My service"}
+            aria-label={`${info.title} provider name`}
+          />
+        </div>
+        <div className="model-field">
+          <label htmlFor={`${slot}-connection-type`}>Connection type</label>
+          {slot === "chat" ? (
+            <select
+              id={`${slot}-connection-type`}
+              value={connectionType}
+              onChange={(e) => setConnectionType(e.target.value)}
+              aria-label="Chat connection type"
+            >
+              <option value="openai-compatible">OpenAI-compatible endpoint</option>
+              <option value="local">Local server</option>
+            </select>
+          ) : slot === "image" ? (
+            <select
+              id={`${slot}-connection-type`}
+              value="protocol"
+              aria-label="Image connection type"
+              disabled
+            >
+              <option value="protocol">Molly service protocol</option>
+              <option value="workflow" disabled>
+                Workflow server adapter (makes 3D models, not pictures)
+              </option>
+            </select>
+          ) : (
+            <select
+              id={`${slot}-connection-type`}
+              value={connectionType}
+              onChange={(e) => setConnectionType(e.target.value)}
+              aria-label="3D connection type"
+            >
+              <option value="protocol">Molly service protocol</option>
+              <option value="workflow">Local server (workflow adapter)</option>
+            </select>
+          )}
+        </div>
+        <div className="model-field">
+          <label htmlFor={`${slot}-url`}>{info.urlLabel}</label>
+          <input
+            id={`${slot}-url`}
+            className="mono-input"
+            value={baseUrl}
+            onChange={(e) => setBaseUrl(e.target.value)}
+            placeholder={
+              slot === "chat"
+                ? connectionType === "local"
+                  ? "http://localhost:1234/v1"
+                  : "https://your-endpoint.example/v1"
+                : slot === "image"
+                  ? "http://localhost:8000"
+                  : "Paste the endpoint your service shows after it starts"
+            }
+            aria-label={`${info.title} ${info.urlLabel}`}
+          />
+        </div>
+        <div className="model-field">
+          <label htmlFor={`${slot}-key`}>API key</label>
+          <input
+            id={`${slot}-key`}
+            type="password"
+            autoComplete="off"
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            placeholder={
+              profile?.hasKey
+                ? "Key saved ••• — type only to replace it"
+                : "Saved on this computer only"
+            }
+            aria-label={`${info.title} API key`}
+          />
+        </div>
+        {slot === "chat" ? (
+          <div className="model-field">
+            <label htmlFor={`${slot}-model`}>Model</label>
+            <select
+              id={`${slot}-model`}
+              value={modelId}
+              onChange={(e) => setModelId(e.target.value)}
+              aria-label="Chat model"
+            >
+              <option value="">Choose a model…</option>
+              {modelOptions.map((m) => (
+                <option key={m.modelId} value={m.modelId}>
+                  {m.modelId}
+                  {m.visionCapable ? " (can see pictures)" : ""}
+                </option>
+              ))}
+            </select>
+            <span className="model-field-hint">
+              Only models that accept image input are listed.
+            </span>
+          </div>
+        ) : (
+          <div className="model-field">
+            <label htmlFor={`${slot}-model`}>Model name</label>
+            <input
+              id={`${slot}-model`}
+              className="mono-input"
+              value={modelId}
+              onChange={(e) => setModelId(e.target.value)}
+              placeholder={slot === "image" ? "picture-model" : "model-name"}
+              aria-label={`${info.title} model name`}
+            />
+          </div>
+        )}
+        {slot === "model" && connectionType === "workflow" ? (
+          <div className="model-field">
+            <label htmlFor={`${slot}-workflow`}>Workflow file (optional)</label>
+            <input
+              id={`${slot}-workflow`}
+              value={workflowPath}
+              onChange={(e) => setWorkflowPath(e.target.value)}
+              placeholder="Leave empty for the bundled workflow"
+              aria-label="Workflow file path"
+            />
+          </div>
+        ) : null}
+      </div>
+      {slot === "chat" && profile ? (
+        <div className="model-card-tools">
+          <button
+            type="button"
+            className="btn"
+            disabled={busy}
+            onClick={() => onFetchModels(profile)}
+          >
+            Fetch models
+          </button>
+          <input
+            className="model-manual-input"
+            value={manualModel}
+            onChange={(e) => setManualModel(e.target.value)}
+            placeholder="Add a model by hand"
+            aria-label="Add a model by hand"
+          />
+          <button
+            type="button"
+            className="btn"
+            disabled={busy || !manualModel.trim()}
+            onClick={() => {
+              onAddManual(profile, manualModel.trim());
+              setManualModel("");
+            }}
+          >
+            Add model
+          </button>
+        </div>
+      ) : null}
+      {statusText ? (
+        <p className="model-card-status" role="status">
+          {statusText}
+        </p>
+      ) : null}
+      <div className="model-card-actions">
+        <div className="model-card-actions-left">
+          {slot !== "chat" && profile ? (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => onCapabilities(profile)}
+            >
+              What it takes
+            </button>
+          ) : null}
+          {profile ? (
+            confirmDelete ? (
+              <>
+                <span className="model-card-note">Remove this connection and its key?</span>
+                <button
+                  type="button"
+                  className="btn btn-danger-ghost"
+                  disabled={busy}
+                  onClick={() => {
+                    setConfirmDelete(false);
+                    onDelete(profile);
+                  }}
+                >
+                  Yes, remove it
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => setConfirmDelete(false)}
+                >
+                  Keep it
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setConfirmDelete(true)}
+              >
+                Remove
+              </button>
+            )
+          ) : null}
+        </div>
+        <div className="model-card-actions-right">
+          <button
+            type="button"
+            className="btn"
+            disabled={!profile}
+            title={profile ? undefined : "Save the connection first, then test it"}
+            onClick={() => profile && onTest(profile)}
+          >
+            Test connection
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={busy || !label.trim() || !baseUrl.trim()}
+            onClick={() => onSave(slot, form())}
+          >
+            Save
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/**
+ * Settings → Models: the three connection cards (vision chat model,
+ * image generation, 3D asset generation) over the Milestone 2
+ * backend. The two generation cards share the generation profiles,
+ * told apart by the role saved on the profile; a single saved
+ * service can answer for both cards.
+ */
+export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
   const [profiles, setProfiles] = useState<ProfileDto[]>([]);
   const [catalogs, setCatalogs] = useState<Record<string, CatalogModel[]>>({});
-  const [status, setStatus] = useState(
-    "Save a connection here, and Molly will send inputs only to that address. \
-     There is no hosted fallback.",
-  );
   const [busy, setBusy] = useState(false);
-
-  // Form state. editingId null means a new connection.
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [label, setLabel] = useState("");
-  const [kind, setKind] = useState("chat");
-  const [baseUrl, setBaseUrl] = useState("");
-  const [apiKey, setApiKey] = useState("");
-  const [modelId, setModelId] = useState("");
-  const [adapter, setAdapter] = useState("protocol");
-  const [workflowPath, setWorkflowPath] = useState("");
-
-  const [manualModel, setManualModel] = useState<Record<string, string>>({});
-  const [testMessages, setTestMessages] = useState<Record<string, string>>({});
-  const [capsMessages, setCapsMessages] = useState<Record<string, string>>({});
+  const [loaded, setLoaded] = useState(false);
+  const [selected, setSelected] = useState<SlotIds>({ chat: "", image: "", model: "" });
+  const [nonce, setNonce] = useState(0);
+  const [statusByProfile, setStatusByProfile] = useState<Record<string, string>>({});
+  const [testOk, setTestOk] = useState<Record<string, boolean>>({});
+  const [exportDir, setExportDir] = useState<ExportDirView | null>(null);
+  const [exportDirInput, setExportDirInput] = useState<string | null>(null);
+  const [exportDirStatus, setExportDirStatus] = useState("");
+  const [budgetInput, setBudgetInput] = useState("");
+  const [budgetStatus, setBudgetStatus] = useState("");
 
   const load = useCallback(async () => {
     try {
       const list = await invoke<ProfileDto[]>("list_profiles");
       setProfiles(list);
+      setSelected((prev) => {
+        const next = { ...prev };
+        const defaults = defaultSlotIds(list);
+        (Object.keys(next) as Slot[]).forEach((slot) => {
+          const exists =
+            next[slot] !== "" && list.some((p) => p.id === next[slot]);
+          if (!exists) next[slot] = defaults[slot];
+          if (next[slot] === "" && defaults[slot]) next[slot] = defaults[slot];
+        });
+        return next;
+      });
       const entries = await Promise.all(
         list
           .filter((p) => p.kind === "chat")
@@ -94,83 +517,88 @@ export default function ModelsSettings({ onBack, onChanged }: Props) {
           }),
       );
       setCatalogs(Object.fromEntries(entries));
+      setLoaded(true);
     } catch {
-      setStatus("Open Molly in its app window to manage connections here.");
+      setLoaded(true);
     }
   }, []);
 
   useEffect(() => {
     void load();
+    void invoke<ExportDirView>("get_export_dir")
+      .then((dir) => setExportDir(dir))
+      .catch(() => {});
+    void getTokenBudget()
+      .then((budget) => {
+        if (budget !== null) setBudgetInput(String(budget));
+      })
+      .catch(() => {});
   }, [load]);
 
-  const resetForm = () => {
-    setEditingId(null);
-    setLabel("");
-    setKind("chat");
-    setBaseUrl("");
-    setApiKey("");
-    setModelId("");
-    setAdapter("protocol");
-    setWorkflowPath("");
-  };
+  const setStatus = (profileId: string, text: string) =>
+    setStatusByProfile((prev) => ({ ...prev, [profileId]: text }));
 
-  const startEdit = (profile: ProfileDto) => {
-    setEditingId(profile.id);
-    setLabel(profile.label);
-    setKind(profile.kind);
-    setBaseUrl(profile.baseUrl);
-    setApiKey("");
-    setModelId(profile.modelId ?? "");
-    setAdapter(profile.adapter || "protocol");
-    setWorkflowPath(workflowPathOf(profile));
-    setStatus(
-      "Editing this connection. Changing only the address keeps its key, \
-       model and catalog exactly as they are.",
-    );
-  };
-
-  const save = async () => {
+  const save = async (slot: Slot, form: CardForm) => {
     if (busy) return;
     setBusy(true);
     try {
+      const otherSlot: Slot | null =
+        slot === "image" ? "model" : slot === "model" ? "image" : null;
+      const shared = otherSlot !== null && form.id !== "" && form.id === selected[otherSlot];
+      const options: Record<string, unknown> =
+        slot === "chat"
+          ? { connectionType: form.connectionType }
+          : {
+              role: shared ? "both" : slot,
+              connectionType: slot === "image" ? "protocol" : form.connectionType,
+              ...(slot === "model" &&
+              form.connectionType === "workflow" &&
+              form.workflowPath
+                ? { workflowPath: form.workflowPath }
+                : {}),
+            };
+      const adapter =
+        slot === "model" && form.connectionType === "workflow" ? "workflow" : "protocol";
       const saved = await invoke<ProfileDto>("save_profile", {
         input: {
-          id: editingId,
-          label: label.trim(),
-          kind,
-          baseUrl: baseUrl.trim(),
-          modelId: modelId.trim() ? modelId.trim() : null,
-          adapter: kind === "generation" ? adapter : "protocol",
-          optionsJson:
-            kind === "generation" && adapter === "workflow" && workflowPath.trim()
-              ? JSON.stringify({ workflowPath: workflowPath.trim() })
-              : "",
-          apiKey,
+          id: form.id || null,
+          label: form.label,
+          kind: slot === "chat" ? "chat" : "generation",
+          baseUrl: form.baseUrl,
+          modelId: form.modelId || null,
+          adapter,
+          optionsJson: JSON.stringify(options),
+          apiKey: form.apiKey,
         },
       });
-      setApiKey("");
-      setEditingId(saved.id);
+      setSelected((prev) => ({ ...prev, [slot]: saved.id }));
+      setNonce((n) => n + 1);
       await load();
       onChanged();
-      if (saved.kind === "chat") {
+      setStatus(
+        saved.id,
+        slot === "chat"
+          ? "Saved. Fetch its models, pick one above, then Save again."
+          : "Saved. Use “Test connection” to check that service answers.",
+      );
+      if (slot === "chat") {
         try {
           const models = await invoke<CatalogModel[]>("fetch_model_catalog", {
             profileId: saved.id,
           });
           setCatalogs((prev) => ({ ...prev, [saved.id]: models }));
-          setStatus(
-            models.length > 0
-              ? `Saved. Molly found ${models.length} model(s) that can see pictures — pick one below.`
-              : "Saved. That service listed no picture-capable models Molly can use; you can add one by hand below.",
-          );
-        } catch (error) {
-          setStatus(`Saved, but Molly couldn't list its models: ${String(error)}`);
+          if (models.length > 0) {
+            setStatus(
+              saved.id,
+              `Saved. Molly found ${models.length} model(s) that can see pictures — pick one above, then Save.`,
+            );
+          }
+        } catch {
+          // The save itself succeeded; listing models is best-effort here.
         }
-      } else {
-        setStatus("Saved. Use “Test connection” to check that service answers.");
       }
     } catch (error) {
-      setStatus(String(error));
+      setStatus(selected[slot] || slot, String(error));
     } finally {
       setBusy(false);
     }
@@ -181,30 +609,36 @@ export default function ModelsSettings({ onBack, onChanged }: Props) {
     setBusy(true);
     try {
       await invoke("delete_profile", { profileId: profile.id });
-      if (editingId === profile.id) resetForm();
+      setSelected((prev) => ({
+        chat: prev.chat === profile.id ? "" : prev.chat,
+        image: prev.image === profile.id ? "" : prev.image,
+        model: prev.model === profile.id ? "" : prev.model,
+      }));
+      setNonce((n) => n + 1);
       await load();
       onChanged();
-      setStatus(`Removed “${profile.label}”. Its saved key was removed too.`);
     } catch (error) {
-      setStatus(String(error));
+      setStatus(profile.id, String(error));
     } finally {
       setBusy(false);
     }
   };
 
   const test = async (profile: ProfileDto) => {
-    setTestMessages((prev) => ({ ...prev, [profile.id]: "Checking…" }));
+    setStatus(profile.id, "Checking…");
     try {
       const result = await invoke<ConnectionTestResult>("test_profile", {
         profileId: profile.id,
       });
-      setTestMessages((prev) => ({ ...prev, [profile.id]: result.message }));
+      setTestOk((prev) => ({ ...prev, [profile.id]: result.ok }));
+      setStatus(profile.id, result.message);
     } catch (error) {
-      setTestMessages((prev) => ({ ...prev, [profile.id]: String(error) }));
+      setTestOk((prev) => ({ ...prev, [profile.id]: false }));
+      setStatus(profile.id, String(error));
     }
   };
 
-  const whatItTakes = async (profile: ProfileDto) => {
+  const capabilities = async (profile: ProfileDto) => {
     try {
       const caps = await invoke<ServiceCapabilities>("service_capabilities", {
         profileId: profile.id,
@@ -212,13 +646,14 @@ export default function ModelsSettings({ onBack, onChanged }: Props) {
       const takes: string[] = [];
       if (caps.inputs.includes("text")) takes.push("a written description");
       if (caps.inputs.includes("image")) takes.push("a reference picture");
-      const message =
+      setStatus(
+        profile.id,
         takes.length > 0
           ? `That service takes ${takes.join(" or ")} and returns ${caps.outputs.join(", ") || "files"}.`
-          : "That service doesn't say whether it takes a description or a picture yet.";
-      setCapsMessages((prev) => ({ ...prev, [profile.id]: message }));
+          : "That service doesn't say whether it takes a description or a picture yet.",
+      );
     } catch (error) {
-      setCapsMessages((prev) => ({ ...prev, [profile.id]: String(error) }));
+      setStatus(profile.id, String(error));
     }
   };
 
@@ -229,275 +664,195 @@ export default function ModelsSettings({ onBack, onChanged }: Props) {
       });
       setCatalogs((prev) => ({ ...prev, [profile.id]: models }));
       setStatus(
+        profile.id,
         models.length > 0
-          ? `Found ${models.length} picture-capable model(s) for “${profile.label}”.`
-          : `“${profile.label}” listed no picture-capable models Molly can use. You can add one by hand.`,
+          ? `Found ${models.length} picture-capable model(s). Pick one above, then Save.`
+          : "That service listed no picture-capable models Molly can use. Add one by hand below.",
       );
     } catch (error) {
-      setStatus(String(error));
+      setStatus(profile.id, String(error));
     }
   };
 
-  const addManual = async (profile: ProfileDto) => {
-    const model = (manualModel[profile.id] ?? "").trim();
-    if (!model || busy) return;
+  const addManual = async (profile: ProfileDto, modelId: string) => {
+    if (busy) return;
     setBusy(true);
     try {
-      await invoke("add_manual_model", { profileId: profile.id, modelId: model });
-      setManualModel((prev) => ({ ...prev, [profile.id]: "" }));
+      await invoke("add_manual_model", { profileId: profile.id, modelId });
       const models = await invoke<CatalogModel[]>("list_model_catalog", {
         profileId: profile.id,
       });
       setCatalogs((prev) => ({ ...prev, [profile.id]: models }));
-      setStatus(`Added “${model}” to ${profile.label}'s models.`);
+      setStatus(profile.id, `Added “${modelId}”. Pick it above, then Save.`);
     } catch (error) {
-      setStatus(String(error));
+      setStatus(profile.id, String(error));
     } finally {
       setBusy(false);
     }
   };
 
-  const chooseModel = async (profile: ProfileDto, chosen: string) => {
+  const saveExportDir = async (path: string) => {
     try {
-      await invoke<ProfileDto>("save_profile", {
-        input: {
-          id: profile.id,
-          label: profile.label,
-          kind: profile.kind,
-          baseUrl: profile.baseUrl,
-          modelId: chosen || null,
-          adapter: profile.adapter,
-          optionsJson: profile.optionsJson,
-          apiKey: "",
-        },
-      });
-      await load();
-      onChanged();
-      setStatus(
-        chosen
-          ? `Molly will chat with “${profile.label}” using ${chosen}.`
-          : `No model chosen for “${profile.label}” yet.`,
+      const dir = await invoke<ExportDirView>("set_export_dir", { path });
+      setExportDir(dir);
+      setExportDirInput(null);
+      setExportDirStatus(
+        dir.isCustom
+          ? "Exports will go to the folder you chose."
+          : "Exports will go to your Downloads folder.",
       );
     } catch (error) {
-      setStatus(String(error));
+      setExportDirStatus(String(error));
     }
   };
 
-  const editingProfile = profiles.find((p) => p.id === editingId);
-  const keyPlaceholder = editingProfile?.hasKey
-    ? "Key saved ••• — type only to replace it"
-    : "Paste the key (kept securely on this PC, never in Molly's files)";
+  const saveBudget = async () => {
+    const value = Number.parseInt(budgetInput.trim(), 10);
+    try {
+      await setTokenBudget(Number.isNaN(value) ? 0 : value);
+      setBudgetStatus("Token budget saved.");
+    } catch (error) {
+      setBudgetStatus(String(error));
+    }
+  };
+
+  const profileFor = (slot: Slot): ProfileDto | null => {
+    const id = selected[slot];
+    return profiles.find((p) => p.id === id) ?? null;
+  };
+
+  const candidatesFor = (slot: Slot): ProfileDto[] => {
+    if (slot === "chat") return profiles.filter((p) => p.kind === "chat");
+    if (slot === "image")
+      return profiles.filter((p) => p.kind === "generation" && p.adapter !== "workflow");
+    return profiles.filter((p) => p.kind === "generation");
+  };
+
+  const sharedNote = (slot: Slot): string | null => {
+    if (slot === "chat") return null;
+    const mine = profileFor(slot);
+    const other = profileFor(slot === "image" ? "model" : "image");
+    if (mine && other && mine.id === other.id) {
+      return slot === "image"
+        ? "This same connection also makes 3D models."
+        : "This same connection also makes reference pictures.";
+    }
+    return null;
+  };
+
+  const renderCard = (slot: Slot) => {
+    const profile = profileFor(slot);
+    return (
+      <SlotCard
+        key={`${slot}-${selected[slot] || "new"}-${nonce}`}
+        slot={slot}
+        profile={profile}
+        candidates={candidatesFor(slot)}
+        selectedId={selected[slot]}
+        catalog={profile ? catalogs[profile.id] ?? [] : []}
+        busy={busy}
+        sharedNote={sharedNote(slot)}
+        statusText={profile ? statusByProfile[profile.id] ?? null : statusByProfile[slot] ?? null}
+        testOk={profile ? testOk[profile.id] ?? null : null}
+        nonce={nonce}
+        onSelectConnection={(id) => {
+          setSelected((prev) => ({ ...prev, [slot]: id }));
+          setNonce((n) => n + 1);
+        }}
+        onSave={save}
+        onTest={test}
+        onDelete={remove}
+        onFetchModels={fetchModels}
+        onAddManual={addManual}
+        onCapabilities={capabilities}
+      />
+    );
+  };
 
   return (
-    <div className="settings" aria-label="Settings, Models">
-      <div className="row">
-        <h2 className="settings-title">Settings → Models</h2>
-        <button type="button" onClick={onBack}>
-          Back to chat
-        </button>
+    <div className="settings-screen" aria-label="Settings, Models">
+      <div className="settings-head">
+        <h1 className="screen-title">Models</h1>
+        <SettingsHeader
+          active="models"
+          onModels={() => {}}
+          onAppearance={onOpenAppearance}
+        />
       </div>
-      <p className="subtitle">
-        Connect the chat model and the service that makes your models. Molly sends
-        inputs only to the addresses saved here — there is no hosted fallback.
+      <p className="settings-intro">
+        Molly sends inputs only to the addresses saved here — there is no hosted fallback.
+        Anything you type in chat is kept while you set these up.
       </p>
-
-      <div className="field">
-        <label htmlFor="profile-label">Name</label>
-        <input
-          id="profile-label"
-          value={label}
-          onChange={(e) => setLabel(e.target.value)}
-          placeholder="My chat service"
-          aria-label="Connection name"
-        />
-        <label htmlFor="profile-kind">Kind</label>
-        <select
-          id="profile-kind"
-          value={kind}
-          onChange={(e) => setKind(e.target.value)}
-          aria-label="Connection kind"
-        >
-          <option value="chat">Chat model</option>
-          <option value="generation">Generation service</option>
-        </select>
-        <label htmlFor="profile-url">Service address</label>
-        <input
-          id="profile-url"
-          value={baseUrl}
-          onChange={(e) => setBaseUrl(e.target.value)}
-          placeholder={
-            kind === "chat" ? "http://localhost:1234/v1" : "http://localhost:8000"
-          }
-          aria-label="Service address"
-        />
-        {kind === "generation" ? (
-          <>
-            <label htmlFor="profile-adapter">How Molly talks to it</label>
-            <select
-              id="profile-adapter"
-              value={adapter}
-              onChange={(e) => setAdapter(e.target.value)}
-              aria-label="Generation adapter"
-            >
-              <option value="protocol">Direct service (Molly protocol)</option>
-              <option value="workflow">Workflow-server adapter</option>
-            </select>
-          </>
-        ) : null}
-        {kind === "generation" && adapter === "workflow" ? (
-          <>
-            <label htmlFor="profile-workflow">Workflow file (optional)</label>
-            <input
-              id="profile-workflow"
-              value={workflowPath}
-              onChange={(e) => setWorkflowPath(e.target.value)}
-              placeholder="Leave empty for the bundled example workflow"
-              aria-label="Workflow file path"
-            />
-          </>
-        ) : null}
-        <label htmlFor="profile-key">API key</label>
-        <input
-          id="profile-key"
-          type="password"
-          autoComplete="off"
-          value={apiKey}
-          onChange={(e) => setApiKey(e.target.value)}
-          placeholder={keyPlaceholder}
-          aria-label="API key"
-        />
-        {kind === "chat" ? (
-          <>
-            <label htmlFor="profile-model">Model name</label>
-            <input
-              id="profile-model"
-              value={modelId}
-              onChange={(e) => setModelId(e.target.value)}
-              placeholder="Pick from the list below after saving, or type it here"
-              aria-label="Model name"
-            />
-          </>
-        ) : null}
-        <div className="row">
-          <button
-            type="button"
-            className="primary"
-            onClick={() => void save()}
-            disabled={busy || !label.trim() || !baseUrl.trim()}
-          >
-            {editingId ? "Save changes" : "Save connection"}
-          </button>
-          {editingId ? (
-            <button type="button" onClick={resetForm} disabled={busy}>
-              New connection
-            </button>
-          ) : null}
-        </div>
-      </div>
-
-      <div className="profile-list" aria-label="Saved connections">
-        {profiles.length === 0 ? (
-          <p className="subtitle">
-            Nothing connected yet. Add your chat model above, then a generation
-            service when you have one running.
-          </p>
-        ) : null}
-        {profiles.map((profile) => (
-          <div key={profile.id} className="profile-card">
-            <div className="asset-name">{profile.label}</div>
-            <p className="subtitle">{kindLabel(profile.kind)}</p>
-            <p className="subtitle">
-              {profile.kind === "chat" ? "Chat inputs go to" : "Generation inputs go to"}{" "}
-              {profile.baseUrl}
-            </p>
-            <p className="subtitle">
-              {profile.hasKey ? "Key saved •••" : "No key saved"}
-              {profile.modelId ? ` · ${profile.modelId}` : ""}
-            </p>
-            {testMessages[profile.id] ? (
-              <p className="subtitle">{testMessages[profile.id]}</p>
-            ) : null}
-            {capsMessages[profile.id] ? (
-              <p className="subtitle">{capsMessages[profile.id]}</p>
-            ) : null}
-            <div className="row">
-              <button type="button" onClick={() => void test(profile)}>
-                Test connection
-              </button>
-              <button type="button" onClick={() => startEdit(profile)}>
-                Edit / replace address
-              </button>
+      {loaded ? (
+        <>
+          {renderCard("chat")}
+          {renderCard("image")}
+          {renderCard("model")}
+          <section className="model-card" aria-label="Export folder">
+            <div className="model-card-head">
+              <div>
+                <h2 className="model-card-title">Export folder</h2>
+                <p className="model-card-subtitle">Where Export GLB saves your models</p>
+              </div>
+            </div>
+            <div className="model-card-tools">
+              <input
+                className="model-manual-input mono-input"
+                value={exportDirInput ?? exportDir?.path ?? ""}
+                onChange={(e) => setExportDirInput(e.target.value)}
+                placeholder="Downloads (system folder)"
+                aria-label="Export folder"
+              />
               <button
                 type="button"
-                onClick={() => void remove(profile)}
-                disabled={busy}
+                className="btn btn-primary"
+                onClick={() => void saveExportDir(exportDirInput ?? exportDir?.path ?? "")}
               >
-                Delete
+                Save folder
+              </button>
+              {exportDir?.isCustom ? (
+                <button type="button" className="btn" onClick={() => void saveExportDir("")}>
+                  Use Downloads folder
+                </button>
+              ) : null}
+            </div>
+            <p className="model-card-note">
+              {exportDirStatus ||
+                (exportDir
+                  ? exportDir.isCustom
+                    ? "Exports go to the folder above."
+                    : "Exports go to your Downloads folder."
+                  : "Exports go to your Downloads folder unless you change it here.")}
+            </p>
+          </section>
+          <section className="model-card" aria-label="Token budget">
+            <div className="model-card-head">
+              <div>
+                <h2 className="model-card-title">Token budget</h2>
+                <p className="model-card-subtitle">Per conversation · 0 means no limit</p>
+              </div>
+            </div>
+            <div className="model-card-tools">
+              <input
+                className="model-manual-input mono-input"
+                value={budgetInput}
+                onChange={(e) => setBudgetInput(e.target.value)}
+                inputMode="numeric"
+                placeholder="No limit"
+                aria-label="Token budget for this conversation"
+              />
+              <button type="button" className="btn" onClick={() => void saveBudget()}>
+                Save budget
               </button>
             </div>
-            {profile.kind === "chat" ? (
-              <div className="field">
-                <div className="row">
-                  <button
-                    type="button"
-                    onClick={() => void fetchModels(profile)}
-                    disabled={busy}
-                  >
-                    Fetch models
-                  </button>
-                  {(catalogs[profile.id] ?? []).length > 0 ? (
-                    <select
-                      value={profile.modelId ?? ""}
-                      onChange={(e) => void chooseModel(profile, e.target.value)}
-                      aria-label={`Choose a model for ${profile.label}`}
-                    >
-                      <option value="">Choose a model…</option>
-                      {(catalogs[profile.id] ?? []).map((model) => (
-                        <option key={model.modelId} value={model.modelId}>
-                          {model.modelId}
-                        </option>
-                      ))}
-                    </select>
-                  ) : null}
-                </div>
-                <div className="row">
-                  <input
-                    value={manualModel[profile.id] ?? ""}
-                    onChange={(e) =>
-                      setManualModel((prev) => ({ ...prev, [profile.id]: e.target.value }))
-                    }
-                    placeholder="Add a model by hand"
-                    aria-label={`Add a model to ${profile.label} by hand`}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void addManual(profile)}
-                    disabled={busy || !(manualModel[profile.id] ?? "").trim()}
-                  >
-                    Add model
-                  </button>
-                </div>
-                {(catalogs[profile.id] ?? []).length > 0 ? (
-                  <p className="subtitle">
-                    Picture-capable models Molly can use:{" "}
-                    {(catalogs[profile.id] ?? []).map((m) => m.modelId).join(", ")}
-                  </p>
-                ) : null}
-              </div>
-            ) : (
-              <div className="row">
-                <button type="button" onClick={() => void whatItTakes(profile)}>
-                  What it takes
-                </button>
-              </div>
-            )}
-          </div>
-        ))}
-      </div>
-
-      <p className="statusline" role="status">
-        {status}
-      </p>
+            <p className="model-card-note">
+              {budgetStatus || "Molly stops and explains before going over this."}
+            </p>
+          </section>
+        </>
+      ) : (
+        <p className="screen-muted">Loading your connections…</p>
+      )}
     </div>
   );
 }

@@ -3,6 +3,7 @@ import type { Brief } from "./reducer";
 
 interface Props {
   brief: Brief;
+  confirmed: boolean;
   onSave: (brief: Brief) => void;
   onConfirm: (brief: Brief) => void;
   onReference: (brief: Brief) => void;
@@ -23,12 +24,13 @@ function splitCommas(text: string): string[] {
 }
 
 /**
- * The short brief the user checks before any generation. Editing
- * here saves the persisted brief (validated in the core); "Make it"
- * is the explicit confirmation action — conversation alone never
- * starts a job.
+ * The short brief shown before any generation. Summary first
+ * (For / Must have / Look / Preference, as designed), with Edit
+ * opening the same fields the core validates. "Make it" is the
+ * explicit confirmation action: ordinary chat never starts a job.
  */
-export default function BriefCard({ brief, onSave, onConfirm, onReference }: Props) {
+export default function BriefCard({ brief, confirmed, onSave, onConfirm, onReference }: Props) {
+  const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(brief.title);
   const [intendedUse, setIntendedUse] = useState(brief.intendedUse);
   const [style, setStyle] = useState(brief.style);
@@ -49,14 +51,65 @@ export default function BriefCard({ brief, onSave, onConfirm, onReference }: Pro
     polygonTarget: polygon.trim() ? Number(polygon) : null,
   });
 
+  if (!editing) {
+    const styleText = brief.style.trim();
+    const extraMaterials = brief.materials.filter(
+      (m) => !styleText.toLowerCase().includes(m.trim().toLowerCase()),
+    );
+    const look = [styleText, extraMaterials.join(", ")]
+      .filter(Boolean)
+      .join(" · ");
+    const rows: { label: string; value: string }[] = [];
+    if (brief.intendedUse.trim()) rows.push({ label: "For", value: brief.intendedUse });
+    if (brief.mustHaves.length > 0)
+      rows.push({ label: "Must have", value: brief.mustHaves.join(", ") });
+    if (look) rows.push({ label: "Look", value: look });
+    if (brief.preferences.length > 0)
+      rows.push({ label: "Preference", value: brief.preferences.join(", ") });
+    if (brief.polygonTarget !== null)
+      rows.push({ label: "Size", value: `About ${brief.polygonTarget.toLocaleString()} triangles` });
+    return (
+      <div className="brief-card" aria-label="Your brief">
+        <div className="brief-head">
+          <span className="brief-title">Brief</span>
+          {confirmed ? <span className="badge badge-success">Confirmed</span> : null}
+        </div>
+        {rows.length > 0 ? (
+          <div className="brief-grid">
+            {rows.map((row) => (
+              <div key={row.label} className="brief-cell">
+                <span className="brief-cell-label">{row.label} ·</span> {row.value}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="brief-cell">Tell Molly a little more and she will fill this in.</p>
+        )}
+        <div className="brief-actions">
+          <button type="button" className="btn btn-primary" onClick={() => onConfirm(brief)}>
+            Make it
+          </button>
+          <button type="button" className="btn" onClick={() => onReference(brief)}>
+            Create a reference picture first
+          </button>
+          <button type="button" className="btn btn-ghost" onClick={() => setEditing(true)}>
+            Edit brief
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="brief-card" aria-label="Your brief">
-      <span className="who">Your brief — check it before Molly makes anything</span>
-      <label>
+    <div className="brief-card" aria-label="Edit your brief">
+      <div className="brief-head">
+        <span className="brief-title">Your brief — check it before Molly makes anything</span>
+      </div>
+      <label className="brief-field">
         Making
         <input value={title} onChange={(e) => setTitle(e.target.value)} aria-label="Making" />
       </label>
-      <label>
+      <label className="brief-field">
         For
         <input
           value={intendedUse}
@@ -64,7 +117,7 @@ export default function BriefCard({ brief, onSave, onConfirm, onReference }: Pro
           aria-label="Intended use"
         />
       </label>
-      <label>
+      <label className="brief-field">
         Must have (one per line)
         <textarea
           value={mustHaves}
@@ -73,7 +126,7 @@ export default function BriefCard({ brief, onSave, onConfirm, onReference }: Pro
           aria-label="Must haves"
         />
       </label>
-      <label>
+      <label className="brief-field">
         Would like (one per line)
         <textarea
           value={preferences}
@@ -83,11 +136,11 @@ export default function BriefCard({ brief, onSave, onConfirm, onReference }: Pro
         />
       </label>
       <div className="brief-row">
-        <label>
+        <label className="brief-field">
           Style
           <input value={style} onChange={(e) => setStyle(e.target.value)} aria-label="Style" />
         </label>
-        <label>
+        <label className="brief-field">
           Materials (comma separated)
           <input
             value={materials}
@@ -95,7 +148,7 @@ export default function BriefCard({ brief, onSave, onConfirm, onReference }: Pro
             aria-label="Materials"
           />
         </label>
-        <label>
+        <label className="brief-field">
           About how many triangles
           <input
             value={polygon}
@@ -106,14 +159,21 @@ export default function BriefCard({ brief, onSave, onConfirm, onReference }: Pro
         </label>
       </div>
       <div className="brief-actions">
-        <button type="button" onClick={() => onSave(form())}>
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={() => {
+            onSave(form());
+            setEditing(false);
+          }}
+        >
           Save brief
         </button>
-        <button type="button" onClick={() => onReference(form())}>
+        <button type="button" className="btn" onClick={() => onReference(form())}>
           Create a reference picture first
         </button>
-        <button type="button" className="primary" onClick={() => onConfirm(form())}>
-          Make it
+        <button type="button" className="btn btn-ghost" onClick={() => setEditing(false)}>
+          Back
         </button>
       </div>
     </div>

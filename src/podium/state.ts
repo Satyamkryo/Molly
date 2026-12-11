@@ -57,7 +57,10 @@ export type PodiumAction =
       assetId?: string | null;
       opensPodium: boolean;
     }
-  | { type: "failed"; jobId?: string };
+  | { type: "failed"; jobId?: string }
+  /** A different workspace was loaded: its running jobs are
+   * reconstructed from the store, so forget the previous one's. */
+  | { type: "reset_running" };
 
 /** Frame-rate cap for the viewer: 30 while a generation runs. */
 export function podiumFpsCap(state: PodiumState): number {
@@ -140,6 +143,8 @@ export function podiumReducer(
       };
     case "failed":
       return { ...state, runningJobIds: withoutRunning(state, action.jobId) };
+    case "reset_running":
+      return { ...state, runningJobIds: [] };
     default:
       return state;
   }

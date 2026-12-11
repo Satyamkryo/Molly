@@ -28,6 +28,11 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 
 ## Licence notes
 
+- Bundled fonts (Milestone 5b, under `src/assets/fonts/`, loaded by
+  `src/design-system/fonts.css`): Instrument Sans 400/500/600 and
+  JetBrains Mono 400/500/600, both published under the SIL Open
+  Font License 1.1 (OFL), a permissive licence that allows bundling
+  with the app. No remote font loading.
 - `r-efi` is published as `MIT OR Apache-2.0 OR LGPL-2.1-or-later`. This
   project elects the MIT / Apache-2.0 terms only; the LGPL alternative is
   not taken. It arrives transitively through the Rust standard library's

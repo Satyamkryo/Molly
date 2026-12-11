@@ -108,7 +108,14 @@ export type ChatAction =
   | { type: "notice_added"; id: string; text: string; settingsAction?: boolean }
   | {
       type: "cards_loaded";
-      cards: { cardId: string; versionId: string | null; state: ImageCardData["state"]; stage: string; percent: number | null }[];
+      cards: {
+        cardId: string;
+        versionId: string | null;
+        state: ImageCardData["state"];
+        stage: string;
+        percent: number | null;
+        versions?: string[];
+      }[];
     }
   | { type: "history_loaded"; messages: { id: string; role: string; content: string }[] }
   | {
@@ -432,7 +439,14 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
           versionId: c.versionId,
           imageDataUrl: null,
           approvedVersionId: null,
-          versions: c.versionId ? [c.versionId] : [],
+          versions:
+            c.versions && c.versions.length > 0
+              ? c.versionId && !c.versions.includes(c.versionId)
+                ? [...c.versions, c.versionId]
+                : c.versions
+              : c.versionId
+                ? [c.versionId]
+                : [],
           error: null,
         };
         items = upsertCard(items, card, false);

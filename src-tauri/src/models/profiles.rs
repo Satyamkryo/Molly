@@ -173,7 +173,8 @@ pub fn first_profile_of_kind(
 }
 
 /// The generation profile to use: the requested one when given,
-/// otherwise the first saved generation profile.
+/// otherwise the profile saved for making 3D models, otherwise the
+/// first saved generation profile.
 pub fn resolve_generation_profile(
     store: &Store,
     requested_id: Option<&str>,
@@ -189,8 +190,59 @@ pub fn resolve_generation_profile(
             }
             Ok(Some(profile))
         }
-        None => first_profile_of_kind(store, KIND_GENERATION),
+        None => resolve_model_profile(store),
     }
+}
+
+/// Which Settings card a generation profile was saved from, kept in
+/// its free-form options ("image", "model" or "both"). Profiles
+/// saved before the cards existed have no role and answer for both.
+pub fn profile_role(profile: &ConnectionProfile) -> Option<String> {
+    let options: serde_json::Value =
+        serde_json::from_str(&profile.options_json).unwrap_or(serde_json::Value::Null);
+    options
+        .get("role")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// The profile that makes reference pictures: the one saved on the
+/// Image generation card, otherwise the first direct (protocol)
+/// generation service, which is the kind that can make pictures.
+pub fn resolve_image_profile(store: &Store) -> Result<Option<ConnectionProfile>, String> {
+    let profiles = store.list_profiles().map_err(|e| e.to_string())?;
+    let generation: Vec<&ConnectionProfile> = profiles
+        .iter()
+        .filter(|p| p.kind == KIND_GENERATION)
+        .collect();
+    if let Some(found) = generation
+        .iter()
+        .find(|p| matches!(profile_role(p).as_deref(), Some("image") | Some("both")))
+    {
+        return Ok(Some((*found).clone()));
+    }
+    Ok(generation
+        .iter()
+        .find(|p| p.adapter != ADAPTER_WORKFLOW)
+        .or_else(|| generation.first())
+        .map(|p| (*p).clone()))
+}
+
+/// The profile that makes 3D models: the one saved on the 3D asset
+/// generation card, otherwise the first saved generation profile.
+pub fn resolve_model_profile(store: &Store) -> Result<Option<ConnectionProfile>, String> {
+    let profiles = store.list_profiles().map_err(|e| e.to_string())?;
+    let generation: Vec<&ConnectionProfile> = profiles
+        .iter()
+        .filter(|p| p.kind == KIND_GENERATION)
+        .collect();
+    if let Some(found) = generation
+        .iter()
+        .find(|p| matches!(profile_role(p).as_deref(), Some("model") | Some("both")))
+    {
+        return Ok(Some((*found).clone()));
+    }
+    Ok(generation.first().map(|p| (*p).clone()))
 }
 
 #[cfg(test)]
@@ -283,6 +335,72 @@ mod tests {
         );
         assert_eq!(store.list_catalog(&created.id).expect("catalog").len(), 1);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn role_resolution_prefers_the_profile_saved_for_each_card() {
+        let (store, _secrets, root) = setup();
+        let save = |label: &str, adapter: &str, role: &str| {
+            save_profile(
+                &store,
+                &_secrets,
+                &SaveProfileInput {
+                    label: label.to_string(),
+                    kind: KIND_GENERATION.to_string(),
+                    base_url: "http://localhost:8000".to_string(),
+                    adapter: Some(adapter.to_string()),
+                    options_json: Some(format!("{{\"role\":\"{role}\"}}")),
+                    ..Default::default()
+                },
+            )
+            .expect("save")
+        };
+        let image = save("Pictures", ADAPTER_PROTOCOL, "image");
+        let model = save("Models", ADAPTER_WORKFLOW, "model");
+        let _ = model;
+        assert_eq!(
+            resolve_image_profile(&store)
+                .expect("image")
+                .expect("found")
+                .id,
+            image.id
+        );
+        assert_eq!(
+            resolve_model_profile(&store)
+                .expect("model")
+                .expect("found")
+                .id,
+            model.id
+        );
+        // A profile saved before roles existed answers for both.
+        let (store2, secrets2, root2) = setup();
+        let legacy = save_profile(
+            &store2,
+            &secrets2,
+            &SaveProfileInput {
+                label: "Legacy".to_string(),
+                kind: KIND_GENERATION.to_string(),
+                base_url: "http://localhost:9000".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("legacy");
+        assert_eq!(
+            resolve_image_profile(&store2)
+                .expect("image")
+                .expect("found")
+                .id,
+            legacy.id
+        );
+        assert_eq!(
+            resolve_model_profile(&store2)
+                .expect("model")
+                .expect("found")
+                .id,
+            legacy.id
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
     }
 
     #[test]

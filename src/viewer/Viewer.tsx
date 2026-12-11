@@ -285,7 +285,7 @@ export default function Viewer({
       />
       <Controls />
       <FpsMeter onFps={onFps} />
-      <GizmoHelper alignment="bottom-right" margin={[72, 72]}>
+      <GizmoHelper alignment="bottom-right" margin={[72, 150]}>
         <GizmoViewport
           {...(hasAxisColors ? { axisColors } : {})}
           {...(palette.label ? { labelColor: palette.label } : {})}

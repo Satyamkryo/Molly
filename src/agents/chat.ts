@@ -163,6 +163,10 @@ export interface StoredMessage {
   createdAtMs: number;
 }
 
+export async function listImageCardVersions(cardId: string): Promise<string[]> {
+  return invoke<string[]>("list_image_card_versions", { cardId });
+}
+
 export async function listMessages(workspaceId: string): Promise<StoredMessage[]> {
   return invoke<StoredMessage[]>("list_messages", { workspaceId });
 }
@@ -173,6 +177,33 @@ export async function setTokenBudget(budgetTokens: number): Promise<void> {
 
 export async function getTokenBudget(): Promise<number | null> {
   return invoke<number | null>("get_llm_token_budget");
+}
+
+/** Imports a picked picture as a ready reference-image card. */
+export async function importReferenceImage(
+  workspaceId: string,
+  input: { path?: string; dataBase64?: string; fileName?: string },
+): Promise<ImageCardRecord> {
+  return invoke<ImageCardRecord>("import_reference_image", {
+    workspaceId,
+    path: input.path ?? null,
+    dataBase64: input.dataBase64 ?? null,
+    fileName: input.fileName ?? null,
+  });
+}
+
+export interface JobSummary {
+  id: string;
+  workspaceId: string;
+  toolId: string;
+  status: string;
+  attempt: number;
+  resultVersionId: string | null;
+  lastError: string | null;
+}
+
+export async function listJobs(workspaceId: string): Promise<JobSummary[]> {
+  return invoke<JobSummary[]>("list_jobs", { workspaceId });
 }
 
 export type { DeliveryEvent };
