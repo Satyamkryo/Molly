@@ -191,7 +191,7 @@ export const UNREPORTED_SOURCE = "unreported";
 
 /** The plain note shown under a picker the service left unfiltered. */
 export const UNREPORTED_VISION_NOTE =
-  "This service does not report image input modality for its models. Select a model that supports image input.";
+  "This service does not report an image input modality for its models. Select a model that supports image input.";
 
 export function catalogHasUnreported(models: CatalogModel[]): boolean {
   return models.some((m) => m.source === UNREPORTED_SOURCE);
@@ -202,9 +202,9 @@ export function catalogNoteFor(slot: Slot, models: CatalogModel[]): string | nul
   if (!catalogHasUnreported(models)) return null;
   if (slot === "chat") return UNREPORTED_VISION_NOTE;
   if (slot === "image") {
-    return "This service does not report image output modality for its models. Select a model that generates images.";
+    return "This service does not report an image output modality for its models. Select a model that generates images.";
   }
-  return "This service does not report 3D output modality for its models. Select a model that generates 3D models.";
+  return "This service does not report a 3D output modality for its models. Select a model that generates 3D models.";
 }
 
 export interface ModelOption {
