@@ -1764,17 +1764,19 @@ async fn confirm_generation(
     let Some(profile) = profile else {
         return Ok(ConfirmDto {
             outcome: "missingService".to_string(),
-            message: Some(agents::conversation::MISSING_SERVICE_MESSAGE.to_string()),
+            message: Some(agents::conversation::MISSING_3D_SERVICE_MESSAGE.to_string()),
             settings_action: Some(SETTINGS_ACTION.to_string()),
             path: None,
         });
     };
     let (backend, caps) = match generation_backend(&state, &profile).await {
         Ok(pair) => pair,
-        Err(message) => {
+        Err(_message) => {
+            // Connected but not answering: Molly says so in plain
+            // words (the raw error stays out of the conversation).
             return Ok(ConfirmDto {
                 outcome: "missingService".to_string(),
-                message: Some(message),
+                message: Some(agents::conversation::UNREACHABLE_3D_SERVICE_MESSAGE.to_string()),
                 settings_action: Some(SETTINGS_ACTION.to_string()),
                 path: None,
             });
@@ -1862,16 +1864,18 @@ async fn start_reference_image(
     workspace_id: String,
 ) -> Result<ImageCard, String> {
     let profile = models::profiles::resolve_image_profile(&state.store)?
-        .ok_or_else(|| agents::conversation::MISSING_SERVICE_MESSAGE.to_string())?;
+        .ok_or_else(|| agents::conversation::MISSING_IMAGE_SERVICE_MESSAGE.to_string())?;
     if profile.adapter == models::profiles::ADAPTER_WORKFLOW {
         return Err(
-            "That service makes models, not reference pictures. Connect a picture \
-             service in Settings → Models, or describe the model in words instead."
+            "I can chat with you, but that connected service makes 3D models, not \
+             reference pictures. Your brief is saved — connect a picture service in \
+             Settings → Models, or describe the model in words instead."
                 .to_string(),
         );
     }
     let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
-    let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?
+    let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)
+        .map_err(|_| agents::conversation::UNREACHABLE_IMAGE_SERVICE_MESSAGE.to_string())?
         .with_model(profile.model_id.clone());
     let brief_text = agents::brief::load_brief(&state.store, &workspace_id)?
         .map(|b| agents::roles::prompt_from_brief(&b))
@@ -1934,12 +1938,17 @@ async fn comment_on_image(
     if card.workspace_id != workspace_id {
         return Err("that picture belongs to a different workspace".to_string());
     }
-    let profile = models::profiles::resolve_image_profile(&state.store)?
-        .ok_or_else(|| agents::conversation::MISSING_SERVICE_MESSAGE.to_string())?;
+    let profile = models::profiles::resolve_image_profile(&state.store)?.ok_or_else(|| {
+        "I can chat with you, but I don't have a picture service connected yet, \
+             so I can't revise that picture. Connect a picture service in \
+             Settings → Models."
+            .to_string()
+    })?;
     if profile.adapter == models::profiles::ADAPTER_WORKFLOW {
         return Err(
-            "That service can't revise reference pictures. Connect a picture \
-             service in Settings → Models."
+            "I can chat with you, but that connected service makes 3D models, not \
+             reference pictures, so I can't revise that picture with it. Connect a \
+             picture service in Settings → Models."
                 .to_string(),
         );
     }

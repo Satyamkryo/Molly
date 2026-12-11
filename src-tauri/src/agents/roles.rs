@@ -341,9 +341,10 @@ pub fn select_generation_path(
         );
     }
     Err(
-        "That service doesn't say whether it takes a description or a \
-         picture, so Molly can't use it yet. Check the service, or choose \
-         a different one in Settings → Models."
+        "I can chat with you, but that 3D service doesn't say whether it takes \
+         a description or a picture yet, so I can't use it. Your brief is \
+         saved — check the service, or choose a different one in \
+         Settings → Models."
             .to_string(),
     )
 }

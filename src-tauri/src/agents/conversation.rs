@@ -50,12 +50,35 @@ use crate::store::{AssetVersion, ImageCard, NewVersion, Store};
 use crate::tools::stub::ProgressCallback;
 use crate::tools::ToolManifest;
 
-/// Mock-friendly phrase for a missing generation/image service; the
-/// UI turns `SETTINGS_ACTION` into the relevant Settings action and
-/// the brief is always preserved.
-pub const MISSING_SERVICE_MESSAGE: &str = "Molly can't make that yet because no \
-    generation service is connected. Your brief is saved — connect one in \
-    Settings → Models and then press Make it again.";
+/// Molly's own words for a missing 3D service; the UI turns
+/// `SETTINGS_ACTION` into the relevant Settings action and the
+/// brief is always preserved. Chatting itself never needs this
+/// service — only making a model does.
+pub const MISSING_3D_SERVICE_MESSAGE: &str = "I can chat with you, but I don't \
+    have a 3D model connected yet. Your brief is saved — connect a 3D service \
+    in Settings → Models, then press Make it again.";
+
+/// Molly's own words for a missing picture service. A picture is
+/// only required when the chosen 3D workflow needs a reference
+/// image; text-to-3D services never raise this.
+pub const MISSING_IMAGE_SERVICE_MESSAGE: &str = "I can chat with you, but I don't \
+    have a picture service connected yet. Your brief is saved — connect a \
+    picture service in Settings → Models, or tell me to describe the model \
+    in words instead.";
+
+/// The connected 3D service could not be reached just now.
+pub const UNREACHABLE_3D_SERVICE_MESSAGE: &str = "I can chat with you, but I \
+    couldn't reach the 3D service you connected just now. Your brief is \
+    saved — check that service in Settings → Models, then press Make it again.";
+
+/// The connected picture service could not be reached just now.
+pub const UNREACHABLE_IMAGE_SERVICE_MESSAGE: &str = "I can chat with you, but I \
+    couldn't reach the picture service you connected just now. Your brief is \
+    saved — check that service in Settings → Models, then try again.";
+
+/// Backwards-compatible alias: the generic missing-service case is
+/// the 3D one (making a model is what confirmation asks for).
+pub const MISSING_SERVICE_MESSAGE: &str = MISSING_3D_SERVICE_MESSAGE;
 pub const SETTINGS_ACTION: &str = "open_models_settings";
 
 /// Builds the chat provider for one turn: the provider plus the
@@ -1054,7 +1077,7 @@ impl ConversationCore {
         let frozen_brief = brief.frozen();
         let Some(capabilities) = capabilities else {
             return Ok(ConfirmOutcome::MissingService {
-                message: MISSING_SERVICE_MESSAGE.to_string(),
+                message: MISSING_3D_SERVICE_MESSAGE.to_string(),
             });
         };
 
@@ -2134,14 +2157,24 @@ mod tests {
         let client = fast_client(&gen_server.base_url(), 10);
         let caps = client.capabilities().await.expect("caps");
 
-        // Missing service: preserved brief, explicit outcome.
+        // Missing service: preserved brief, explicit outcome in
+        // Molly's own words naming the missing 3D service.
         match harness
             .core
             .prepare_generation(&harness.workspace_id, None, None)
             .await
             .expect("prepare")
         {
-            ConfirmOutcome::MissingService { .. } => {}
+            ConfirmOutcome::MissingService { message } => {
+                assert!(
+                    message.contains(
+                        "I can chat with you, but I don't have a 3D \
+                                      model connected yet"
+                    ),
+                    "message: {message}"
+                );
+                assert!(message.contains("Settings → Models"), "message: {message}");
+            }
             other => panic!("expected missing service, got {other:?}"),
         }
         assert!(load_brief(&harness.store, &harness.workspace_id)
