@@ -305,6 +305,205 @@ pub fn resolve_image_profile(store: &Store) -> Result<Option<ConnectionProfile>,
         .map(|p| (*p).clone()))
 }
 
+/// Plain display kind for one saved connection, as Molly may name
+/// it: chat, reference pictures, 3D models, or both picture kinds.
+pub fn connection_display_kind(profile: &ConnectionProfile) -> &'static str {
+    if profile.kind == KIND_CHAT {
+        return "chat";
+    }
+    match profile_role(profile).as_deref() {
+        Some("image") => "reference pictures",
+        Some("model") => "3D models",
+        _ => "reference pictures and 3D models",
+    }
+}
+
+/// Strips userinfo and any query/fragment from a service address,
+/// keeping only scheme, host (with port) and path. Token-bearing
+/// query parameters and embedded credentials never survive.
+pub fn redacted_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), trimmed),
+    };
+    let authority_path = match rest.find(['?', '#']) {
+        Some(index) => &rest[..index],
+        None => rest,
+    };
+    let (authority, path) = match authority_path.find('/') {
+        Some(index) => (&authority_path[..index], &authority_path[index..]),
+        None => (authority_path, ""),
+    };
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}{host}{path}")
+}
+
+/// The redacted view of the user's connections handed to Molly's
+/// prompts: a deliberately small type with **no secret fields at
+/// all** — no key, no token, no credential-bearing query, no
+/// free-form options. What is not in the type cannot leak through
+/// it. The display name is the user's own label for the profile.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactedConnection {
+    /// The name the user gave this connection.
+    pub name: String,
+    /// Plain kind: "chat", "reference pictures", "3D models", or
+    /// "reference pictures and 3D models".
+    pub kind: String,
+    /// A saved profile exists for this service.
+    pub connected: bool,
+    /// The model the user selected for this connection, if any.
+    pub model: Option<String>,
+    /// Whether a key is saved for it (never the key itself).
+    pub key_saved: bool,
+    /// Scheme/host/path only; credentials and token parameters
+    /// are stripped (see [`redacted_url`]).
+    pub address: Option<String>,
+}
+
+impl RedactedConnection {
+    pub fn from_profile(profile: &ConnectionProfile, has_key: bool) -> Self {
+        RedactedConnection {
+            name: profile.label.clone(),
+            kind: connection_display_kind(profile).to_string(),
+            connected: true,
+            model: profile
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string),
+            key_saved: has_key,
+            address: Some(redacted_url(&profile.base_url)),
+        }
+    }
+
+    /// One plain line for Molly's prompt context. The chat
+    /// connection is named (it is the user's own saved service)
+    /// but its model is deliberately not stated here: Molly must
+    /// never identify which model she herself is. Picture/3D
+    /// chosen models are the user's own selections and may be
+    /// named.
+    pub fn prompt_line(&self) -> String {
+        if self.kind == "chat" {
+            return format!("Chat service '{}' is connected.", self.name);
+        }
+        match &self.model {
+            Some(model) => format!(
+                "{} service '{}' is connected, with chosen model '{}'.",
+                self.kind, self.name, model
+            ),
+            None => format!(
+                "{} service '{}' is connected, with no model chosen yet.",
+                self.kind, self.name
+            ),
+        }
+    }
+}
+
+/// Every saved profile as a redacted connection, in saved order.
+pub fn redacted_connections(store: &Store, secrets: &dyn SecretStore) -> Vec<RedactedConnection> {
+    match store.list_profiles() {
+        Ok(profiles) => profiles
+            .iter()
+            .map(|p| RedactedConnection::from_profile(p, profile_has_key(secrets, &p.id)))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Plain status lines for Molly covering chat, picture and 3D
+/// services — present ones by their user-given names, absent ones
+/// said plainly ("not connected yet"). Safe to hand to a prompt:
+/// built only from [`RedactedConnection`] data.
+pub fn connection_status_lines(connections: &[RedactedConnection]) -> Vec<String> {
+    let find = |slot: &str| {
+        connections.iter().find(|c| match slot {
+            "chat" => c.kind == "chat",
+            "image" => c.kind.contains("reference pictures"),
+            _ => c.kind.contains("3D models"),
+        })
+    };
+    let mut lines = Vec::new();
+    match find("chat") {
+        Some(c) => lines.push(c.prompt_line()),
+        None => lines.push("Chat service: not connected yet.".to_string()),
+    }
+    match find("image") {
+        Some(c) => lines.push(c.prompt_line()),
+        None => lines.push("Reference picture service: not connected yet.".to_string()),
+    }
+    match find("model") {
+        Some(c) => {
+            if c.kind.contains("reference pictures") && lines.len() > 1 {
+                // A combined picture+3D service was already named
+                // on the picture line; name its 3D side too unless
+                // it is the very same entry already listed.
+                let already = lines.iter().any(|l| l.contains(&format!("'{}'", c.name)));
+                if !already {
+                    lines.push(c.prompt_line());
+                }
+            } else {
+                lines.push(c.prompt_line());
+            }
+        }
+        None => lines.push("3D service: not connected yet.".to_string()),
+    }
+    lines
+}
+
+/// Switches the active chat model to `model_id` among the user's
+/// already-fetched catalogs (or a profile's saved model). This is
+/// the only model switch Molly may request; it creates and edits
+/// no secrets and changes no address. Returns the updated profile.
+pub fn switch_chat_model_to(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    model_id: &str,
+) -> Result<ConnectionProfile, String> {
+    let model_id = model_id.trim();
+    if model_id.is_empty() {
+        return Err("No model name was given.".to_string());
+    }
+    let profiles = store.list_profiles().map_err(|e| e.to_string())?;
+    let chats: Vec<&ConnectionProfile> = profiles.iter().filter(|p| p.kind == KIND_CHAT).collect();
+    let target = chats
+        .iter()
+        .find(|p| p.model_id.as_deref() == Some(model_id))
+        .or_else(|| {
+            chats.iter().find(|p| {
+                store
+                    .list_catalog(&p.id)
+                    .map(|catalog| catalog.iter().any(|m| m.model_id == model_id))
+                    .unwrap_or(false)
+            })
+        })
+        .ok_or_else(|| {
+            "That model is not in any connected chat service's fetched list.".to_string()
+        })?;
+    let saved = save_profile(
+        store,
+        secrets,
+        &SaveProfileInput {
+            id: Some(target.id.clone()),
+            label: target.label.clone(),
+            kind: target.kind.clone(),
+            base_url: target.base_url.clone(),
+            model_id: Some(model_id.to_string()),
+            clear_model: false,
+            adapter: Some(target.adapter.clone()),
+            options_json: Some(target.options_json.clone()),
+            api_key: None,
+        },
+    )?;
+    store
+        .set_setting("chat_profile_id", &saved.id)
+        .map_err(|e| e.to_string())?;
+    Ok(saved)
+}
+
 /// The profile that makes 3D models: the one saved on the 3D asset
 /// generation card, otherwise the first saved generation profile.
 pub fn resolve_model_profile(store: &Store) -> Result<Option<ConnectionProfile>, String> {
@@ -584,6 +783,174 @@ mod tests {
         )
         .expect("clear update");
         assert_eq!(cleared.model_id, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redacted_view_has_no_secret_fields_and_strips_url_credentials() {
+        let (store, secrets, root) = setup();
+        let planted = "FAKEPLANTEDSECRET9f8e7d6c";
+        let profile = save_profile(
+            &store,
+            &secrets,
+            &SaveProfileInput {
+                label: "Meta".to_string(),
+                kind: KIND_CHAT.to_string(),
+                base_url: format!(
+                    "https://user:{planted}@api.example.com:8443/v1?token={planted}&x=1"
+                ),
+                model_id: Some("muse-ember-1.1".to_string()),
+                api_key: Some(planted.to_string()),
+                options_json: Some(format!("{{\"note\":\"{planted}\"}}")),
+                ..Default::default()
+            },
+        )
+        .expect("save");
+        let view = redacted_connections(&store, &secrets);
+        assert_eq!(view.len(), 1);
+        let rendered = serde_json::to_string(&view[0]).expect("json");
+        let debug = format!("{:?}", view[0]);
+        assert!(!rendered.contains(planted), "json leaked: {rendered}");
+        assert!(!debug.contains(planted), "debug leaked: {debug}");
+        // Structural: exactly these fields exist, nothing secret-shaped.
+        let object = serde_json::from_str::<serde_json::Value>(&rendered)
+            .expect("value")
+            .as_object()
+            .expect("object")
+            .clone();
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["address", "connected", "keySaved", "kind", "model", "name"]
+        );
+        assert_eq!(
+            view[0].address.as_deref(),
+            Some("https://api.example.com:8443/v1")
+        );
+        assert!(view[0].key_saved);
+        assert_eq!(view[0].name, "Meta");
+        let _ = profile;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redacted_url_cases() {
+        assert_eq!(
+            redacted_url("https://user:pass@host.example/v1?token=abc#x"),
+            "https://host.example/v1"
+        );
+        assert_eq!(
+            redacted_url("http://localhost:1234/v1"),
+            "http://localhost:1234/v1"
+        );
+        assert_eq!(
+            redacted_url("http://localhost:1234/v1?key=abc"),
+            "http://localhost:1234/v1"
+        );
+        assert_eq!(redacted_url("host.example/v1"), "host.example/v1");
+        assert_eq!(redacted_url("  https://h.example  "), "https://h.example");
+    }
+
+    #[test]
+    fn status_lines_name_user_connections_without_the_chat_model() {
+        let chat = RedactedConnection {
+            name: "Meta".to_string(),
+            kind: "chat".to_string(),
+            connected: true,
+            model: Some("muse-ember-1.1".to_string()),
+            key_saved: true,
+            address: Some("https://api.example.com/v1".to_string()),
+        };
+        let lines = connection_status_lines(&[chat]);
+        assert!(
+            lines.iter().any(|l| l.contains("'Meta' is connected")),
+            "{lines:?}"
+        );
+        // The chat model's own name is Molly's identity — never in her lines.
+        assert!(
+            lines.iter().all(|l| !l.contains("muse-ember-1.1")),
+            "chat model leaked into prompt lines: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Reference picture service: not connected")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("3D service: not connected")),
+            "{lines:?}"
+        );
+
+        let model3d = RedactedConnection {
+            name: "DrawBot".to_string(),
+            kind: "3D models".to_string(),
+            connected: true,
+            model: Some("model-3d-x".to_string()),
+            key_saved: false,
+            address: None,
+        };
+        let lines = connection_status_lines(&[model3d]);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("'DrawBot'") && l.contains("model-3d-x")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn switch_chat_model_only_uses_fetched_catalog_and_keeps_the_key() {
+        let (store, secrets, root) = setup();
+        let created = save_profile(
+            &store,
+            &secrets,
+            &SaveProfileInput {
+                label: "Chat".to_string(),
+                kind: KIND_CHAT.to_string(),
+                base_url: "http://localhost:1234/v1".to_string(),
+                model_id: Some("old-model".to_string()),
+                api_key: Some("keep-me".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("create");
+        store
+            .upsert_catalog_model(crate::store::CatalogModel {
+                profile_id: created.id.clone(),
+                model_id: "catalog-model".to_string(),
+                vision_capable: false,
+                source: "unreported".to_string(),
+            })
+            .expect("catalog");
+        // Unknown model: refused, nothing changes.
+        assert!(switch_chat_model_to(&store, &secrets, "never-fetched").is_err());
+        assert_eq!(
+            store
+                .get_profile(&created.id)
+                .expect("get")
+                .expect("row")
+                .model_id
+                .as_deref(),
+            Some("old-model")
+        );
+        // Catalog model: switched, key untouched, active choice set.
+        let switched = switch_chat_model_to(&store, &secrets, "catalog-model").expect("switch");
+        assert_eq!(switched.model_id.as_deref(), Some("catalog-model"));
+        assert_eq!(
+            profile_key(&secrets, &created.id).as_deref(),
+            Some("keep-me")
+        );
+        assert_eq!(
+            store
+                .get_setting("chat_profile_id")
+                .expect("setting")
+                .as_deref(),
+            Some(created.id.as_str())
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

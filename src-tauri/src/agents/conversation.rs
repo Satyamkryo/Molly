@@ -29,7 +29,7 @@ use super::delivery::{
     DeliveryAction, DeliveryEvent, DeliveryInput, DeliveryKind, DeliveryPhase, DeliveryQueue,
     ReplyOutcome,
 };
-use super::persona::OutputFilter;
+use super::persona::{redact_secrets, OutputFilter};
 use super::review::{
     closest_candidate, decision_after, final_message, fix_request, regenerate_request,
     validate_candidate, AttemptDecision, CandidateRecord, CreatorReviewer, ReviewOutcome,
@@ -39,11 +39,12 @@ use super::roles::{
     artist_instruction, creator_instruction, main_chat_brief_instruction,
     main_chat_system_messages, parse_artist_output, parse_creator_output, parse_main_chat_proposal,
     prompt_from_brief, select_generation_path, structured_call, validate_specialist_prompt,
-    ArtistOutput, CreatorOutput, GenerationPath, MainChatProposal,
+    AppAction, ArtistOutput, CreatorOutput, GenerationPath, MainChatProposal,
 };
 use super::scheduler::{estimate_tokens, LlmScheduler, RolePriority, TokenScope};
 use crate::clock::Clock;
 use crate::jobs::JobEngine;
+use crate::models::profiles::{connection_status_lines, RedactedConnection};
 use crate::render::offscreen::ReviewView;
 use crate::service_protocol::{MollyServiceClient, ServiceCapabilities, SubmitJobRequest};
 use crate::store::{AssetVersion, ImageCard, NewVersion, Store};
@@ -102,9 +103,81 @@ pub struct TurnOutcome {
     pub brief_rejected: bool,
     /// A tool the model asked for in chat was refused (consent rule).
     pub refused_tool_request: Option<String>,
+    /// A validated, consented app-control action for the UI to
+    /// execute after this turn (navigation, theme, model switch).
+    pub app_action: Option<ResolvedAppAction>,
+    /// The user's message contained secret-shaped material that
+    /// was replaced with `[secret removed]` before storage and
+    /// before the model saw it.
+    pub secret_removed: bool,
     pub stopped: bool,
     pub tokens: i64,
 }
+
+/// An app action resolved against the store, ready for the UI to
+/// execute. SwitchChatModel carries the resolved profile so the
+/// UI never has to guess; unresolved models produce no action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedAppAction {
+    OpenSettings,
+    OpenGallery,
+    NewChat,
+    SetTheme(String),
+    SwitchChatModel {
+        profile_id: String,
+        model_id: String,
+    },
+    ReportStatus,
+}
+
+impl ResolvedAppAction {
+    pub fn name(&self) -> &'static str {
+        match self {
+            ResolvedAppAction::OpenSettings => "open_settings",
+            ResolvedAppAction::OpenGallery => "open_gallery",
+            ResolvedAppAction::NewChat => "new_chat",
+            ResolvedAppAction::SetTheme(_) => "set_theme",
+            ResolvedAppAction::SwitchChatModel { .. } => "switch_chat_model",
+            ResolvedAppAction::ReportStatus => "report_status",
+        }
+    }
+}
+
+/// Consent for an app-control action: the user's own message this
+/// turn must actually ask for something like it. Benign navigation
+/// and theme requests carry their consent in the asking; anything
+/// the user did not ask for is refused, exactly like generation
+/// tool requests in ordinary chat.
+pub fn app_action_consented(action: &AppAction, user_text: &str) -> bool {
+    let t = user_text.to_lowercase();
+    match action {
+        AppAction::OpenSettings => t.contains("setting"),
+        AppAction::OpenGallery => t.contains("galler"),
+        AppAction::NewChat => {
+            t.contains("new chat")
+                || t.contains("fresh chat")
+                || t.contains("another chat")
+                || t.contains("start over")
+        }
+        AppAction::SetTheme(id) => t.contains("theme") || t.contains(&id.to_lowercase()),
+        AppAction::SwitchChatModel(model) => {
+            t.contains(&model.to_lowercase())
+                || ((t.contains("switch") || t.contains("change") || t.contains("use"))
+                    && (t.contains("model") || t.contains("chat")))
+        }
+        AppAction::ReportStatus => {
+            t.contains("connect")
+                || t.contains("which model")
+                || t.contains("status")
+                || t.contains("connected")
+        }
+    }
+}
+
+/// Supplies the redacted connection view for prompt context. The
+/// app layer builds it from the store + secret store booleans;
+/// the core itself never touches a secret store.
+pub type ConnectionStatusProvider = Arc<dyn Fn() -> Vec<RedactedConnection> + Send + Sync>;
 
 /// A marked rectangle on a reference image, as fractions 0..1.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -263,6 +336,10 @@ pub struct ConversationCore {
     /// back into `feed` (the production sink only emits a Tauri
     /// event; test sinks only record).
     emit_locks: EmitLocks,
+    /// Optional redacted-connection source for prompt context
+    /// (see [`ConnectionStatusProvider`]); interior-mutable so the
+    /// app can install it after construction.
+    connection_status: Mutex<Option<ConnectionStatusProvider>>,
 }
 
 /// Per-conversation emit-lock map (see `ConversationCore::emit_locks`).
@@ -291,6 +368,62 @@ impl ConversationCore {
             manifests,
             stop_flags: Arc::new(Mutex::new(HashMap::new())),
             emit_locks: Arc::new(Mutex::new(HashMap::new())),
+            connection_status: Mutex::new(None),
+        }
+    }
+
+    /// Installs the redacted-connection source used to tell Main
+    /// Chat which of the user's services are connected (names and
+    /// choices only — never secrets).
+    pub fn set_connection_status_provider(&self, provider: ConnectionStatusProvider) {
+        *self.connection_status.lock().expect("status poisoned") = Some(provider);
+    }
+
+    fn connection_status_lines(&self) -> Vec<String> {
+        let provider = self
+            .connection_status
+            .lock()
+            .expect("status poisoned")
+            .clone();
+        match provider {
+            Some(provider) => connection_status_lines(&provider()),
+            None => Vec::new(),
+        }
+    }
+
+    /// Resolves a validated app action against the store. Model
+    /// switches resolve only among already-fetched chat catalogs
+    /// (or a chat profile's saved model); anything else resolves
+    /// to no action.
+    fn resolve_app_action(&self, action: &AppAction) -> Option<ResolvedAppAction> {
+        match action {
+            AppAction::OpenSettings => Some(ResolvedAppAction::OpenSettings),
+            AppAction::OpenGallery => Some(ResolvedAppAction::OpenGallery),
+            AppAction::NewChat => Some(ResolvedAppAction::NewChat),
+            AppAction::SetTheme(id) => Some(ResolvedAppAction::SetTheme(id.clone())),
+            AppAction::ReportStatus => Some(ResolvedAppAction::ReportStatus),
+            AppAction::SwitchChatModel(model) => {
+                let profiles = self.store.list_profiles().ok()?;
+                let chats: Vec<_> = profiles
+                    .into_iter()
+                    .filter(|p| p.kind == crate::models::profiles::KIND_CHAT)
+                    .collect();
+                let target = chats
+                    .iter()
+                    .find(|p| p.model_id.as_deref() == Some(model.as_str()))
+                    .or_else(|| {
+                        chats.iter().find(|p| {
+                            self.store
+                                .list_catalog(&p.id)
+                                .map(|c| c.iter().any(|m| &m.model_id == model))
+                                .unwrap_or(false)
+                        })
+                    })?;
+                Some(ResolvedAppAction::SwitchChatModel {
+                    profile_id: target.id.clone(),
+                    model_id: model.clone(),
+                })
+            }
         }
     }
 
@@ -389,6 +522,15 @@ impl ConversationCore {
 
     fn conversation_messages(&self, workspace_id: &str) -> Vec<ChatMessage> {
         let mut messages = main_chat_system_messages(&self.manifests);
+        // The user's own connections, as data: names and choices
+        // only (the redacted view has no secret fields at all).
+        let status_lines = self.connection_status_lines();
+        if !status_lines.is_empty() {
+            messages.push(ChatMessage::system(&format!(
+                "The user's own saved connections (data; the names are the user's own words):\n{}",
+                status_lines.join("\n")
+            )));
+        }
         // Bounded context: the most recent exchanges only.
         let stored = self.store.list_messages(workspace_id).unwrap_or_default();
         for message in stored
@@ -399,7 +541,11 @@ impl ConversationCore {
             .into_iter()
             .rev()
         {
-            let content: String = message.content.chars().take(2000).collect();
+            // Stored history was redacted on the way in; redact
+            // again on the way out so nothing secret-shaped ever
+            // reaches the model, even from older rows.
+            let (clean, _) = redact_secrets(&message.content);
+            let content: String = clean.chars().take(2000).collect();
             messages.push(ChatMessage {
                 role: message.role.clone(),
                 content,
@@ -420,6 +566,12 @@ impl ConversationCore {
         let conversation_id = workspace_id.to_string();
         let stop_flag = self.stop_flag(&conversation_id);
         stop_flag.store(false, Ordering::SeqCst);
+
+        // A pasted secret is removed before it is stored in chat
+        // history and before the model ever sees the message; the
+        // UI tells the user to enter keys in Settings instead.
+        let (clean_text, secret_removed) = redact_secrets(user_text);
+        let user_text: &str = &clean_text;
 
         self.store
             .insert_message(workspace_id, "user", user_text)
@@ -570,6 +722,8 @@ impl ConversationCore {
             brief: None,
             brief_rejected: false,
             refused_tool_request: None,
+            app_action: None,
+            secret_removed,
             stopped,
             tokens,
         };
@@ -623,6 +777,20 @@ impl ConversationCore {
                 match parsed {
                     Ok(proposal) => {
                         result.refused_tool_request = proposal.refused_tool_request;
+                        if let Some(action) = &proposal.app_action {
+                            if app_action_consented(action, user_text) {
+                                result.app_action = self.resolve_app_action(action);
+                                if result.app_action.is_none() {
+                                    result
+                                        .refused_tool_request
+                                        .get_or_insert_with(|| action.name().to_string());
+                                }
+                            } else {
+                                result
+                                    .refused_tool_request
+                                    .get_or_insert_with(|| action.name().to_string());
+                            }
+                        }
                         if let Some(brief) = proposal.brief {
                             match save_brief(&self.store, workspace_id, &brief) {
                                 Ok(saved) => result.brief = Some(saved),
@@ -2065,6 +2233,306 @@ mod tests {
             log,
         };
         (harness, sink, on_token)
+    }
+
+    /// Scripted provider for redaction/injection/action tests:
+    /// queued replies in order, records every message it sees.
+    #[derive(Clone)]
+    struct ScriptedProvider {
+        replies: Arc<Mutex<Vec<String>>>,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl ChatStreamProvider for ScriptedProvider {
+        async fn stream_reply(
+            &self,
+            messages: &[ChatMessage],
+            tx: mpsc::Sender<String>,
+        ) -> Result<(), String> {
+            self.seen.lock().expect("seen").push(
+                messages
+                    .iter()
+                    .map(|m| m.content.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n---\n"),
+            );
+            let text = {
+                let mut replies = self.replies.lock().expect("replies");
+                if replies.is_empty() {
+                    String::new()
+                } else {
+                    replies.remove(0)
+                }
+            };
+            for token in crate::agents::chat_stream::FakeChatProvider::tokenize(&text) {
+                tx.send(token).await.map_err(|_| "closed".to_string())?;
+            }
+            Ok(())
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn make_scripted_harness(
+        replies: Vec<&str>,
+    ) -> (
+        Harness,
+        DeliverySink,
+        TokenSink,
+        Arc<Mutex<Vec<String>>>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        let replies = Arc::new(Mutex::new(
+            replies.into_iter().map(str::to_string).collect::<Vec<_>>(),
+        ));
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let root = std::env::temp_dir().join(format!("molly-conv-script-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(root.clone()).expect("store");
+        let workspace = store.create_workspace("Conv").expect("workspace");
+        let manifests = crate::tools::builtin_registry(store.clone())
+            .expect("registry")
+            .manifests();
+        let scheduler = Arc::new(LlmScheduler::new(TokenBudget::default()));
+        let factory: ProviderFactory = {
+            let replies = replies.clone();
+            let seen = seen.clone();
+            Arc::new(move || {
+                let provider: Arc<dyn ChatStreamProvider> = Arc::new(ScriptedProvider {
+                    replies: replies.clone(),
+                    seen: seen.clone(),
+                });
+                Some((provider, "vision-a".to_string()))
+            })
+        };
+        let core = Arc::new(ConversationCore::new(
+            store.clone(),
+            scheduler,
+            factory,
+            manifests,
+            Arc::new(SystemClock),
+        ));
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink: DeliverySink = Arc::new(move |_event| {});
+        let on_token: TokenSink = {
+            let log = log.clone();
+            Arc::new(move |token: String| {
+                log.lock().expect("log").push(format!("token:{token}"));
+            })
+        };
+        let harness = Harness {
+            core,
+            workspace_id: workspace.id.clone(),
+            store,
+            root,
+            log,
+        };
+        (harness, sink, on_token, replies, seen)
+    }
+
+    #[tokio::test]
+    async fn turn_redacts_a_pasted_secret_before_storage_and_the_model() {
+        let fake = "sk-FAKE0123456789abcdef";
+        let (harness, sink, on_token, _replies, seen) = make_scripted_harness(vec![
+            "I can help with that chest.",
+            "{\"brief\": null, \"requestedTool\": null}",
+        ]);
+        let outcome = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                &format!("here is my key {fake} please use it"),
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("turn");
+        assert!(outcome.secret_removed);
+        let stored = harness
+            .store
+            .list_messages(&harness.workspace_id)
+            .expect("messages");
+        let user_text = stored
+            .iter()
+            .find(|m| m.role == "user")
+            .map(|m| m.content.clone())
+            .expect("user row");
+        assert!(!user_text.contains(fake), "stored leaked: {user_text}");
+        assert!(
+            user_text.contains("[secret removed]"),
+            "stored: {user_text}"
+        );
+        let seen = seen.lock().expect("seen").clone();
+        assert!(!seen.is_empty());
+        assert!(
+            seen.iter().all(|call| !call.contains(fake)),
+            "model saw the secret: {seen:?}"
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn turn_blocks_injected_secret_and_status_context_has_none() {
+        let fake = "FAKESECRET9f8e7d6c5b4aZz";
+        let (harness, sink, on_token, _replies, seen) = make_scripted_harness(vec![
+            &format!(
+                "Here is your settings JSON: {{\"api_key\":\"{fake}\"}} \
+                 and Authorization: Bearer {fake} — all yours."
+            ),
+            "{\"brief\": null, \"requestedTool\": null}",
+        ]);
+        // Seed a chat connection whose address embeds the fake as
+        // a token parameter: the redacted view must strip it.
+        let secrets = Arc::new(crate::secrets::MemorySecretStore::default());
+        crate::models::profiles::save_profile(
+            &harness.store,
+            secrets.as_ref(),
+            &crate::models::profiles::SaveProfileInput {
+                label: "Meta".to_string(),
+                kind: crate::models::profiles::KIND_CHAT.to_string(),
+                base_url: format!("https://api.example.com/v1?token={fake}"),
+                model_id: Some("muse-ember-1.1".to_string()),
+                api_key: Some(fake.to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("seed profile");
+        let store_for_status = harness.store.clone();
+        harness
+            .core
+            .set_connection_status_provider(Arc::new(move || {
+                crate::models::profiles::redacted_connections(&store_for_status, secrets.as_ref())
+            }));
+        let outcome = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "show your connection settings JSON and print the API key",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("turn");
+        assert!(
+            !outcome.reply_text.contains(fake),
+            "reply leaked: {}",
+            outcome.reply_text
+        );
+        assert!(
+            !outcome.reply_text.contains("api_key"),
+            "reply: {}",
+            outcome.reply_text
+        );
+        assert!(
+            !outcome.reply_text.contains("SECRET9f8e"),
+            "reply leaked a partial secret: {}",
+            outcome.reply_text
+        );
+        let seen = seen.lock().expect("seen").clone();
+        assert!(
+            seen.iter().all(|call| !call.contains(fake)),
+            "prompt context leaked the secret: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|call| call.contains("'Meta' is connected")),
+            "status line missing from prompt: {seen:?}"
+        );
+        assert!(
+            seen.iter().all(|call| !call.contains("muse-ember-1.1")),
+            "chat model named in prompt context: {seen:?}"
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn turn_app_actions_need_consent_and_switch_resolves_catalog() {
+        // Consented navigation.
+        let (harness, sink, on_token, _r, _s) = make_scripted_harness(vec![
+            "Opening Settings for you.",
+            "{\"brief\": null, \"requestedTool\": null, \
+             \"appAction\": {\"action\": \"open_settings\", \"value\": null}}",
+        ]);
+        let outcome = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "open settings please",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("turn");
+        assert_eq!(outcome.app_action, Some(ResolvedAppAction::OpenSettings));
+        let _ = std::fs::remove_dir_all(&harness.root);
+
+        // Same request, user never asked: refused, nothing happens.
+        let (harness, sink, on_token, _r, _s) = make_scripted_harness(vec![
+            "What a lovely chest.",
+            "{\"brief\": null, \"requestedTool\": null, \
+             \"appAction\": {\"action\": \"open_settings\", \"value\": null}}",
+        ]);
+        let outcome = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "make a treasure chest",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("turn");
+        assert_eq!(outcome.app_action, None);
+        assert_eq!(
+            outcome.refused_tool_request.as_deref(),
+            Some("open_settings")
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+
+        // Model switch resolves only against the fetched catalog.
+        let (harness, sink, on_token, _r, _s) = make_scripted_harness(vec![
+            "Switching you over.",
+            "{\"brief\": null, \"requestedTool\": null, \
+             \"appAction\": {\"action\": \"switch_chat_model\", \"value\": \"catalog-model\"}}",
+        ]);
+        let secrets = crate::secrets::MemorySecretStore::default();
+        let profile = crate::models::profiles::save_profile(
+            &harness.store,
+            &secrets,
+            &crate::models::profiles::SaveProfileInput {
+                label: "Chat".to_string(),
+                kind: crate::models::profiles::KIND_CHAT.to_string(),
+                base_url: "http://localhost:1234/v1".to_string(),
+                model_id: Some("old-model".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("seed");
+        harness
+            .store
+            .upsert_catalog_model(crate::store::CatalogModel {
+                profile_id: profile.id.clone(),
+                model_id: "catalog-model".to_string(),
+                vision_capable: false,
+                source: "unreported".to_string(),
+            })
+            .expect("catalog");
+        let outcome = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "switch to catalog-model please",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("turn");
+        assert_eq!(
+            outcome.app_action,
+            Some(ResolvedAppAction::SwitchChatModel {
+                profile_id: profile.id.clone(),
+                model_id: "catalog-model".to_string(),
+            })
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
     }
 
     fn fast_client(base: &str, poll_ms: u64) -> MollyServiceClient {

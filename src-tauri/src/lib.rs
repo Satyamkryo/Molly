@@ -240,6 +240,44 @@ pub struct CancelOutcome {
     pub message: String,
 }
 
+/// One consented app-control action for the UI to execute after a
+/// chat turn. No secret or address can ever appear here: the
+/// action kinds are a fixed allowlist and the only payloads are a
+/// theme name, a model name, and a profile id for the switch.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppActionDto {
+    pub action: String,
+    pub value: Option<String>,
+    pub profile_id: Option<String>,
+}
+
+impl From<&agents::conversation::ResolvedAppAction> for AppActionDto {
+    fn from(action: &agents::conversation::ResolvedAppAction) -> Self {
+        use agents::conversation::ResolvedAppAction as R;
+        match action {
+            R::SwitchChatModel {
+                profile_id,
+                model_id,
+            } => AppActionDto {
+                action: action.name().to_string(),
+                value: Some(model_id.clone()),
+                profile_id: Some(profile_id.clone()),
+            },
+            R::SetTheme(theme) => AppActionDto {
+                action: action.name().to_string(),
+                value: Some(theme.clone()),
+                profile_id: None,
+            },
+            other => AppActionDto {
+                action: other.name().to_string(),
+                value: None,
+                profile_id: None,
+            },
+        }
+    }
+}
+
 /// Result of one `send_message` turn, as the UI sees it.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -248,6 +286,8 @@ pub struct TurnDto {
     pub brief: Option<Brief>,
     pub brief_rejected: bool,
     pub refused_tool_request: Option<String>,
+    pub app_action: Option<AppActionDto>,
+    pub secret_removed: bool,
     pub stopped: bool,
     pub tokens: i64,
 }
@@ -1715,6 +1755,8 @@ async fn send_message(
         brief: outcome.brief,
         brief_rejected: outcome.brief_rejected,
         refused_tool_request: outcome.refused_tool_request,
+        app_action: outcome.app_action.as_ref().map(AppActionDto::from),
+        secret_removed: outcome.secret_removed,
         stopped: outcome.stopped,
         tokens: outcome.tokens,
     })
@@ -2191,13 +2233,25 @@ pub fn run() {
                         (Arc::new(provider) as Arc<dyn ChatStreamProvider>, name)
                     })
             });
-            let core = Arc::new(ConversationCore::new(
+            let core = ConversationCore::new(
                 store.clone(),
                 scheduler,
                 provider_factory,
                 registry.manifests(),
                 Arc::new(clock::SystemClock),
-            ));
+            );
+            // Molly may describe the user's own connections from
+            // this redacted view only (names/choices; the view type
+            // has no secret fields at all).
+            let store_for_status = store.clone();
+            let secrets_for_status = secrets.clone();
+            core.set_connection_status_provider(Arc::new(move || {
+                models::profiles::redacted_connections(
+                    &store_for_status,
+                    secrets_for_status.as_ref(),
+                )
+            }));
+            let core = Arc::new(core);
             app.manage(AppState {
                 store,
                 registry,

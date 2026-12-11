@@ -736,6 +736,46 @@ export default function App() {
     }
   }, []);
 
+  // Executes a consented app-control action Molly requested in
+  // chat (navigation, theme, new chat, chat-model switch). The
+  // backend allowlist + consent gate already ran; anything not
+  // listed here is ignored.
+  async function applyAppAction(action: {
+    action: string;
+    value: string | null;
+    profileId: string | null;
+  }) {
+    switch (action.action) {
+      case "open_settings":
+        setScreen("settings");
+        setSettingsTab("models");
+        break;
+      case "open_gallery":
+        setScreen("gallery");
+        break;
+      case "new_chat":
+        newChat();
+        break;
+      case "set_theme":
+        if (
+          action.value &&
+          (themeIds as readonly string[]).includes(action.value)
+        ) {
+          pickTheme(action.value as ThemeId);
+        }
+        break;
+      case "switch_chat_model":
+        if (action.profileId && action.value) {
+          await pickChatModel(action.profileId, action.value);
+        }
+        break;
+      default:
+        // report_status: Molly already answered from the redacted
+        // connection view in her reply; nothing to execute.
+        break;
+    }
+  }
+
   const sendText = useCallback(
     async (wsId: string, text: string) => {
       // The first exchange names the chat: the brief title Molly
@@ -765,6 +805,17 @@ export default function App() {
             id: `brief-${Date.now()}`,
             text: "I kept your earlier brief — the new one didn't come through clearly. Tell me again what you'd like, and I'll refresh it.",
           });
+        }
+        if (dto.secretRemoved) {
+          dispatch({
+            type: "notice_added",
+            id: `secret-${Date.now()}`,
+            text: "I removed a secret from that message before saving it. Enter keys in Settings → Models instead — please don't paste them here.",
+            settingsAction: true,
+          });
+        }
+        if (dto.appAction) {
+          void applyAppAction(dto.appAction);
         }
         if (isFirstTurn) {
           const briefTitle = dto.brief?.title?.trim();

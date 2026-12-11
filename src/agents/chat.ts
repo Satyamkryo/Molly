@@ -37,11 +37,20 @@ export async function streamChat(
  * separately on the `molly-delivery` window event. Rejects with a
  * plain sentence (budget spent, no model connected, …).
  */
+/** One consented app-control action Molly asked for in chat. */
+export interface AppActionDto {
+  action: string;
+  value: string | null;
+  profileId: string | null;
+}
+
 export interface TurnResult {
   reply: string;
   brief: Brief | null;
   briefRejected: boolean;
   refusedToolRequest: string | null;
+  appAction: AppActionDto | null;
+  secretRemoved: boolean;
   stopped: boolean;
   tokens: number;
 }
