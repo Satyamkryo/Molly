@@ -44,6 +44,16 @@ export function selectChatProfile<T extends ChatProfileLike>(
   );
 }
 
+/**
+ * A chat's name comes from the user's own first message — never
+ * from an LLM-suggested title: trimmed, whitespace collapsed to
+ * single spaces, capped at 60 characters. Empty when the message
+ * was blank.
+ */
+export function chatTitleFromUserText(text: string): string {
+  return text.trim().replace(/\s+/g, " ").slice(0, 60);
+}
+
 /** True the moment a chat model is connected and selected. */
 export function hasConnectedChatModel(
   profiles: ChatProfileLike[],

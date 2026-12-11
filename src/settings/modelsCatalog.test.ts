@@ -134,9 +134,9 @@ describe("Bug 2: unfiltered fallback counts and note agree with the picker", () 
       },
       "chat",
     );
-    expect(status).toBe("Connected. Listed 3; 2 can see pictures.");
+    expect(status).toBe("Connected. Listed 3; 2 support image input.");
     expect(catalogHasUnreported(filtered)).toBe(false);
-    expect(fetchedCatalogStatus("chat", filtered)).toBe("2 can see pictures.");
+    expect(fetchedCatalogStatus("chat", filtered)).toBe("2 support image input.");
     expect(fetchedCatalogStatus("chat", unfiltered)).toBe("3 models listed.");
     expect(fetchedCatalogStatus("chat", [])).toBe("That service listed no models.");
   });
@@ -213,7 +213,7 @@ describe("Bug 3: picker contents after Test connection", () => {
         expect(status).toBe(`Connected. ${shape.listedCount} models listed.`);
         expect(catalogNoteFor("chat", shape.models)).toBe(UNREPORTED_VISION_NOTE);
       } else {
-        expect(status).toContain(`${shape.models.length} can see pictures`);
+        expect(status).toContain(`${shape.models.length} support image input`);
       }
       expect(options.map((o) => o.modelId)).toEqual(shape.models.map((m) => m.modelId));
     }
@@ -258,8 +258,8 @@ describe("Bug 3: picker contents after Test connection", () => {
     );
     expect(catalogNoteFor("image", models3d)).toBeNull();
     const full = [model("chat-a", "unreported"), model("chat-b", "unreported")];
-    expect(catalogNoteFor("image", full)).toContain("which models make pictures");
-    expect(catalogNoteFor("model", full)).toContain("which models make 3D models");
+    expect(catalogNoteFor("image", full)).toContain("image output modality");
+    expect(catalogNoteFor("model", full)).toContain("3D output modality");
     expect(
       connectionTestStatus(
         { ok: true, message: "Connected.", models: images, allModels: [], listedCount: 11, unfiltered: false },

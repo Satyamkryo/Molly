@@ -208,3 +208,28 @@ adapter sends exactly the documented generations request; any
 service-side rejection surfaces as the plain status sentences
 above (401 key, 429 slow-down, 5xx trouble) with the key never
 echoed.
+
+---
+
+## Polish follow-up (owner screenshots)
+
+- Composer: the textarea's own `:focus-visible` outline (the
+  rectangle seen while typing) is removed; the composer card's
+  focus ring remains the focus indicator.
+- Professional modality wording in Settings: “support image
+  input” / “image input modality” / “image output modality” /
+  “3D output modality” replace “can see pictures” phrasing in
+  status lines, picker suffixes and unfiltered notes; the chat
+  card intro now reads “which must support image input”. The
+  settings intro paragraph (“Molly sends inputs only…”) is
+  deleted.
+- API key placeholder is just “Key saved •••”. Typing in the key
+  field without saving never affects the saved key — nothing is
+  written until Save is pressed with a non-empty field (Test
+  connection uses a typed key in memory only).
+- Settings bottom spacing: extra margin below the last card so
+  the fully-scrolled view does not end flush.
+- Chat titles now come from the user's first message
+  (`chatTitleFromUserText`, whitespace collapsed, 60 chars);
+  brief-title and LLM title-suggestion renaming were removed
+  from the frontend naming path.

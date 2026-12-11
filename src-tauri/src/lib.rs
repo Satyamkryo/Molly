@@ -2738,7 +2738,7 @@ mod tests {
         assert_eq!(result.listed_count, 3);
         assert_eq!(result.models.len(), 2);
         assert_eq!(
-            result.message, "Connected. Listed 3; 2 can see pictures.",
+            result.message, "Connected. Listed 3; 2 support image input.",
             "{:?}",
             result.message
         );

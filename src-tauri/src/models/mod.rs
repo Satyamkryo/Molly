@@ -564,11 +564,11 @@ pub enum CatalogKind {
 }
 
 impl CatalogKind {
-    /// Short status label for counts: "can see pictures" for chat,
-    /// "image models" / "3D models" for the generation cards.
+    /// Short status label for counts: "support image input" for
+    /// chat, "image models" / "3D models" for generation cards.
     pub fn short_label(self) -> &'static str {
         match self {
-            CatalogKind::Chat => "can see pictures",
+            CatalogKind::Chat => "support image input",
             CatalogKind::Image => "image models",
             CatalogKind::Model3d => "3D models",
             CatalogKind::Any => "models",

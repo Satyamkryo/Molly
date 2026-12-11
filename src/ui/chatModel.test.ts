@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { hasConnectedChatModel, selectChatProfile, type ChatProfileLike } from "./chatModel";
+import {
+  chatTitleFromUserText,
+  hasConnectedChatModel,
+  selectChatProfile,
+  type ChatProfileLike,
+} from "./chatModel";
 
 function chat(id: string, modelId: string | null, activeChat = false): ChatProfileLike {
   return { id, kind: "chat", modelId, activeChat };
@@ -43,6 +48,15 @@ describe("home banner rule: only a connected chat model dismisses it", () => {
     expect(
       selectChatProfile(profiles, { profileId: "p1", modelId: "gone-model" })?.id,
     ).toBe("p2");
+  });
+
+  it("chat titles come from the user's message, whitespace collapsed", () => {
+    expect(chatTitleFromUserText("  make a   worn\ntreasure chest  ")).toBe(
+      "make a worn treasure chest",
+    );
+    expect(chatTitleFromUserText("hi")).toBe("hi");
+    expect(chatTitleFromUserText("   ")).toBe("");
+    expect(chatTitleFromUserText("x".repeat(80))).toHaveLength(60);
   });
 
   it("whitespace-only model ids do not count as connected", () => {

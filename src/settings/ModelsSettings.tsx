@@ -53,7 +53,7 @@ const SLOT_INFO: Record<
     title: "Vision compatible language model",
     subtitle: "Chat",
     urlLabel: "Base URL",
-    intro: "Molly chats with this model, and it must be able to see pictures.",
+    intro: "Molly chats with this model, which must support image input.",
   },
   image: {
     title: "Image generation",
@@ -283,9 +283,7 @@ function SlotCard(props: SlotCardProps) {
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
             placeholder={
-              profile?.hasKey
-                ? "Key saved ••• — type only to replace it"
-                : "Saved on this computer only"
+              profile?.hasKey ? "Key saved •••" : "Saved on this computer only"
             }
             aria-label={`${info.title} API key`}
           />
@@ -303,7 +301,7 @@ function SlotCard(props: SlotCardProps) {
               {modelOptions.map((m) => (
                 <option key={m.modelId} value={m.modelId}>
                   {m.modelId}
-                  {m.visionCapable ? " (can see pictures)" : ""}
+                  {m.visionCapable ? " (supports image input)" : ""}
                 </option>
               ))}
             </select>
@@ -861,10 +859,6 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
           onAppearance={onOpenAppearance}
         />
       </div>
-      <p className="settings-intro">
-        Molly sends inputs only to the addresses saved here — there is no hosted fallback.
-        Anything you type in chat is kept while you set these up.
-      </p>
       {loaded ? (
         <>
           {renderCard("chat")}

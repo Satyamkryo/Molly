@@ -191,7 +191,7 @@ export const UNREPORTED_SOURCE = "unreported";
 
 /** The plain note shown under a picker the service left unfiltered. */
 export const UNREPORTED_VISION_NOTE =
-  "This service doesn't say which models can see pictures. Pick one you know can.";
+  "This service does not report image input modality for its models. Select a model that supports image input.";
 
 export function catalogHasUnreported(models: CatalogModel[]): boolean {
   return models.some((m) => m.source === UNREPORTED_SOURCE);
@@ -202,9 +202,9 @@ export function catalogNoteFor(slot: Slot, models: CatalogModel[]): string | nul
   if (!catalogHasUnreported(models)) return null;
   if (slot === "chat") return UNREPORTED_VISION_NOTE;
   if (slot === "image") {
-    return "This service doesn't say which models make pictures. Pick one you know can.";
+    return "This service does not report image output modality for its models. Select a model that generates images.";
   }
-  return "This service doesn't say which models make 3D models. Pick one you know can.";
+  return "This service does not report 3D output modality for its models. Select a model that generates 3D models.";
 }
 
 export interface ModelOption {
@@ -278,8 +278,8 @@ export function chatCatalogMessage(args: {
       : `Listed ${listed}; ${count} look like chat models.`;
   }
   return listed === count
-    ? `${count} can see pictures.`
-    : `Listed ${listed}; ${count} can see pictures.`;
+    ? `${count} support image input.`
+    : `Listed ${listed}; ${count} support image input.`;
 }
 
 /** Short generation status line for one fetched/tested list. */

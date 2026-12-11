@@ -31,7 +31,7 @@ import Gallery, {
   type GalleryImageItem,
   type GalleryItem,
 } from "./ui/Gallery";
-import { selectChatProfile } from "./ui/chatModel";
+import { chatTitleFromUserText, selectChatProfile } from "./ui/chatModel";
 import Conversation from "./chat/Conversation";
 import ImageModal from "./chat/ImageModal";
 import { PanelIcon, CubeIcon } from "./ui/icons";
@@ -823,23 +823,13 @@ export default function App() {
           void applyAppAction(dto.appAction);
         }
         if (isFirstTurn) {
-          const briefTitle = dto.brief?.title?.trim();
-          if (briefTitle) {
-            void renameWorkspace(wsId, briefTitle.slice(0, 60)).then(() =>
-              refreshWorkspaces(),
-            );
+          // The chat is named from the user's own first message —
+          // never from a brief title or an LLM-suggested title.
+          const title = chatTitleFromUserText(text);
+          if (title) {
+            void renameWorkspace(wsId, title).then(() => refreshWorkspaces());
           } else {
-            void (async () => {
-              try {
-                const title = await invoke<string | null>("suggest_chat_title", {
-                  workspaceId: wsId,
-                });
-                if (title) await renameWorkspace(wsId, title);
-                await refreshWorkspaces();
-              } catch {
-                // Naming is best-effort; the placeholder stays.
-              }
-            })();
+            void refreshWorkspaces();
           }
         }
       } catch (error) {
@@ -870,7 +860,7 @@ export default function App() {
       if (homeSendInFlightRef.current) return;
       homeSendInFlightRef.current = true;
       try {
-        const created = await createWorkspace(text.slice(0, 60));
+        const created = await createWorkspace(chatTitleFromUserText(text));
         if (!created) return;
         clearDraft(HOME_DRAFT_KEY);
         setAtHome(false);
@@ -897,7 +887,7 @@ export default function App() {
       setBusy(true);
       try {
         stashCurrentDraft();
-        const created = await createWorkspace(trimmed.slice(0, 60));
+        const created = await createWorkspace(chatTitleFromUserText(trimmed));
         if (!created) return;
         setGalleryDraft("");
         setAtHome(false);
