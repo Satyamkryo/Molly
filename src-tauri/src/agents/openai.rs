@@ -142,6 +142,12 @@ impl OpenAiCompatibleProvider {
         let body: Value = response.json().await.map_err(|_| {
             "That service answered, but Molly couldn't read its model list.".to_string()
         })?;
+        // Dev-only diagnosis for unrecognized modality spellings:
+        // records keys and whitelisted capability fields per model
+        // (never headers or credentials). Off unless explicitly set.
+        if std::env::var("MOLLY_DEBUG_MODEL_SHAPES").is_ok_and(|v| v == "1") {
+            eprintln!("{}", crate::models::model_list_shape_summary(&body));
+        }
         Ok(parse_model_list(&body))
     }
 
