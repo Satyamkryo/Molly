@@ -31,6 +31,7 @@ import Gallery, {
   type GalleryImageItem,
   type GalleryItem,
 } from "./ui/Gallery";
+import { selectChatProfile } from "./ui/chatModel";
 import Conversation from "./chat/Conversation";
 import ImageModal from "./chat/ImageModal";
 import { PanelIcon, CubeIcon } from "./ui/icons";
@@ -210,21 +211,13 @@ export default function App() {
   const seedAppliedRef = useRef(false);
 
   const chatProfiles = useMemo(() => profiles.filter((p) => p.kind === "chat"), [profiles]);
-  const chatProfile = useMemo(() => {
-    if (selectedChat) {
-      const found = chatProfiles.find(
-        (p) => p.id === selectedChat.profileId && p.modelId === selectedChat.modelId,
-      );
-      if (found) return found;
-    }
-    // The persisted active chat connection (Settings save or the
-    // composer menu) is the one the resolver will use.
-    return (
-      chatProfiles.find((p) => p.activeChat && p.modelId) ??
-      chatProfiles.find((p) => p.modelId) ??
-      null
-    );
-  }, [chatProfiles, selectedChat]);
+  // The persisted active chat connection (Settings save or the
+  // composer menu) is the one the resolver will use; the home
+  // banner keys off exactly this (see ui/chatModel).
+  const chatProfile = useMemo(
+    () => selectChatProfile(chatProfiles, selectedChat),
+    [chatProfiles, selectedChat],
+  );
   const generation3dProfileId = useMemo(() => {
     const gen = profiles.filter((p) => p.kind === "generation");
     const roled = gen.find((p) => {
@@ -1364,10 +1357,11 @@ export default function App() {
   const connectCard = (
     <div className="connect-card">
       <div className="connect-card-text">
-        <p className="connect-card-title">Molly needs a model before it can make anything</p>
+        <p className="connect-card-title">Molly needs a chat model before she can talk</p>
         <p className="connect-card-body">
-          Connect a vision-capable language model and a 3D model. Anything you type is kept
-          while you set up.
+          Connect a vision-capable chat model in Settings → Models and she'll be right here.
+          Picture and 3D services are only needed when you want to make something. Anything
+          you type is kept while you set up.
         </p>
       </div>
       <button
