@@ -58,6 +58,9 @@ pub enum OpenAiMode {
     EofWithoutDone,
     /// Streams a function call instead of content.
     ToolCall,
+    /// `/models` answers with ids only — no modality info at all,
+    /// like a provider that never reports input types.
+    ModelsWithoutModalities,
 }
 
 pub struct MockOpenAiServer {
@@ -297,7 +300,26 @@ fn structured_role_reply(body: &Value) -> Option<String> {
     }
 }
 
-async fn openai_models() -> Response {
+async fn openai_models(State(state): State<Arc<OpenAiState>>, headers: HeaderMap) -> Response {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        *state.last_authorization.lock().await = Some(auth.to_string());
+    }
+    if state.mode == OpenAiMode::ModelsWithoutModalities {
+        return Json(json!({
+            "object": "list",
+            "data": [
+                {"id": "muse-ember-1.1", "object": "model"},
+                {"id": "muse-spark-1.3", "object": "model"},
+                {"id": "muse-wonder-1.0", "object": "model"},
+                {"id": "example-embedding-model", "object": "model"},
+                {"id": "example-chat-model", "object": "model"}
+            ]
+        }))
+        .into_response();
+    }
     Json(json!({
         "object": "list",
         "data": [
@@ -342,6 +364,8 @@ pub enum MollyMode {
     GarbageStatus,
     /// First POST answers a 307 redirect to the same endpoint.
     RedirectSubmit,
+    /// Normal capabilities that also advertise a model list.
+    WithModels,
 }
 
 #[derive(Debug, Clone)]
@@ -419,7 +443,7 @@ async fn molly_capabilities(State(state): State<Arc<MollyState>>) -> Response {
         MollyMode::OmittedOutputs => (&["text", "image"], &[]),
         _ => (&["text", "image"], &["glb", "image"]),
     };
-    Json(json!({
+    let mut payload = json!({
         "protocol": "molly/v1",
         "inputs": inputs,
         "outputs": outputs,
@@ -429,8 +453,11 @@ async fn molly_capabilities(State(state): State<Arc<MollyState>>) -> Response {
         "supportsTexturing": true,
         "reportsProgress": true,
         "maxImages": 4
-    }))
-    .into_response()
+    });
+    if state.mode == MollyMode::WithModels {
+        payload["models"] = json!(["picture-model-a", "picture-model-b"]);
+    }
+    Json(payload).into_response()
 }
 
 async fn molly_submit(State(state): State<Arc<MollyState>>, Json(body): Json<Value>) -> Response {

@@ -205,11 +205,33 @@ pub struct SaveProfileRequest {
     pub api_key: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
+/// Outcome of testing a connection. `models`, `listed_count` and
+/// `unfiltered` are the single source of truth for what the
+/// picker shows and what the status line says: for chat, `models`
+/// is the picker list (filtered to picture-capable, or the
+/// unfiltered fallback), `listed_count` how many models the
+/// service listed in total, and `unfiltered` marks the fallback
+/// where the service reported nothing about any model.
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionTestResult {
     pub ok: bool,
     pub message: String,
+    pub models: Vec<CatalogModel>,
+    pub listed_count: usize,
+    pub unfiltered: bool,
+}
+
+impl ConnectionTestResult {
+    fn failure(message: String) -> Self {
+        ConnectionTestResult {
+            ok: false,
+            message,
+            models: Vec::new(),
+            listed_count: 0,
+            unfiltered: false,
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -1218,105 +1240,36 @@ fn load_profile(state: &AppState, profile_id: &str) -> Result<ConnectionProfile,
         .ok_or_else(|| "That connection no longer exists.".to_string())
 }
 
-/// Tests a saved profile's address: the chat model list for chat
-/// profiles, protocol capabilities for a direct generation service,
-/// the queue endpoint for the workflow adapter. The reply is a plain
-/// sentence either way; nothing about keys or addresses leaks.
-#[tauri::command]
-async fn test_profile(
-    state: tauri::State<'_, AppState>,
-    profile_id: String,
-) -> Result<ConnectionTestResult, String> {
-    let profile = load_profile(&state, &profile_id)?;
-    let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
-    let outcome: Result<String, String> = if profile.kind == models::profiles::KIND_CHAT {
-        let provider = OpenAiCompatibleProvider::new(&profile.base_url, "probe", key);
-        match provider.test_connectivity().await {
-            Ok(count) => Ok(format!("Connected. Molly can see {count} model(s) there.")),
-            Err(message) => Err(message),
-        }
-    } else if profile.adapter == models::profiles::ADAPTER_WORKFLOW {
-        let provider = adapters::comfyui::ComfyUiGenerationProvider::new(
-            &profile.base_url,
-            adapters::comfyui::EXAMPLE_WORKFLOW_TEMPLATE.to_string(),
-        )?;
-        match provider.test_connectivity().await {
-            Ok(()) => Ok("Connected. That service answered.".to_string()),
-            Err(message) => Err(message),
-        }
-    } else {
-        let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?;
-        match client.capabilities().await {
-            Ok(caps) => {
-                let what = match (caps.takes_text(), caps.takes_image()) {
-                    (true, true) => "takes a description or a reference picture",
-                    (true, false) => "takes a written description",
-                    (false, true) => "needs a reference picture first",
-                    (false, false) => "doesn't say what it takes yet",
-                };
-                Ok(format!("Connected. That service {what}."))
-            }
-            Err(error) => Err(error.to_string()),
-        }
-    };
-    Ok(match outcome {
-        Ok(message) => ConnectionTestResult { ok: true, message },
-        Err(message) => ConnectionTestResult { ok: false, message },
-    })
-}
-
-/// Fetches a chat profile's model list, keeps only vision-capable
-/// models, stores the catalog, and returns it for the picker.
-#[tauri::command]
-async fn fetch_model_catalog(
-    state: tauri::State<'_, AppState>,
-    profile_id: String,
-) -> Result<Vec<CatalogModel>, String> {
-    let profile = load_profile(&state, &profile_id)?;
-    if profile.kind != models::profiles::KIND_CHAT {
-        return Err("Model lists are for chat connections.".to_string());
-    }
-    let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
-    let provider = OpenAiCompatibleProvider::new(&profile.base_url, "probe", key);
+/// Fetches one chat service's model list and applies the catalog
+/// rules (filtered, or the unfiltered fallback when the service
+/// reported nothing about any model). `key` is used in memory
+/// only; nothing here persists it.
+async fn chat_catalog_for(
+    base_url: &str,
+    key: Option<String>,
+) -> Result<models::CatalogSelection, String> {
+    let provider = OpenAiCompatibleProvider::new(base_url, "probe", key);
     let raw = provider.list_models().await?;
-    let candidates = models::filter_vision_models(raw.iter().map(|m| (m.id.as_str(), m.vision)));
-    let models: Vec<CatalogModel> = candidates
-        .into_iter()
-        .map(|c| c.into_catalog_model(&profile.id))
-        .collect();
-    state
-        .store
-        .replace_catalog(&profile.id, models.clone())
-        .map_err(|e| e.to_string())?;
-    Ok(models)
+    Ok(models::catalog_from_raw(
+        raw.iter().map(|m| (m.id.as_str(), m.vision)),
+    ))
 }
 
-/// Fetches a generation profile's model list: first any models the
+/// Fetches a generation service's model ids: first any models the
 /// service advertises in its Molly protocol capabilities, then an
-/// OpenAI-compatible `/models` list as a fallback. Stores the list
-/// as the profile catalog (not vision-flagged) and returns it for
-/// the picker. Services with no list endpoint answer with a plain
-/// "type the name" error; the UI keeps its manual name field then.
-#[tauri::command]
-async fn fetch_generation_models(
-    state: tauri::State<'_, AppState>,
-    profile_id: String,
-) -> Result<Vec<CatalogModel>, String> {
-    let profile = load_profile(&state, &profile_id)?;
-    if profile.kind != models::profiles::KIND_GENERATION {
-        return Err("Model lists are for generation connections.".to_string());
-    }
-    let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
+/// OpenAI-compatible `/models` list as a fallback. Services with
+/// no list endpoint answer with a plain "type the name" error.
+async fn generation_model_ids(base_url: &str, key: Option<String>) -> Result<Vec<String>, String> {
     let mut ids: Vec<String> = Vec::new();
     let mut caps_reachable = false;
-    if let Ok(client) = service_protocol::MollyServiceClient::new(&profile.base_url, key.clone()) {
+    if let Ok(client) = service_protocol::MollyServiceClient::new(base_url, key.clone()) {
         if let Ok(caps) = client.capabilities().await {
             caps_reachable = true;
             ids = models::dedupe_model_ids(caps.models.iter().map(|m| m.as_str()));
         }
     }
     if ids.is_empty() {
-        let provider = OpenAiCompatibleProvider::new(&profile.base_url, "probe", key);
+        let provider = OpenAiCompatibleProvider::new(base_url, "probe", key);
         match provider.list_models().await {
             Ok(raw) => {
                 ids = models::dedupe_model_ids(raw.iter().map(|m| m.id.as_str()));
@@ -1338,15 +1291,301 @@ async fn fetch_generation_models(
              exactly as the service knows it."
             .to_string());
     }
-    let models: Vec<CatalogModel> = ids
-        .into_iter()
+    Ok(ids)
+}
+
+fn generation_catalog_models(profile_id: &str, ids: Vec<String>) -> Vec<CatalogModel> {
+    ids.into_iter()
         .map(|model_id| CatalogModel {
-            profile_id: profile.id.clone(),
+            profile_id: profile_id.to_string(),
             model_id,
             vision_capable: false,
             source: "provider".to_string(),
         })
+        .collect()
+}
+
+/// The key a test/fetch should use: a key typed into the form
+/// wins (in memory only, never persisted by a test), otherwise
+/// the saved key for an existing profile.
+fn effective_profile_key(
+    secrets: &dyn SecretStore,
+    profile_id: Option<&str>,
+    typed_key: Option<&str>,
+) -> Option<String> {
+    if let Some(key) = typed_key.map(str::trim).filter(|k| !k.is_empty()) {
+        return Some(key.to_string());
+    }
+    profile_id.and_then(|id| models::profiles::profile_key(secrets, id))
+}
+
+/// Runs one connection test against `base_url` with `key` (in
+/// memory only) and, on success, also fetches the model list so
+/// the picker fills in the same step. `profile_id` stamps the
+/// returned catalog models (empty for a never-saved form). The
+/// counts in `message` come from the same selection the picker
+/// receives, so the words and the list can never disagree.
+async fn run_connection_test(
+    kind: &str,
+    adapter: &str,
+    base_url: &str,
+    key: Option<String>,
+    profile_id: &str,
+) -> ConnectionTestResult {
+    if kind == models::profiles::KIND_CHAT {
+        return match chat_catalog_for(base_url, key).await {
+            Ok(selection) => {
+                let listed = selection.listed_count;
+                let models: Vec<CatalogModel> = selection
+                    .candidates
+                    .into_iter()
+                    .map(|c| c.into_catalog_model(profile_id))
+                    .collect();
+                let message = if selection.unfiltered {
+                    if models.len() == listed {
+                        format!(
+                            "Connected. That service listed {listed} model(s). \
+                             This service doesn't say which models can see pictures — \
+                             pick one you know can."
+                        )
+                    } else {
+                        format!(
+                            "Connected. That service listed {listed} model(s), {} of them \
+                             look like chat models. This service doesn't say which models \
+                             can see pictures — pick one you know can.",
+                            models.len()
+                        )
+                    }
+                } else if listed == 0 {
+                    "Connected. That service listed no models Molly can use yet — \
+                     add one by hand below, then Save."
+                        .to_string()
+                } else {
+                    format!(
+                        "Connected. That service listed {listed} model(s), {} can see \
+                         pictures — pick one above, then Save.",
+                        models.len()
+                    )
+                };
+                ConnectionTestResult {
+                    ok: true,
+                    message,
+                    models,
+                    listed_count: listed,
+                    unfiltered: selection.unfiltered,
+                }
+            }
+            Err(message) => ConnectionTestResult::failure(message),
+        };
+    }
+    if adapter == models::profiles::ADAPTER_WORKFLOW {
+        let provider = match adapters::comfyui::ComfyUiGenerationProvider::new(
+            base_url,
+            adapters::comfyui::EXAMPLE_WORKFLOW_TEMPLATE.to_string(),
+        ) {
+            Ok(provider) => provider,
+            Err(error) => return ConnectionTestResult::failure(error),
+        };
+        return match provider.test_connectivity().await {
+            Ok(()) => ConnectionTestResult {
+                ok: true,
+                message: "Connected. That service answered.".to_string(),
+                models: Vec::new(),
+                listed_count: 0,
+                unfiltered: false,
+            },
+            Err(message) => ConnectionTestResult::failure(message),
+        };
+    }
+    let client = match service_protocol::MollyServiceClient::new(base_url, key.clone()) {
+        Ok(client) => client,
+        Err(error) => return ConnectionTestResult::failure(error),
+    };
+    match client.capabilities().await {
+        Ok(caps) => {
+            let what = match (caps.takes_text(), caps.takes_image()) {
+                (true, true) => "takes a description or a reference picture",
+                (true, false) => "takes a written description",
+                (false, true) => "needs a reference picture first",
+                (false, false) => "doesn't say what it takes yet",
+            };
+            let base = format!("Connected. That service {what}.");
+            match generation_model_ids(base_url, key).await {
+                Ok(ids) => {
+                    let count = ids.len();
+                    ConnectionTestResult {
+                        ok: true,
+                        message: format!(
+                            "{base} Molly found {count} model(s) there — pick one above, \
+                             then Save."
+                        ),
+                        models: generation_catalog_models(profile_id, ids),
+                        listed_count: count,
+                        unfiltered: false,
+                    }
+                }
+                Err(_) => ConnectionTestResult {
+                    ok: true,
+                    message: format!(
+                        "{base} It didn't list models Molly can pick from — type the \
+                         model name by hand, then Save."
+                    ),
+                    models: Vec::new(),
+                    listed_count: 0,
+                    unfiltered: false,
+                },
+            }
+        }
+        Err(error) => ConnectionTestResult::failure(error.to_string()),
+    }
+}
+
+/// Tests a connection — saved profile or a form that has not been
+/// saved yet — and fetches its models in the same step. A typed
+/// (unsaved) key is used in memory only: it is never written to
+/// the credential store here; only Save persists a key. When the
+/// profile already exists and models came back, the fetched
+/// catalog is stored for it (the key still is not).
+async fn connection_test_for(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    profile_id: Option<&str>,
+    typed_key: Option<&str>,
+    base_url: Option<&str>,
+    kind: &str,
+    adapter: &str,
+) -> Result<ConnectionTestResult, String> {
+    let (resolved_base, resolved_kind, resolved_adapter, saved_id) =
+        match profile_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => {
+                let profile = store
+                    .get_profile(id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "That connection no longer exists.".to_string())?;
+                (
+                    base_url
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or(profile.base_url.clone()),
+                    profile.kind.clone(),
+                    if adapter.trim().is_empty() {
+                        profile.adapter.clone()
+                    } else {
+                        adapter.trim().to_string()
+                    },
+                    Some(profile.id.clone()),
+                )
+            }
+            None => {
+                let url = base_url
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .ok_or_else(|| {
+                        "Add the service address first, then test the connection.".to_string()
+                    })?
+                    .to_string();
+                (
+                    url,
+                    kind.trim().to_string(),
+                    adapter.trim().to_string(),
+                    None,
+                )
+            }
+        };
+    if resolved_kind != models::profiles::KIND_CHAT
+        && resolved_kind != models::profiles::KIND_GENERATION
+    {
+        return Err("Choose whether this is a chat or a generation connection first.".to_string());
+    }
+    let key = effective_profile_key(secrets, saved_id.as_deref(), typed_key);
+    let result = run_connection_test(
+        &resolved_kind,
+        &resolved_adapter,
+        &resolved_base,
+        key,
+        saved_id.as_deref().unwrap_or(""),
+    )
+    .await;
+    if result.ok && !result.models.is_empty() {
+        if let Some(id) = &saved_id {
+            store
+                .replace_catalog(id, result.models.clone())
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(result)
+}
+
+/// Tests a connection: the chat model list for chat connections,
+/// protocol capabilities (plus its model list) for a direct
+/// generation service, the queue endpoint for the workflow
+/// adapter. With no saved profile yet, the form's address, kind
+/// and typed key are used in memory only. The reply is a plain
+/// sentence either way; nothing about keys or addresses leaks.
+#[tauri::command]
+async fn test_profile(
+    state: tauri::State<'_, AppState>,
+    profile_id: Option<String>,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    kind: Option<String>,
+    adapter: Option<String>,
+) -> Result<ConnectionTestResult, String> {
+    connection_test_for(
+        &state.store,
+        state.secrets.as_ref(),
+        profile_id.as_deref(),
+        api_key.as_deref(),
+        base_url.as_deref(),
+        kind.as_deref().unwrap_or(""),
+        adapter.as_deref().unwrap_or(""),
+    )
+    .await
+}
+
+/// Fetches a chat profile's model list, applies the catalog rules
+/// (filtered to picture-capable, or the unfiltered fallback when
+/// the service reports nothing), stores the catalog, and returns
+/// it for the picker.
+#[tauri::command]
+async fn fetch_model_catalog(
+    state: tauri::State<'_, AppState>,
+    profile_id: String,
+) -> Result<Vec<CatalogModel>, String> {
+    let profile = load_profile(&state, &profile_id)?;
+    if profile.kind != models::profiles::KIND_CHAT {
+        return Err("Model lists are for chat connections.".to_string());
+    }
+    let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
+    let selection = chat_catalog_for(&profile.base_url, key).await?;
+    let models: Vec<CatalogModel> = selection
+        .candidates
+        .into_iter()
+        .map(|c| c.into_catalog_model(&profile.id))
         .collect();
+    state
+        .store
+        .replace_catalog(&profile.id, models.clone())
+        .map_err(|e| e.to_string())?;
+    Ok(models)
+}
+
+/// Fetches a generation profile's model list (see
+/// [`generation_model_ids`]), stores the list as the profile
+/// catalog (not vision-flagged), and returns it for the picker.
+#[tauri::command]
+async fn fetch_generation_models(
+    state: tauri::State<'_, AppState>,
+    profile_id: String,
+) -> Result<Vec<CatalogModel>, String> {
+    let profile = load_profile(&state, &profile_id)?;
+    if profile.kind != models::profiles::KIND_GENERATION {
+        return Err("Model lists are for generation connections.".to_string());
+    }
+    let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
+    let ids = generation_model_ids(&profile.base_url, key).await?;
+    let models = generation_catalog_models(&profile.id, ids);
     state
         .store
         .replace_catalog(&profile.id, models.clone())
@@ -2085,6 +2324,186 @@ mod tests {
             "first"
         );
         assert!(pick_chat_profile(&[], Some("second")).is_none());
+    }
+
+    /// Bug 3: testing with a typed-but-unsaved key uses that key
+    /// in memory, returns the models in the same step, and does
+    /// not persist the key. With a provider that reports no
+    /// modality info at all, the models come back unfiltered
+    /// (chat-like only, flagged unreported) and the message
+    /// counts agree with the list.
+    #[tokio::test]
+    async fn test_with_unsaved_key_returns_unfiltered_models_without_persisting_key() {
+        use crate::secrets::MemorySecretStore;
+        use crate::testsupport::{MockMollyServer, MockOpenAiServer, MollyMode, OpenAiMode};
+
+        let server = MockOpenAiServer::start(OpenAiMode::ModelsWithoutModalities).await;
+        let root =
+            std::env::temp_dir().join(format!("molly-test-unsaved-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(root.clone()).expect("store");
+        let secrets = MemorySecretStore::default();
+        // A saved chat profile with NO key yet.
+        let profile = models::profiles::save_profile(
+            &store,
+            &secrets,
+            &models::profiles::SaveProfileInput {
+                label: "Typed key chat".to_string(),
+                kind: models::profiles::KIND_CHAT.to_string(),
+                base_url: server.base_url(),
+                ..Default::default()
+            },
+        )
+        .expect("save profile without key");
+        assert!(!models::profiles::profile_has_key(&secrets, &profile.id));
+
+        let result = connection_test_for(
+            &store,
+            &secrets,
+            Some(&profile.id),
+            Some("unsaved-test-key"),
+            None,
+            "",
+            "",
+        )
+        .await
+        .expect("test runs");
+
+        assert!(result.ok, "message: {}", result.message);
+        assert!(result.unfiltered, "no modality info anywhere: unfiltered");
+        assert_eq!(result.listed_count, 5);
+        let ids: Vec<&str> = result.models.iter().map(|m| m.model_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "muse-ember-1.1",
+                "muse-spark-1.3",
+                "muse-wonder-1.0",
+                "example-chat-model"
+            ]
+        );
+        assert!(result
+            .models
+            .iter()
+            .all(|m| m.source == "unreported" && !m.vision_capable));
+        // The message count is the listed count, never a claim
+        // that all listed models can see pictures.
+        assert!(
+            result.message.contains("listed 5 model(s)"),
+            "{:?}",
+            result.message
+        );
+        assert!(
+            result
+                .message
+                .contains("doesn't say which models can see pictures"),
+            "{:?}",
+            result.message
+        );
+        // The typed key reached the service for the model list…
+        let auth = server.last_authorization().await.expect("models auth");
+        assert_eq!(auth, "Bearer unsaved-test-key");
+        // …but was not persisted: no saved key, and the credential
+        // store has nothing under this profile's name.
+        assert!(
+            !models::profiles::profile_has_key(&secrets, &profile.id),
+            "unsaved typed key must not be persisted by a test"
+        );
+        assert_eq!(
+            secrets
+                .get_secret(&models::profiles::secret_name(&profile.id))
+                .expect("get secret"),
+            None
+        );
+        // The fetched catalog is stored for the existing profile.
+        let catalog = store.list_catalog(&profile.id).expect("catalog");
+        assert_eq!(catalog.len(), result.models.len());
+        assert!(catalog.iter().all(|m| m.source == "unreported"));
+
+        // Generation flavour: capabilities-advertised models also
+        // come back in the same test step, key still unsaved.
+        let molly = MockMollyServer::start(MollyMode::WithModels).await;
+        let gen = models::profiles::save_profile(
+            &store,
+            &secrets,
+            &models::profiles::SaveProfileInput {
+                label: "Typed key gen".to_string(),
+                kind: models::profiles::KIND_GENERATION.to_string(),
+                base_url: molly.base_url(),
+                ..Default::default()
+            },
+        )
+        .expect("save generation profile without key");
+        let gen_result = connection_test_for(
+            &store,
+            &secrets,
+            Some(&gen.id),
+            Some("unsaved-gen-key"),
+            None,
+            "",
+            "",
+        )
+        .await
+        .expect("generation test runs");
+        assert!(gen_result.ok, "message: {}", gen_result.message);
+        assert_eq!(gen_result.models.len(), 2);
+        assert_eq!(gen_result.listed_count, 2);
+        assert!(
+            gen_result.message.contains("found 2 model(s)"),
+            "{:?}",
+            gen_result.message
+        );
+        assert!(
+            !models::profiles::profile_has_key(&secrets, &gen.id),
+            "unsaved typed key must not be persisted by a test"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Filtered flavour: when the provider does report modalities,
+    /// the test message counts (listed vs picture-capable) match
+    /// the returned picker list exactly.
+    #[tokio::test]
+    async fn test_with_reported_modalities_counts_match_the_picker_list() {
+        use crate::secrets::MemorySecretStore;
+        use crate::testsupport::{MockOpenAiServer, OpenAiMode};
+
+        let server = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let provider = OpenAiCompatibleProvider::new(&server.base_url(), "probe", None);
+        let raw = provider.list_models().await.expect("list models");
+        let selection = models::catalog_from_raw(raw.iter().map(|m| (m.id.as_str(), m.vision)));
+        assert!(!selection.unfiltered);
+        assert_eq!(selection.listed_count, 3);
+        // vision-a (reported) + gpt-4o (known list); text-only-b out.
+        assert_eq!(selection.candidates.len(), 2);
+
+        let root =
+            std::env::temp_dir().join(format!("molly-test-filtered-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(root.clone()).expect("store");
+        let secrets = MemorySecretStore::default();
+        let result = connection_test_for(
+            &store,
+            &secrets,
+            None,
+            Some("typed-key"),
+            Some(&server.base_url()),
+            models::profiles::KIND_CHAT,
+            models::profiles::ADAPTER_PROTOCOL,
+        )
+        .await
+        .expect("unsaved-form test runs without a profile");
+        assert!(result.ok, "message: {}", result.message);
+        assert!(!result.unfiltered);
+        assert_eq!(result.listed_count, 3);
+        assert_eq!(result.models.len(), 2);
+        assert!(
+            result
+                .message
+                .contains("listed 3 model(s), 2 can see pictures"),
+            "{:?}",
+            result.message
+        );
+        assert!(store.list_profiles().expect("profiles").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Milestone 1 acceptance: create a workspace, run `generate`
