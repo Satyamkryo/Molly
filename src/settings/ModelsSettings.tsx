@@ -1,28 +1,29 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import SettingsHeader from "./SettingsHeader";
 import { getTokenBudget, setTokenBudget } from "../agents/chat";
+import {
+  buildModelOptions,
+  cardStateFromProfile,
+  catalogHasUnreported,
+  catalogKeyFor,
+  connectionTestStatus,
+  defaultSlotIds,
+  fetchedCatalogStatus,
+  hydrateCardState,
+  profileIdForForm,
+  resolvePickerValue,
+  transientCatalogKey,
+  UNREPORTED_VISION_NOTE,
+  upsertProfile,
+  type CatalogModel,
+  type ConnectionTestResult,
+  type ProfileDto,
+  type Slot,
+  type SlotIds,
+} from "./modelsCatalog";
 
-export interface ProfileDto {
-  id: string;
-  label: string;
-  kind: string;
-  baseUrl: string;
-  modelId: string | null;
-  adapter: string;
-  optionsJson: string;
-  hasKey: boolean;
-  activeChat?: boolean;
-  createdAtMs: number;
-  updatedAtMs: number;
-}
-
-export interface CatalogModel {
-  profileId: string;
-  modelId: string;
-  visionCapable: boolean;
-  source: string;
-}
+export type { CatalogModel, ProfileDto } from "./modelsCatalog";
 
 interface ServiceCapabilities {
   protocol: string;
@@ -30,11 +31,6 @@ interface ServiceCapabilities {
   outputs: string[];
   supportsEdit: boolean;
   reportsProgress: boolean;
-}
-
-interface ConnectionTestResult {
-  ok: boolean;
-  message: string;
 }
 
 interface ExportDirView {
@@ -46,9 +42,6 @@ interface Props {
   onOpenAppearance: () => void;
   onChanged: () => void;
 }
-
-type Slot = "chat" | "image" | "model";
-type SlotIds = Record<Slot, string>;
 
 const SLOT_INFO: Record<
   Slot,
@@ -74,37 +67,6 @@ const SLOT_INFO: Record<
   },
 };
 
-function optionsOf(profile: ProfileDto | null): Record<string, unknown> {
-  if (!profile) return {};
-  try {
-    const parsed = JSON.parse(profile.optionsJson || "{}") as Record<string, unknown>;
-    return typeof parsed === "object" && parsed !== null ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function roleOf(profile: ProfileDto): string | null {
-  const role = optionsOf(profile).role;
-  return typeof role === "string" ? role : null;
-}
-
-function defaultSlotIds(profiles: ProfileDto[]): SlotIds {
-  const chats = profiles.filter((p) => p.kind === "chat");
-  const generation = profiles.filter((p) => p.kind === "generation");
-  const image =
-    generation.find((p) => ["image", "both"].includes(roleOf(p) ?? "")) ??
-    generation.find((p) => p.adapter !== "workflow") ??
-    generation[0];
-  const model =
-    generation.find((p) => ["model", "both"].includes(roleOf(p) ?? "")) ?? generation[0];
-  return {
-    chat: chats[0]?.id ?? "",
-    image: image?.id ?? "",
-    model: model?.id ?? "",
-  };
-}
-
 interface CardForm {
   id: string;
   label: string;
@@ -128,7 +90,7 @@ interface SlotCardProps {
   nonce: number;
   onSelectConnection: (id: string) => void;
   onSave: (slot: Slot, form: CardForm) => void;
-  onTest: (profile: ProfileDto) => void;
+  onTest: (slot: Slot, form: CardForm) => void;
   onDelete: (profile: ProfileDto) => void;
   onFetchModels: (profile: ProfileDto) => void;
   onAddManual: (profile: ProfileDto, modelId: string) => void;
@@ -155,30 +117,43 @@ function SlotCard(props: SlotCardProps) {
     onCapabilities,
   } = props;
   const info = SLOT_INFO[slot];
-  const options = optionsOf(profile);
-  const [label, setLabel] = useState(profile?.label ?? "");
-  const [baseUrl, setBaseUrl] = useState(profile?.baseUrl ?? "");
+  const initial = cardStateFromProfile(slot, profile);
+  const [label, setLabel] = useState(initial.label);
+  const [baseUrl, setBaseUrl] = useState(initial.baseUrl);
   const [apiKey, setApiKey] = useState("");
-  const [modelId, setModelId] = useState(profile?.modelId ?? "");
-  const [connectionType, setConnectionType] = useState<string>(() => {
-    if (slot === "chat") {
-      return typeof options.connectionType === "string"
-        ? options.connectionType
-        : profile?.baseUrl.includes("localhost") || profile?.baseUrl.includes("127.0.0.1")
-          ? "local"
-          : "openai-compatible";
-    }
-    if (slot === "image") return "protocol";
-    return profile?.adapter === "workflow" ? "workflow" : "protocol";
-  });
-  const [workflowPath, setWorkflowPath] = useState<string>(
-    typeof options.workflowPath === "string" ? options.workflowPath : "",
-  );
+  const [modelId, setModelId] = useState(initial.modelId);
+  const [connectionType, setConnectionType] = useState<string>(initial.connectionType);
+  const [workflowPath, setWorkflowPath] = useState<string>(initial.workflowPath);
   const [manualModel, setManualModel] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
 
+  // Hydrate when the profile this card shows changes identity.
+  // Saving remounts the card before the refreshed profile list
+  // lands, which used to leave the fields blank even though the
+  // connection saved fine; this fills them from the saved
+  // profile without ever clobbering typing for the same profile.
+  const hydratedIdRef = useRef<string | null>(profile?.id ?? null);
+  useEffect(() => {
+    const { state, hydratedId } = hydrateCardState(slot, profile, hydratedIdRef.current, {
+      label,
+      baseUrl,
+      modelId,
+      connectionType,
+      workflowPath,
+    });
+    hydratedIdRef.current = hydratedId;
+    if (state.label !== label) setLabel(state.label);
+    if (state.baseUrl !== baseUrl) setBaseUrl(state.baseUrl);
+    if (state.modelId !== modelId) setModelId(state.modelId);
+    if (state.connectionType !== connectionType) setConnectionType(state.connectionType);
+    if (state.workflowPath !== workflowPath) setWorkflowPath(state.workflowPath);
+    // profile identity is the trigger; field values are read
+    // through the pure helper above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profile]);
+
   const form = (): CardForm => ({
-    id: profile?.id ?? "",
+    id: profileIdForForm(profile),
     label: label.trim(),
     baseUrl: baseUrl.trim(),
     apiKey,
@@ -187,22 +162,17 @@ function SlotCard(props: SlotCardProps) {
     workflowPath: workflowPath.trim(),
   });
 
-  const badge = !profile
-    ? { text: "Not connected", tone: "muted" }
-    : testOk === true
+  const badge =
+    testOk === true
       ? { text: "Connected", tone: "success" }
       : testOk === false
         ? { text: "Needs attention", tone: "warning" }
-        : { text: "Saved", tone: "success" };
+        : !profile
+          ? { text: "Not connected", tone: "muted" }
+          : { text: "Saved", tone: "success" };
 
-  const modelOptions = Array.from(
-    new Map(
-      [
-        ...(modelId ? [{ modelId, visionCapable: false }] : []),
-        ...catalog.map((m) => ({ modelId: m.modelId, visionCapable: m.visionCapable })),
-      ].map((m) => [m.modelId, m]),
-    ).values(),
-  );
+  const modelOptions = buildModelOptions(modelId, catalog);
+  const unreported = catalogHasUnreported(catalog);
 
   return (
     <section className="model-card" aria-label={info.title}>
@@ -320,7 +290,7 @@ function SlotCard(props: SlotCardProps) {
             <label htmlFor={`${slot}-model`}>Model</label>
             <select
               id={`${slot}-model`}
-              value={modelId}
+              value={resolvePickerValue(modelId, catalog)}
               onChange={(e) => setModelId(e.target.value)}
               aria-label="Chat model"
             >
@@ -333,7 +303,9 @@ function SlotCard(props: SlotCardProps) {
               ))}
             </select>
             <span className="model-field-hint">
-              Only models that accept image input are listed.
+              {unreported
+                ? UNREPORTED_VISION_NOTE
+                : "Only models that accept image input are listed."}
             </span>
           </div>
         ) : catalog.length > 0 ? (
@@ -341,7 +313,7 @@ function SlotCard(props: SlotCardProps) {
             <label htmlFor={`${slot}-model`}>Model</label>
             <select
               id={`${slot}-model`}
-              value={modelId}
+              value={resolvePickerValue(modelId, catalog)}
               onChange={(e) => setModelId(e.target.value)}
               aria-label={`${info.title} model`}
             >
@@ -466,9 +438,11 @@ function SlotCard(props: SlotCardProps) {
           <button
             type="button"
             className="btn"
-            disabled={!profile}
-            title={profile ? undefined : "Save the connection first, then test it"}
-            onClick={() => profile && onTest(profile)}
+            disabled={busy || !baseUrl.trim()}
+            title={
+              !baseUrl.trim() ? "Add the service address first, then test it" : undefined
+            }
+            onClick={() => onTest(slot, form())}
           >
             Test connection
           </button>
@@ -594,9 +568,14 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
           apiKey: form.apiKey,
         },
       });
+      // Merge the saved profile in immediately and only remount
+      // the cards after the reload below, so the remounted card
+      // hydrates from the saved profile (label and all) instead
+      // of mounting blank against a not-yet-loaded list.
+      setProfiles((prev) => upsertProfile(prev, saved));
       setSelected((prev) => ({ ...prev, [slot]: saved.id }));
-      setNonce((n) => n + 1);
       await load();
+      setNonce((n) => n + 1);
       onChanged();
       setStatus(
         saved.id,
@@ -615,16 +594,8 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
             profileId: saved.id,
           });
           setCatalogs((prev) => ({ ...prev, [saved.id]: models }));
-          if (models.length > 0 && !form.modelId.trim()) {
-            setStatus(
-              saved.id,
-              `Saved. Molly found ${models.length} model(s) that can see pictures — pick one above, then Save.`,
-            );
-          } else if (models.length === 0 && !form.modelId.trim()) {
-            setStatus(
-              saved.id,
-              "Saved. That service listed no picture-capable models Molly can use — add one by hand below, or fetch again.",
-            );
+          if (!form.modelId.trim()) {
+            setStatus(saved.id, `Saved. ${fetchedCatalogStatus("chat", models)}`);
           }
         } catch (error) {
           setStatus(
@@ -639,10 +610,7 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
           });
           setCatalogs((prev) => ({ ...prev, [saved.id]: models }));
           if (models.length > 0) {
-            setStatus(
-              saved.id,
-              `Saved. Molly found ${models.length} model(s) from that service — pick one above, then Save again.`,
-            );
+            setStatus(saved.id, `Saved. ${fetchedCatalogStatus("generation", models)}`);
           }
         } catch (error) {
           setStatus(saved.id, `Saved. ${String(error)}`);
@@ -665,8 +633,8 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
         image: prev.image === profile.id ? "" : prev.image,
         model: prev.model === profile.id ? "" : prev.model,
       }));
-      setNonce((n) => n + 1);
       await load();
+      setNonce((n) => n + 1);
       onChanged();
     } catch (error) {
       setStatus(profile.id, String(error));
@@ -675,17 +643,35 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
     }
   };
 
-  const test = async (profile: ProfileDto) => {
-    setStatus(profile.id, "Checking…");
+  // Test connection uses the form as typed — including a key
+  // that has not been saved yet (in memory only; only Save
+  // persists a key) — and fills the picker from the same result
+  // the status line counts from.
+  const test = async (slot: Slot, form: CardForm) => {
+    const statusKey = form.id || slot;
+    const kind = slot === "chat" ? "chat" : "generation";
+    const adapter =
+      slot === "model" && form.connectionType === "workflow" ? "workflow" : "protocol";
+    setStatus(statusKey, "Checking…");
     try {
       const result = await invoke<ConnectionTestResult>("test_profile", {
-        profileId: profile.id,
+        profileId: form.id || null,
+        apiKey: form.apiKey.trim() ? form.apiKey : null,
+        baseUrl: form.baseUrl,
+        kind,
+        adapter,
       });
-      setTestOk((prev) => ({ ...prev, [profile.id]: result.ok }));
-      setStatus(profile.id, result.message);
+      setTestOk((prev) => ({ ...prev, [statusKey]: result.ok }));
+      if (result.ok && result.models.length > 0) {
+        setCatalogs((prev) => ({
+          ...prev,
+          [catalogKeyFor(form.id || null, slot)]: result.models,
+        }));
+      }
+      setStatus(statusKey, connectionTestStatus(result, kind, adapter));
     } catch (error) {
-      setTestOk((prev) => ({ ...prev, [profile.id]: false }));
-      setStatus(profile.id, String(error));
+      setTestOk((prev) => ({ ...prev, [statusKey]: false }));
+      setStatus(statusKey, String(error));
     }
   };
 
@@ -722,13 +708,7 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
       setCatalogs((prev) => ({ ...prev, [profile.id]: models }));
       setStatus(
         profile.id,
-        models.length > 0
-          ? slot === "chat"
-            ? `Found ${models.length} picture-capable model(s). Pick one above, then Save.`
-            : `Found ${models.length} model(s) from that service. Pick one above, then Save.`
-          : slot === "chat"
-            ? "That service listed no picture-capable models Molly can use. Add one by hand below."
-            : "That service listed no models. Add one by hand below.",
+        fetchedCatalogStatus(slot === "chat" ? "chat" : "generation", models),
       );
     } catch (error) {
       setStatus(profile.id, String(error));
@@ -810,14 +790,25 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
         profile={profile}
         candidates={candidatesFor(slot)}
         selectedId={selected[slot]}
-        catalog={profile ? catalogs[profile.id] ?? [] : []}
+        catalog={
+          profile
+            ? catalogs[profile.id] ?? []
+            : catalogs[transientCatalogKey(slot)] ?? []
+        }
         busy={busy}
         sharedNote={sharedNote(slot)}
         statusText={profile ? statusByProfile[profile.id] ?? null : statusByProfile[slot] ?? null}
-        testOk={profile ? testOk[profile.id] ?? null : null}
+        testOk={profile ? testOk[profile.id] ?? null : testOk[slot] ?? null}
         nonce={nonce}
         onSelectConnection={(id) => {
           setSelected((prev) => ({ ...prev, [slot]: id }));
+          if (id === "") {
+            setCatalogs((prev) => {
+              const next = { ...prev };
+              delete next[transientCatalogKey(slot)];
+              return next;
+            });
+          }
           setNonce((n) => n + 1);
         }}
         onSave={save}
