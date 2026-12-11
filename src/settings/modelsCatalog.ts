@@ -146,7 +146,9 @@ export function initialConnectionType(
     if (typeof options.connectionType === "string" && options.connectionType) {
       return options.connectionType;
     }
-    return profile?.adapter === "openai" ? "openai" : "protocol";
+    // New picture connections default to the OpenAI-compatible
+    // endpoint (the common case); saved profiles keep their type.
+    return !profile ? "openai" : profile.adapter === "openai" ? "openai" : "protocol";
   }
   return profile?.adapter === "workflow" ? "workflow" : "protocol";
 }

@@ -121,3 +121,90 @@ key (no key was read or used in this session; the shape-debug
 flag above is the way to capture its exact `/models` spelling).
 If that spelling is one the parser still misses, the fallback
 picker still offers every chat-like model for manual choice.
+
+---
+
+## Follow-up: Image and 3D cards (per-card profiles, filtered pickers, OpenAI images)
+
+Root causes from the owner's Meta screenshots: generation cards
+shared profiles through a `role: both` idea (hence the
+“same connection also makes 3D models” bar), the Image card listed
+the service's whole model list unfiltered, its only connection type
+was the Molly protocol (wrong for an OpenAI-compatible endpoint),
+and card copy restated the obvious.
+
+What changed:
+
+- **Per-card profiles.** The shared-connection bar and the
+  `both` role are gone from the UI. Each card lists only its own
+  profiles (chat kind; generation by saved card role), and saving
+  always writes that card's role. Backend resolution mirrors this:
+  a picture-only profile is never used for 3D and vice versa.
+  Legacy handling (simplest safe approach): at startup,
+  `split_shared_generation_profiles` splits any saved `role:
+  "both"` profile into two independent profiles — the original
+  becomes the picture profile, a copy becomes the 3D profile with
+  the same label/address/model/catalog and the key copied through
+  the credential store (never printed). Legacy profiles with no
+  role keep working for both flows in the backend but are shown
+  only on the picture card (the first card they fit).
+- **Filtered pickers per card.** `catalog_from_raw_kind` applies,
+  in order: provider-reported outputs (image output / 3D-GLB
+  output parsed from `/models` entries), then id type words
+  (image/diffusion/flux/sdxl for pictures; 3d/mesh/glb/trellis/
+  shape for 3D; chat-like minus those words for chat), then the
+  full list flagged unreported with a per-card plain note.
+  A “Show all models” toggle appears when the service listed more
+  than the picker shows. Tests cover five shapes per generation
+  kind plus the Meta-like mixed list (`muse-image-1.0` now appears
+  only on the Image card, chat models only on Chat).
+- **Short copy.** Status lines are one short sentence built from
+  the same counts as the picker (“Connected. Listed 5; 1 image
+  models.” / “Listed 5; 2 look like chat models.”); the
+  “Fetched from your service…” hint, “pick one above, then Save”
+  and redundant “Saved.” sentences are gone. Badges and real
+  errors remain.
+- **OpenAI-compatible images adapter** (`adapters/openai_images.rs`):
+  the Image card offers “OpenAI-compatible endpoint” (the default
+  for new picture connections) alongside “Molly service protocol”.
+  It POSTs `{base}/images/generations` with model/prompt/`n=1`/
+  `size`/`response_format: b64_json`, decodes `b64_json`, or
+  downloads a returned `url` only from the same host (redirects
+  never followed); auth uses the stored key with net.rs timeouts,
+  plain status errors and no body echo; cancellation is honoured.
+  It implements the new `ImageService` seam beside the protocol
+  client, so the Artist reference-picture flow (including
+  revisions, as whole-picture regeneration) is unchanged. Test
+  connection for this type is the `/models` list. Mock tests:
+  b64 success (asserting the submitted model/body), same-host URL,
+  other-host refusal, 401/429/500 mapping without key echo,
+  pre-cancelled sends nothing, model field omitted when unset.
+- **Chosen model actually sent.** OpenAI images: the `model`
+  field above. Molly protocol: the optional top-level `model`
+  submission field (request wins, then the client's configured
+  model, omitted when unset — existing client tests cover carry
+  and omission, and `deploy/reference_server.py` was verified to
+  echo it: submits/polls show the chosen model, `null` when
+  omitted). A core test proves a reference picture through the
+  OpenAI adapter stores an image version with the chosen model
+  in the submitted body.
+
+Live verification (temp `MOLLY_HOME`, mock OpenAI-compatible
+server with chat models + `muse-image-1.0` + `trellis-3d`):
+each card's Test connection filled only its own kind — Chat:
+`muse-ember-1.1`, `muse-spark-1.3`; Image: `muse-image-1.0`
+only, “Listed 5; 1 image models.”, Show-all toggle present, no
+shared-connection bar; 3D: `trellis-3d`, `mesh-gen-2`,
+“Listed 4; 2 3D models.” Screenshots:
+`docs/screens/models-cards-chat.png`,
+`docs/screens/models-cards-image.png`,
+`docs/screens/models-cards-3d.png` (inspected). The three shot
+profiles were removed afterwards (credentials deleted with them).
+
+Not verified: a live Meta image call with the owner's key. With
+type “OpenAI-compatible endpoint”, the typed base URL
+(`https://api.meta.ai/v1`) and `muse-image-1.0` selected, the
+adapter sends exactly the documented generations request; any
+service-side rejection surfaces as the plain status sentences
+above (401 key, 429 slow-down, 5xx trouble) with the key never
+echoed.
