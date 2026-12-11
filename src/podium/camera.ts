@@ -119,7 +119,7 @@ export function fitDistance(
   const vertical = (fovDegrees * Math.PI) / 180;
   const horizontal = 2 * Math.atan(Math.tan(vertical / 2) * Math.max(aspect, 0.01));
   const half = Math.min(vertical, horizontal) / 2;
-  return (safeRadius / Math.sin(half)) * 1.05;
+  return (safeRadius / Math.sin(half)) * 1.25;
 }
 
 /** Bounding-sphere radius from model bounds (half the diagonal). */

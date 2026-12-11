@@ -18,6 +18,7 @@ interface Props {
 export default function ImageCard({ card, onOpen, onApprove }: Props) {
   const approved = card.approvedVersionId !== null && card.approvedVersionId === card.versionId;
   const versionIndex = card.versionId ? card.versions.indexOf(card.versionId) + 1 : 0;
+  const stageSentence = /[.!?]$/.test(card.stage) ? card.stage : `${card.stage}.`;
 
   return (
     <div className="reference-card" aria-label="Reference image">
@@ -58,13 +59,13 @@ export default function ImageCard({ card, onOpen, onApprove }: Props) {
           </p>
         ) : (
           <p className="reference-note">
-            {card.stage}
-            {card.state === "creating" && card.percent !== null ? ` · ${card.percent}%` : ""}
-            {card.state === "ready" && approved
-              ? " The 3D model will use this version."
-              : card.state === "ready"
-                ? " Comment on it, or approve this version for the 3D model."
-                : ""}
+            {card.state === "creating" && card.percent !== null
+              ? `${card.stage} · ${card.percent}%`
+              : card.state === "ready" && approved
+                ? `${stageSentence} The 3D model will use this version.`
+                : card.state === "ready"
+                  ? `${stageSentence} Comment on it, or approve this version for the 3D model.`
+                  : stageSentence}
           </p>
         )}
         {card.state === "ready" ? (

@@ -54,6 +54,10 @@ a {
 }
 button {
   cursor: pointer;
+  /* Buttons do not inherit colour by default; without this, labels
+     inside buttons render in the UA default instead of the token
+     colour set on their container (the invisible sidebar titles). */
+  color: inherit;
 }
 button:disabled {
   opacity: 0.45;
@@ -357,6 +361,7 @@ button:disabled {
   display: flex;
   align-items: center;
   text-align: left;
+  color: inherit;
 }
 .chat-row-title {
   font-size: 14px;
@@ -375,7 +380,9 @@ button:disabled {
   color: var(--running);
 }
 .chat-row-status.tone-success {
-  color: var(--success);
+  /* The success token falls below 4.5:1 on the light theme's sidebar
+     background, so the word carries the state in ink instead. */
+  color: var(--ink);
 }
 .chat-row-status.tone-muted {
   color: var(--ink-muted);
@@ -2066,6 +2073,33 @@ button:disabled {
   }
   .gallery-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 1024px) {
+  /* Rail only: the chat list would starve the main panel and podium.
+     (After the 1100px block so its sidebar widths do not win.) */
+  .sidebar,
+  .app-shell.podium-open .sidebar {
+    width: 52px;
+  }
+  .sidebar .chat-list-panel,
+  .sidebar .rail-fade {
+    display: none;
+  }
+  /* Share the small window: neither the chat nor the podium is
+     squeezed below a usable width at the 900px minimum. */
+  .main-panel {
+    min-width: 260px;
+  }
+  .podium {
+    min-width: 300px;
+    flex-basis: 340px;
+  }
+  /* The preset row would wrap into the gizmo's corner; orbit and the
+     gizmo itself remain, and full view keeps the presets. */
+  .podium-views {
+    display: none;
   }
 }
 

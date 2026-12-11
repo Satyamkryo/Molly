@@ -23,6 +23,10 @@ asset, one pending job), a robot workspace, and saved profiles.
 - `docs/screens/ui-gallery.png` — All tab (1 image, 3 GLB versions)
 - `docs/screens/ui-appearance.png` — Charcoal Teal selected
 - `docs/screens/ui-appearance-light.png` — Ivory Orange (light) selected
+- `docs/screens/ui-podium-full.png` — podium full view
+- `docs/screens/ui-connect-a-model.png` — opening screen with no chat model connected
+- `docs/screens/ui-main-900x600.png`, `ui-conversation-900x600.png`,
+  `ui-podium-900x600.png`, `ui-settings-models-900x600.png` — minimum window size
 
 Smoke tests run against the seeded store through the real UI: Export GLB
 created `Worn-treasure-chest-v2.glb` in the Downloads folder with the
@@ -203,9 +207,10 @@ viewer HUD (triangles/fps) now shows only in dev builds with
 ## Verification
 
 - `npm run build` — pass
-- `npm test` — pass (45 tests; added composer keys, theme
-  apply/persist, sidebar filtering/selection, gallery building/
-  filtering, podium toggle and workspace-reset tests)
+- `npm test` — pass (46 tests; added composer keys, theme
+  apply/persist, sidebar contrast against tokens.json, sidebar
+  filtering/selection, gallery building/filtering, podium toggle and
+  workspace-reset tests)
 - `cargo test` — pass (146 passed, 3 ignored: credential-manager smoke
   test and the two manual seed tests)
 - `cargo clippy --all-targets -- -D warnings` — pass
@@ -219,6 +224,40 @@ viewer HUD (triangles/fps) now shows only in dev builds with
   validated GLB in Downloads; theme persisted in the store across
   reload with the cache cleared.
 
+## Review fix pass (m5b-fix1)
+
+- **Sidebar contrast:** inactive chat names rendered in the UA default
+  button colour (near-black on dark), because buttons do not inherit
+  `color`. Buttons now inherit, and chat rows explicitly use
+  `var(--ink-muted)`. A new test reads `design/design-system/tokens.json`
+  and asserts `--ink-muted`, `--running` and `--ink` are all >= 4.5:1
+  against the `--podium` sidebar background in all 8 themes (minima:
+  ink-muted 5.25, running 4.53, ink 13.0), and that the generated
+  `tokens.ts` copy matches. The sidebar "Ready" status uses `--ink`
+  because the success token is 3.99:1 on the light theme's podium
+  background; the word carries the state. All affected screenshots
+  re-captured and checked.
+- **Copy:** the reference card note now punctuates the stage sentence
+  ("Reference image ready. Comment on it, …"). Every user-visible
+  string in the new screens was re-read; no other missing-punctuation
+  or duplicated-word cases were found.
+- **Gizmo overlap:** the axis gizmo now sits higher in its corner
+  (margin 196px from the bottom), clear of the preset/export rows at
+  1440x900, in full view, and at 900x600 (where the preset row is
+  hidden so the taller wrapped controls cannot reach it). The fit
+  margin was raised (1.05 → 1.25, camera test updated) after the
+  full-view fit cropped the model.
+- **900x600 pass:** captured Main, Conversation, Podium and Settings
+  at the minimum size. Fixed: sidebar becomes rail-only at <=1024px
+  (its list would starve the panels), the chat/podium split shares the
+  width (chat min 260px, podium basis 340px), and the podium preset
+  row hides at small widths. No horizontal overflow at 900px
+  (measured `scrollWidth == clientWidth` on each screen).
+- **Connect-a-model state and podium full view:** captured and
+  inspected (`ui-connect-a-model.png`, `ui-podium-full.png`); both
+  match the designs, and the connect card's button navigates to
+  Settings and back without losing the opening screen.
+
 ## Still unverified
 
 - Live provider round-trips (chat streaming, generation, reference
@@ -231,7 +270,4 @@ viewer HUD (triangles/fps) now shows only in dev builds with
 - The native attach picker dialog in the packaged app (the browser
   fallback path is code-complete but was not driven end-to-end).
 - "Show in folder" (opens Explorer) was not clicked during smoke tests.
-- The "Connect a model" opening state and podium full view are
-  implemented but were not screenshot-captured; the 900x600 minimum
-  size has CSS breakpoints but no screenshot pass.
 - A full screen-reader pass (labels/focus/live region are in place).

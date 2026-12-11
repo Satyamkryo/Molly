@@ -88,8 +88,8 @@ describe("fit distance", () => {
   it("fits a sphere of the given radius with margin", () => {
     const dist = fitDistance(2, 45);
     expect(dist).toBeGreaterThan(2);
-    // radius / sin(fov/2) * 1.05 with a square aspect.
-    expect(dist).toBeCloseTo((2 / Math.sin((45 * Math.PI) / 360)) * 1.05, 6);
+    // radius / sin(fov/2) * 1.25 with a square aspect.
+    expect(dist).toBeCloseTo((2 / Math.sin((45 * Math.PI) / 360)) * 1.25, 6);
   });
 
   it("grows with the model radius", () => {
