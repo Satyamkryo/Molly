@@ -4,3 +4,4 @@
 //! here claims a real generation until one is verified end to end.
 
 pub mod comfyui;
+pub mod openai_images;

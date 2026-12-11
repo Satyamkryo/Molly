@@ -321,6 +321,79 @@ impl ModelBackend for ProtocolModelBackend {
     }
 }
 
+/// One reference-picture service behind the Artist flow: the
+/// Molly service protocol client and the OpenAI-compatible images
+/// adapter both implement it. `generate_image` returns picture
+/// bytes; errors are plain sentences safe to show (and settle the
+/// card with). Region edits are reported separately because only
+/// the protocol service can offer them.
+#[async_trait]
+pub trait ImageService: Send + Sync {
+    async fn region_edit_supported(&self) -> Result<bool, String>;
+    async fn generate_image(
+        &self,
+        remote_id: &str,
+        prompt: &str,
+        images: &[String],
+        params: serde_json::Value,
+        cancelled: &AtomicBool,
+        progress: &ProgressCallback,
+    ) -> Result<Vec<u8>, String>;
+}
+
+#[async_trait]
+impl ImageService for MollyServiceClient {
+    async fn region_edit_supported(&self) -> Result<bool, String> {
+        self.capabilities()
+            .await
+            .map(|caps| caps.supports_region_edit)
+            .map_err(|error| error.to_string())
+    }
+
+    async fn generate_image(
+        &self,
+        remote_id: &str,
+        prompt: &str,
+        images: &[String],
+        params: serde_json::Value,
+        cancelled: &AtomicBool,
+        progress: &ProgressCallback,
+    ) -> Result<Vec<u8>, String> {
+        let request = SubmitJobRequest {
+            id: remote_id.to_string(),
+            prompt: Some(prompt.to_string()),
+            images: images.to_vec(),
+            params,
+            model: None,
+        };
+        self.submit_and_wait(&request, cancelled, progress, None, None)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[async_trait]
+impl ImageService for crate::adapters::openai_images::OpenAiImageClient {
+    async fn region_edit_supported(&self) -> Result<bool, String> {
+        // The generations endpoint only makes whole pictures; a
+        // revision prompt still works (other details may change),
+        // which the core already explains to the user.
+        Ok(false)
+    }
+
+    async fn generate_image(
+        &self,
+        _remote_id: &str,
+        prompt: &str,
+        _images: &[String],
+        _params: serde_json::Value,
+        cancelled: &AtomicBool,
+        _progress: &ProgressCallback,
+    ) -> Result<Vec<u8>, String> {
+        self.generate_image_bytes(prompt, cancelled).await
+    }
+}
+
 /// The conversation core shared by commands and tests.
 pub struct ConversationCore {
     store: Store,
@@ -845,7 +918,7 @@ impl ConversationCore {
         &self,
         card: &ImageCard,
         brief_prompt_text: &str,
-        client: &MollyServiceClient,
+        client: &dyn ImageService,
         sink: &DeliverySink,
     ) -> Result<ImageCard, String> {
         self.run_image_generation(
@@ -869,7 +942,7 @@ impl ConversationCore {
         parent_version_id: &str,
         region: Region,
         comment: &str,
-        client: &MollyServiceClient,
+        client: &dyn ImageService,
         sink: &DeliverySink,
     ) -> Result<ImageCard, String> {
         // The caller has already published CardStarted, so every
@@ -880,11 +953,10 @@ impl ConversationCore {
             Ok(region) => region,
             Err(error) => return Err(self.fail_image_card_delivery(card, error, sink)),
         };
-        let capabilities = match client.capabilities().await {
-            Ok(capabilities) => capabilities,
-            Err(error) => return Err(self.fail_image_card_delivery(card, error.to_string(), sink)),
+        let localized_supported = match client.region_edit_supported().await {
+            Ok(supported) => supported,
+            Err(error) => return Err(self.fail_image_card_delivery(card, error, sink)),
         };
-        let localized_supported = capabilities.supports_region_edit;
         let context = ImageEditContext {
             parent_version_id: Some(parent_version_id.to_string()),
             region: Some(region),
@@ -900,7 +972,7 @@ impl ConversationCore {
         card: &ImageCard,
         request_text: &str,
         edit: &ImageEditContext,
-        client: &MollyServiceClient,
+        client: &dyn ImageService,
         sink: &DeliverySink,
     ) -> Result<ImageCard, String> {
         let workspace_id = card.workspace_id.clone();
@@ -988,13 +1060,7 @@ impl ConversationCore {
         } else {
             card.id.clone()
         };
-        let request = SubmitJobRequest {
-            id: remote_id,
-            prompt: Some(artist_prompt.clone()),
-            images: source_image.map(|i| vec![i]).unwrap_or_default(),
-            params,
-            model: None,
-        };
+        let images = source_image.map(|i| vec![i]).unwrap_or_default();
 
         let seen_percent: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));
         let progress_delivery = self.delivery.clone();
@@ -1033,7 +1099,14 @@ impl ConversationCore {
             });
         let cancelled = AtomicBool::new(false);
         let outcome = client
-            .submit_and_wait(&request, &cancelled, &progress, None, None)
+            .generate_image(
+                &remote_id,
+                &artist_prompt,
+                &images,
+                params,
+                &cancelled,
+                &progress,
+            )
             .await;
 
         match outcome {
@@ -2532,6 +2605,38 @@ mod tests {
                 model_id: "catalog-model".to_string(),
             })
         );
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn reference_picture_runs_through_the_openai_images_adapter() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let client = crate::adapters::openai_images::OpenAiImageClient::new(
+            &chat.base_url(),
+            Some("fake-key".to_string()),
+            Some("muse-image-1.0".to_string()),
+        );
+        let card = harness
+            .core
+            .begin_image_card(&harness.workspace_id, "Creating reference image")
+            .expect("card");
+        let done = harness
+            .core
+            .complete_reference_image(&card, "worn treasure chest", &client, &sink)
+            .await
+            .expect("reference picture completes");
+        assert_eq!(done.state, "ready");
+        let version_id = done.version_id.expect("image version on card");
+        let version = harness
+            .store
+            .get_version(&version_id)
+            .expect("version row")
+            .expect("version present");
+        assert_eq!(version.kind, "image");
+        // The submitted generations request carried the chosen model.
+        let body = chat.last_images_body().await.expect("images body");
+        assert_eq!(body["model"], "muse-image-1.0");
         let _ = std::fs::remove_dir_all(&harness.root);
     }
 

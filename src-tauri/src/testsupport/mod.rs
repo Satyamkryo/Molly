@@ -61,6 +61,18 @@ pub enum OpenAiMode {
     /// `/models` answers with ids only — no modality info at all,
     /// like a provider that never reports input types.
     ModelsWithoutModalities,
+    /// `/images/generations` answers with a `b64_json` PNG.
+    ImagesB64,
+    /// `/images/generations` answers with a same-host `url` PNG.
+    ImagesUrl,
+    /// `/images/generations` answers with another host's `url`.
+    ImagesOtherHost,
+    /// `/images/generations` answers 401 echoing the caller's key.
+    ImagesAuthFail,
+    /// `/images/generations` answers 429.
+    ImagesRateLimit,
+    /// `/images/generations` answers 500.
+    ImagesServerError,
 }
 
 pub struct MockOpenAiServer {
@@ -71,8 +83,10 @@ pub struct MockOpenAiServer {
 struct OpenAiState {
     mode: OpenAiMode,
     chat_requests: AtomicUsize,
+    images_requests: AtomicUsize,
     last_authorization: Mutex<Option<String>>,
     last_body: Mutex<Option<Value>>,
+    last_images_body: Mutex<Option<Value>>,
 }
 
 impl MockOpenAiServer {
@@ -80,12 +94,16 @@ impl MockOpenAiServer {
         let state = Arc::new(OpenAiState {
             mode,
             chat_requests: AtomicUsize::new(0),
+            images_requests: AtomicUsize::new(0),
             last_authorization: Mutex::new(None),
             last_body: Mutex::new(None),
+            last_images_body: Mutex::new(None),
         });
         let router = axum::Router::new()
             .route("/v1/chat/completions", post(openai_chat))
             .route("/v1/models", get(openai_models))
+            .route("/v1/images/generations", post(openai_images))
+            .route("/v1/images/result.png", get(openai_image_result))
             .with_state(state.clone());
         MockOpenAiServer {
             base_url: serve(router).await,
@@ -107,6 +125,14 @@ impl MockOpenAiServer {
 
     pub async fn last_request_body(&self) -> Option<Value> {
         self.state.last_body.lock().await.clone()
+    }
+
+    pub async fn images_request_count(&self) -> usize {
+        self.state.images_requests.load(Ordering::SeqCst)
+    }
+
+    pub async fn last_images_body(&self) -> Option<Value> {
+        self.state.last_images_body.lock().await.clone()
     }
 }
 
@@ -329,6 +355,70 @@ async fn openai_models(State(state): State<Arc<OpenAiState>>, headers: HeaderMap
         ]
     }))
     .into_response()
+}
+
+async fn openai_images(
+    State(state): State<Arc<OpenAiState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    state.images_requests.fetch_add(1, Ordering::SeqCst);
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        *state.last_authorization.lock().await = Some(auth.to_string());
+    }
+    *state.last_images_body.lock().await = Some(body.clone());
+    match state.mode {
+        OpenAiMode::ImagesAuthFail => {
+            let auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": format!("bad key in {auth}")})),
+            )
+                .into_response()
+        }
+        OpenAiMode::ImagesRateLimit => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": "slow down"})),
+        )
+            .into_response(),
+        OpenAiMode::ImagesServerError => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "boom"})),
+        )
+            .into_response(),
+        OpenAiMode::ImagesUrl => {
+            let host = headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("127.0.0.1")
+                .to_string();
+            Json(json!({"data": [{"url": format!("http://{host}/v1/images/result.png")}]}))
+                .into_response()
+        }
+        OpenAiMode::ImagesOtherHost => {
+            Json(json!({"data": [{"url": "https://other.example/pic.png"}]})).into_response()
+        }
+        _ => {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(fixture_png_1x1());
+            Json(json!({"data": [{"b64_json": b64}]})).into_response()
+        }
+    }
+}
+
+async fn openai_image_result() -> Response {
+    (
+        [(header::CONTENT_TYPE, "image/png")],
+        Bytes::from(fixture_png_1x1()),
+    )
+        .into_response()
 }
 
 // -- Mock Molly protocol server ----------------------------------------

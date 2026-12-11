@@ -387,6 +387,13 @@ async fn generation_backend(
     profile: &ConnectionProfile,
 ) -> Result<(Arc<dyn ModelBackend>, service_protocol::ServiceCapabilities), String> {
     let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
+    if profile.adapter == models::profiles::ADAPTER_OPENAI {
+        return Err(
+            "That service makes pictures, not 3D models. Connect a 3D service \
+             in Settings → Models."
+                .to_string(),
+        );
+    }
     if profile.adapter == models::profiles::ADAPTER_WORKFLOW {
         let provider = adapters::comfyui::ComfyUiGenerationProvider::new(
             &profile.base_url,
@@ -1379,10 +1386,10 @@ async fn generation_raw_models(
 
 /// The catalog entries (id, kind-relevant reported flag) for one
 /// generation list under `kind`.
-fn generation_entries<'a>(
-    raw: &'a [GenerationRawModel],
+fn generation_entries(
+    raw: &[GenerationRawModel],
     kind: models::CatalogKind,
-) -> Vec<(&'a str, Option<bool>)> {
+) -> Vec<(&str, Option<bool>)> {
     raw.iter()
         .map(|m| {
             (
@@ -1609,7 +1616,7 @@ async fn connection_test_for(
             "image" => Ok(models::CatalogKind::Image),
             "model3d" | "model" => Ok(models::CatalogKind::Model3d),
             "generation" => {
-                Ok(profile.map_or(models::CatalogKind::Any, |p| kind_for_generation_profile(p)))
+                Ok(profile.map_or(models::CatalogKind::Any, kind_for_generation_profile))
             }
             "" => match profile {
                 Some(p) if p.kind == models::profiles::KIND_CHAT => Ok(models::CatalogKind::Chat),
@@ -1829,6 +1836,20 @@ async fn service_capabilities(
         )?;
         return Ok(provider.capabilities());
     }
+    if profile.adapter == models::profiles::ADAPTER_OPENAI {
+        return Ok(service_protocol::ServiceCapabilities {
+            protocol: "openai-images".to_string(),
+            inputs: vec!["text".to_string()],
+            outputs: vec!["image".to_string()],
+            models: profile
+                .model_id
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        });
+    }
     let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
     let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?;
     client.capabilities().await.map_err(|e| e.to_string())
@@ -2037,6 +2058,27 @@ async fn confirm_generation(
     }
 }
 
+/// Builds the reference-picture service for one profile: the
+/// OpenAI-compatible images adapter, or the Molly service protocol
+/// client. The profile's chosen model rides along either way.
+fn image_service_for(
+    profile: &ConnectionProfile,
+    key: Option<String>,
+) -> Result<Arc<dyn agents::conversation::ImageService>, String> {
+    if profile.adapter == models::profiles::ADAPTER_OPENAI {
+        return Ok(Arc::new(adapters::openai_images::OpenAiImageClient::new(
+            &profile.base_url,
+            key,
+            profile.model_id.clone(),
+        )));
+    }
+    Ok(Arc::new(
+        service_protocol::MollyServiceClient::new(&profile.base_url, key)
+            .map_err(|_| agents::conversation::UNREACHABLE_IMAGE_SERVICE_MESSAGE.to_string())?
+            .with_model(profile.model_id.clone()),
+    ))
+}
+
 /// Starts one reference picture: the card appears as soon as the
 /// Artist starts, the image service runs in the background, and the
 /// same card is moved (one `card_moved` event) when it lands.
@@ -2057,9 +2099,7 @@ async fn start_reference_image(
         );
     }
     let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
-    let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)
-        .map_err(|_| agents::conversation::UNREACHABLE_IMAGE_SERVICE_MESSAGE.to_string())?
-        .with_model(profile.model_id.clone());
+    let service = image_service_for(&profile, key)?;
     let brief_text = agents::brief::load_brief(&state.store, &workspace_id)?
         .map(|b| agents::roles::prompt_from_brief(&b))
         .unwrap_or_else(|| "a reference picture for this workspace".to_string());
@@ -2082,7 +2122,7 @@ async fn start_reference_image(
     let card_for_task = card.clone();
     tokio::spawn(async move {
         let _ = core
-            .complete_reference_image(&card_for_task, &brief_text, &client, &sink)
+            .complete_reference_image(&card_for_task, &brief_text, service.as_ref(), &sink)
             .await;
     });
     Ok(card)
@@ -2136,8 +2176,7 @@ async fn comment_on_image(
         );
     }
     let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
-    let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?
-        .with_model(profile.model_id.clone());
+    let service = image_service_for(&profile, key)?;
     let sink = delivery_sink(app);
     state.core.deliver_event(
         DeliveryEvent::for_card(
@@ -2159,7 +2198,7 @@ async fn comment_on_image(
                 &parent_version_id,
                 region,
                 &comment,
-                &client,
+                service.as_ref(),
                 &sink,
             )
             .await;
