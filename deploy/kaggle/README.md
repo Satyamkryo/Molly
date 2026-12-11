@@ -12,14 +12,16 @@ As with Colab, a notebook page is not an endpoint. You need a
 process speaking Molly service protocol v1 plus a public HTTPS
 address that reaches it, saved in Molly.
 
-1. In a notebook with a GPU accelerator enabled, put your model
-   code and the protocol routes (see [`../README.md`](../README.md)).
-   The standard-library skeleton in
-   [`../reference_server.py`](../reference_server.py) can run
+1. In a notebook with a GPU accelerator enabled, set
+   `MOLLY_SERVICE_TOKEN` in the session **before** launching the
+   server, and save the same value as the profile API key in Molly.
+   The token is read at startup: if you started the server first,
+   restart it with the token configured before opening the tunnel.
+2. Put your model code and the protocol routes (see
+   [`../README.md`](../README.md)). The standard-library skeleton
+   in [`../reference_server.py`](../reference_server.py) can run
    once you implement `generate_glb()`; start it in the background
-   from a cell.
-2. Set `MOLLY_SERVICE_TOKEN` in the session; save the same value
-   as the profile API key in Molly.
+   from a cell (with `MOLLY_SERVICE_TOKEN` already set).
 3. Expose the port through a tunnel you control (for example a
    cloudflared tunnel or an equivalent). Only the tunnel HTTPS
    URL works as the Molly service address.

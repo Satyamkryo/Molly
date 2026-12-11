@@ -7,7 +7,7 @@ import {
   type AssetVersionView,
   type ExportOutcomeView,
 } from "./types";
-import { ChevronDownIcon, CompressIcon, CubeIcon, ExpandIcon, PanelIcon } from "../ui/icons";
+import { ChevronDownIcon, CompressIcon, CubeIcon, ExpandIcon } from "../ui/icons";
 
 interface PodiumProps {
   bundles: AssetBundleView[];
@@ -23,7 +23,6 @@ interface PodiumProps {
   showHud: boolean;
   exportOutcome: ExportOutcomeView | null;
   onSelectVersion: (version: AssetVersionView) => void;
-  onCollapse: () => void;
   onToggleFull: () => void;
   onExportSelected: () => void;
   onExportOriginal: () => void;
@@ -74,8 +73,8 @@ const VIEW_BUTTONS: { view: PresetView; label: string }[] = [
 
 /**
  * The podium (design Podium screen): the viewport fills the panel,
- * the asset name floats top-left, the version selector, full-view
- * toggle and collapse float top-right, and Export GLB floats
+ * the asset name floats top-left, the version selector and full-view
+ * toggle float top-right, and Export GLB floats
  * centred at the bottom. The design also shows rig and mesh
  * cleanup actions; those belong to later specs and are not built
  * here — the export row's layout leaves room for them.
@@ -95,7 +94,6 @@ export default function Podium(props: PodiumProps) {
     showHud,
     exportOutcome,
     onSelectVersion,
-    onCollapse,
     onToggleFull,
     onExportSelected,
     onExportOriginal,
@@ -220,14 +218,6 @@ export default function Podium(props: PodiumProps) {
               onClick={onToggleFull}
             >
               {full ? <CompressIcon size={16} /> : <ExpandIcon size={16} />}
-            </button>
-            <button
-              type="button"
-              className="podium-float-btn podium-collapse-btn"
-              aria-label="Collapse podium"
-              onClick={onCollapse}
-            >
-              <PanelIcon size={18} />
             </button>
           </div>
         </div>

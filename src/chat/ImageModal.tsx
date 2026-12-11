@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { ImageCardData, Region } from "./reducer";
+import { containRect, fractionFromPoint, type RectSize } from "./imageRect";
 import { MarkIcon, XIcon } from "../ui/icons";
 
 interface Props {
@@ -23,7 +24,10 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
   const [marking, setMarking] = useState(true);
   const [viewingId, setViewingId] = useState<string | null>(card.versionId);
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
+  const [frameSize, setFrameSize] = useState<RectSize>({ width: 0, height: 0 });
+  const [imgNatural, setImgNatural] = useState<RectSize>({ width: 0, height: 0 });
   const frameRef = useRef<HTMLDivElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
   const dragStart = useRef<{ x: number; y: number } | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
 
@@ -55,17 +59,65 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [card.versions.join(",")]);
 
-  const fractionFromEvent = (event: React.PointerEvent) => {
+  // Which version's bytes are actually on screen: a fetched thumb
+  // for the viewed version, or the card's pixels only when they
+  // belong to that same (current) version. Anything else is still
+  // loading (or failed to load) and must not be acted on.
+  const displayedVersionId = !viewingId
+    ? null
+    : thumbs[viewingId]
+      ? viewingId
+      : viewingId === card.versionId && card.imageDataUrl
+        ? viewingId
+        : null;
+  const pixelsLoaded = displayedVersionId !== null;
+  const shownUrl = pixelsLoaded
+    ? (thumbs[viewingId as string] ?? card.imageDataUrl ?? undefined)
+    : undefined;
+
+  // Track the frame size so the selection overlay can be placed
+  // over the visible (letterbox-excluded) picture rectangle.
+  useEffect(() => {
+    const frame = frameRef.current;
+    if (!frame) return;
+    const measure = () => {
+      const rect = frame.getBoundingClientRect();
+      setFrameSize({ width: rect.width, height: rect.height });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(frame);
+    return () => observer.disconnect();
+  }, []);
+
+  // Visible picture rect in client coordinates: the `contain`
+  // rectangle of the loaded image inside the frame. Falls back to
+  // the whole frame until the image reports its natural size.
+  const visibleRect = (): { x: number; y: number; width: number; height: number } | null => {
     const rect = frameRef.current?.getBoundingClientRect();
     if (!rect || rect.width === 0 || rect.height === 0) return null;
+    const img = imgRef.current;
+    const natural =
+      img && img.naturalWidth > 0
+        ? { width: img.naturalWidth, height: img.naturalHeight }
+        : imgNatural;
+    const placed = containRect({ width: rect.width, height: rect.height }, natural);
     return {
-      x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
-      y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height)),
+      x: rect.left + placed.x,
+      y: rect.top + placed.y,
+      width: placed.width,
+      height: placed.height,
     };
   };
 
+  const fractionFromEvent = (event: React.PointerEvent) => {
+    const rect = visibleRect();
+    if (!rect) return null;
+    return fractionFromPoint(event.clientX, event.clientY, rect.x, rect.y, rect);
+  };
+
   const onPointerDown = (event: React.PointerEvent) => {
-    if (!marking) return;
+    if (!marking || !pixelsLoaded) return;
     const point = fractionFromEvent(event);
     if (!point) return;
     dragStart.current = point;
@@ -95,15 +147,17 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
 
   const send = () => {
     const text = comment.trim();
-    if (!text || !viewingId) return;
+    if (!text || !viewingId || !pixelsLoaded) return;
     onComment(region ?? { x: 0, y: 0, width: 1, height: 1 }, text, viewingId);
     setComment("");
     setRegion(null);
     onClose();
   };
 
-  const shownUrl = (viewingId ? thumbs[viewingId] : undefined) ?? card.imageDataUrl ?? undefined;
   const viewingIndex = viewingId ? card.versions.indexOf(viewingId) + 1 : 0;
+  // Overlay placement over the visible picture rectangle (frame
+  // pixels), so the box aligns with the picture, not the letterbox.
+  const placed = containRect(frameSize, imgNatural);
   const approved = viewingId !== null && card.approvedVersionId === viewingId;
 
   return (
@@ -124,6 +178,7 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
                 type="button"
                 className={marking ? "btn btn-primary modal-mark-btn" : "btn modal-mark-btn"}
                 aria-pressed={marking}
+                disabled={!pixelsLoaded}
                 onClick={() => setMarking((v) => !v)}
               >
                 <MarkIcon size={16} />
@@ -140,6 +195,7 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
                     onClick={() => {
                       setViewingId(id);
                       setRegion(null);
+                      setImgNatural({ width: 0, height: 0 });
                     }}
                   >
                     Version {card.versions.indexOf(id) + 1}
@@ -162,19 +218,39 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
               }
             >
               {shownUrl ? (
-                <img src={shownUrl} alt="Reference picture of your model" draggable={false} />
+                <img
+                  ref={imgRef}
+                  src={shownUrl}
+                  alt="Reference picture of your model"
+                  draggable={false}
+                  onLoad={(e) =>
+                    setImgNatural({
+                      width: e.currentTarget.naturalWidth,
+                      height: e.currentTarget.naturalHeight,
+                    })
+                  }
+                />
               ) : (
                 <span className="silhouette modal-silhouette" aria-hidden="true" />
               )}
               {region ? (
                 <span
                   className="region-box"
-                  style={{
-                    left: `${region.x * 100}%`,
-                    top: `${region.y * 100}%`,
-                    width: `${region.width * 100}%`,
-                    height: `${region.height * 100}%`,
-                  }}
+                  style={
+                    imgNatural.width > 0 && frameSize.width > 0
+                      ? {
+                          left: `${placed.x + region.x * placed.width}px`,
+                          top: `${placed.y + region.y * placed.height}px`,
+                          width: `${region.width * placed.width}px`,
+                          height: `${region.height * placed.height}px`,
+                        }
+                      : {
+                          left: `${region.x * 100}%`,
+                          top: `${region.y * 100}%`,
+                          width: `${region.width * 100}%`,
+                          height: `${region.height * 100}%`,
+                        }
+                  }
                 >
                   <span className="region-badge" aria-hidden="true">
                     1
@@ -215,6 +291,7 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
             id="image-comment"
             className="modal-textarea"
             value={comment}
+            disabled={!pixelsLoaded}
             onChange={(e) => setComment(e.target.value)}
             placeholder="Say what should change."
             rows={4}
@@ -230,15 +307,15 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
             type="button"
             className="btn btn-primary modal-send"
             onClick={send}
-            disabled={!comment.trim() || !viewingId}
+            disabled={!comment.trim() || !viewingId || !pixelsLoaded}
           >
             Send to Molly
           </button>
           <button
             type="button"
             className="btn modal-approve"
-            disabled={!viewingId || approved}
-            onClick={() => viewingId && onApprove(viewingId)}
+            disabled={!viewingId || !pixelsLoaded || approved}
+            onClick={() => viewingId && pixelsLoaded && onApprove(viewingId)}
           >
             {approved ? "Approved picture" : "Approve this picture"}
           </button>

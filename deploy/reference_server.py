@@ -34,12 +34,16 @@ DEMO_CUBE = os.environ.get("MOLLY_DEMO_CUBE", "") == "1"
 # ---------------------------------------------------------------------------
 # TODO(owner): implement your real generation here.
 # ---------------------------------------------------------------------------
-def generate_glb(prompt, images_b64, params):
+def generate_glb(prompt, images_b64, params, cancelled=None):
     """Return GLB bytes for one job, or raise with a plain message.
 
     ``prompt`` is the text description (or None for image jobs),
     ``images_b64`` is a list of base64 reference images, ``params``
-    is Molly's extra parameters object. Load your model, run it,
+    is Molly's extra parameters object, and ``cancelled`` is a
+    ``threading.Event`` set when the client cancels this job: poll
+    ``cancelled.is_set()`` during long computations and stop early
+    (raise, or return — a result computed after cancellation is
+    discarded by the server either way). Load your model, run it,
     and return the .glb file bytes. Until this is implemented,
     jobs fail with a clear "backend not configured" error.
     """
@@ -121,11 +125,14 @@ CAPABILITIES = {
     "protocol": "molly/v1",
     "inputs": ["text", "image"],
     "outputs": ["glb"],
+    # Optional: model ids this service offers, shown in Molly's
+    # model picker. Replace with your real backend's names.
+    "models": ["demo-cube"],
     "supportsEdit": False,
     "supportsRegionEdit": False,
     "supportsMultiView": False,
     "supportsTexturing": False,
-    "reportsProgress": True,
+    "reportsProgress": False,
     "maxImages": 4,
 }
 
@@ -134,19 +141,32 @@ jobs_lock = threading.Lock()
 
 
 def run_job(job):
+    # The cancellation handle is wired to the same flag DELETE sets,
+    # so the active computation can stop instead of running to
+    # completion pointlessly. (Molly's own lease checks remain the
+    # backstop: a result that lands after cancellation/lease loss is
+    # rejected on her side and never becomes an asset version.)
+    cancelled = job["cancel_event"]
     try:
         if DEMO_CUBE:
             result = demo_cube_glb()
         else:
-            result = generate_glb(job["prompt"], job["images"], job["params"])
+            result = generate_glb(
+                job["prompt"], job["images"], job["params"], cancelled
+            )
+        if cancelled.is_set():
+            return  # cancelled mid-flight: discard the result
         # A real backend should validate these bytes are a GLB; the
         # demo writer above produces a valid one.
         with jobs_lock:
+            if job["cancelled"]:
+                return
             job["result"] = base64.b64encode(result).decode()
             job["error"] = None
     except Exception as exc:  # backend failure -> plain job error
         with jobs_lock:
-            job["error"] = str(exc)
+            if not job["cancelled"]:
+                job["error"] = str(exc)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -187,7 +207,9 @@ class Handler(BaseHTTPRequestHandler):
             "id": job["id"],
             "status": status,
             "stage": "Generating" if status == "running" else None,
-            "progress": 50 if status == "running" else (100 if status == "succeeded" else None),
+            # No measured progress in this skeleton: never invent a
+            # percentage (the client reports stage names only).
+            "progress": None,
             "error": job["error"],
         }
         return view
@@ -244,6 +266,7 @@ class Handler(BaseHTTPRequestHandler):
                     "params": body.get("params") or {},
                     "polls": 0,
                     "cancelled": False,
+                    "cancel_event": threading.Event(),
                     "result": None,
                     "error": None,
                 }
@@ -261,6 +284,7 @@ class Handler(BaseHTTPRequestHandler):
                 job = jobs.get(parts[3])
                 if job is not None:
                     job["cancelled"] = True
+                    job["cancel_event"].set()
             return self._send_json(200, {"id": parts[3], "status": "cancelled"})
         return self._send_json(404, {"error": "not found"})
 

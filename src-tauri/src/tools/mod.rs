@@ -420,40 +420,60 @@ pub async fn run_tool_job(
     };
 
     if let Some(bytes) = &output.blob_bytes {
-        let traits = inspect_glb_bytes(bytes).map_err(|e| {
-            ToolError::Message(format!("the tool produced an unreadable model: {e}"))
-        })?;
-
-        let asset = resolve_asset(store, request, input_version.as_ref())?;
-        let hash = store.store_blob(bytes)?;
-        let new_version = NewVersion {
-            id: uuid::Uuid::new_v4().to_string(),
-            asset_id: asset.id.clone(),
-            workspace_id: request.workspace_id.clone(),
-            parent_version_id: input_version.as_ref().map(|v| v.id.clone()),
-            blob_hash: hash,
-            kind: output.blob_kind.clone(),
-            mime: output.blob_mime.clone(),
-            tool_id: request.tool_id.clone(),
-            job_id: Some(claim.job.id.clone()),
-            params_json,
-            traits,
-            byte_len: bytes.len() as i64,
-            created_at_ms: system_now_ms(),
-        };
-        let version = store.create_version(new_version)?;
-        store.record_usage(
-            Some(&request.workspace_id),
-            Some(&claim.job.id),
-            Some(&request.tool_id),
-            "produced_bytes",
-            bytes.len() as i64,
-            "bytes",
-        )?;
-        outcome.job = engine.complete(&claim.job.id, &claim.lease_token, Some(&version.id))?;
-        outcome.asset = Some(asset);
-        outcome.version = Some(version);
-        return Ok(outcome);
+        // Validation/persistence failures before publication fail
+        // the job through the lease-aware path (never leaving it
+        // Running); the publication itself is one transaction —
+        // lease check + version insert + succeeded row — so a
+        // failure there writes nothing and is likewise failed
+        // lease-aware. Usage accounting is nonessential and runs
+        // after publication, outside the transaction.
+        let publish = (|| -> Result<(Asset, crate::store::AssetVersion, crate::jobs::Job)> {
+            let traits = inspect_glb_bytes(bytes).map_err(|e| {
+                ToolError::Message(format!("the tool produced an unreadable model: {e}"))
+            })?;
+            let asset = resolve_asset(store, request, input_version.as_ref())?;
+            let hash = store.store_blob(bytes)?;
+            let new_version = NewVersion {
+                id: uuid::Uuid::new_v4().to_string(),
+                asset_id: asset.id.clone(),
+                workspace_id: request.workspace_id.clone(),
+                parent_version_id: input_version.as_ref().map(|v| v.id.clone()),
+                blob_hash: hash,
+                kind: output.blob_kind.clone(),
+                mime: output.blob_mime.clone(),
+                tool_id: request.tool_id.clone(),
+                job_id: Some(claim.job.id.clone()),
+                params_json: params_json.clone(),
+                traits,
+                byte_len: bytes.len() as i64,
+                created_at_ms: system_now_ms(),
+            };
+            let (version, job) = engine.publish_version(&new_version, &claim.lease_token)?;
+            Ok((asset, version, job))
+        })();
+        match publish {
+            Ok((asset, version, job)) => {
+                let _ = store.record_usage(
+                    Some(&request.workspace_id),
+                    Some(&claim.job.id),
+                    Some(&request.tool_id),
+                    "produced_bytes",
+                    bytes.len() as i64,
+                    "bytes",
+                );
+                outcome.job = job;
+                outcome.asset = Some(asset);
+                outcome.version = Some(version);
+                return Ok(outcome);
+            }
+            Err(error) => {
+                // Nothing was published (the transaction rolled
+                // back / never started): fail lease-aware, exactly
+                // like a tool-run failure.
+                let _ = engine.fail(&claim.job.id, &claim.lease_token, &error.to_string(), false);
+                return Err(error);
+            }
+        }
     }
 
     if let Some(path) = &output.exported_path {

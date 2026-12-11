@@ -85,6 +85,10 @@ pub struct Workspace {
     pub title: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// Messages persisted in this workspace. The sidebar only
+    /// lists chats that have started (a workspace exists in the
+    /// store from its first message; legacy empty ones stay hidden).
+    pub message_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,6 +272,11 @@ enum Request {
         now_ms: i64,
         reply: SyncSender<Result<()>>,
     },
+    DeleteAssetIfEmpty {
+        id: String,
+        now_ms: i64,
+        reply: SyncSender<Result<bool>>,
+    },
     CreateVersion {
         new_version: NewVersion,
         reply: SyncSender<Result<AssetVersion>>,
@@ -279,6 +288,27 @@ enum Request {
     UpdateJob {
         row: JobRow,
         reply: SyncSender<Result<()>>,
+    },
+    /// Conditional job transition: applies only when status, lease
+    /// token, updated_at (and optionally lease expiry) still match
+    /// the snapshot the caller validated — lease validation and
+    /// mutation are one atomic compare-and-swap in the writer.
+    UpdateJobTransition {
+        row: JobRow,
+        expected_status: String,
+        expected_token: Option<String>,
+        expected_updated_at: i64,
+        unexpired_at: Option<i64>,
+        reply: SyncSender<Result<bool>>,
+    },
+    /// Atomically (one transaction): verify the job's lease, insert
+    /// the new version, and mark the job succeeded with that result.
+    PublishVersion {
+        new_version: NewVersion,
+        job_id: String,
+        lease_token: String,
+        now_ms: i64,
+        reply: SyncSender<Result<Option<AssetVersion>>>,
     },
     InsertExport {
         id: String,
@@ -458,8 +488,9 @@ impl Store {
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>> {
         let conn = self.open_read_connection()?;
         let mut stmt = conn.prepare(
-            "SELECT id, title, created_at, updated_at FROM workspaces \
-             ORDER BY created_at, id",
+            "SELECT id, title, created_at, updated_at, \
+             (SELECT COUNT(*) FROM messages WHERE workspace_id = workspaces.id) \
+             FROM workspaces ORDER BY created_at, id",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(Workspace {
@@ -467,6 +498,7 @@ impl Store {
                 title: row.get(1)?,
                 created_at_ms: row.get(2)?,
                 updated_at_ms: row.get(3)?,
+                message_count: row.get(4)?,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -495,7 +527,9 @@ impl Store {
     pub fn get_workspace(&self, id: &str) -> Result<Option<Workspace>> {
         let conn = self.open_read_connection()?;
         conn.query_row(
-            "SELECT id, title, created_at, updated_at FROM workspaces WHERE id = ?1",
+            "SELECT id, title, created_at, updated_at, \
+             (SELECT COUNT(*) FROM messages WHERE workspace_id = workspaces.id) \
+             FROM workspaces WHERE id = ?1",
             params![id],
             |row| {
                 Ok(Workspace {
@@ -503,6 +537,7 @@ impl Store {
                     title: row.get(1)?,
                     created_at_ms: row.get(2)?,
                     updated_at_ms: row.get(3)?,
+                    message_count: row.get(4)?,
                 })
             },
         )
@@ -675,6 +710,15 @@ impl Store {
         Ok(hash)
     }
 
+    /// Deletes an asset row that has no versions yet (reconciling a
+    /// failed first persistence, so no empty asset is left behind).
+    /// Assets with versions are kept. Returns whether a row went.
+    pub fn delete_asset_if_empty(&self, id: &str) -> Result<bool> {
+        let now_ms = system_now_ms();
+        let id = id.to_string();
+        self.send(move |reply| Request::DeleteAssetIfEmpty { id, now_ms, reply })
+    }
+
     pub fn read_blob(&self, hash: &str) -> Result<Vec<u8>> {
         fs::read(self.blob_path(hash)).map_err(StoreError::from)
     }
@@ -698,6 +742,63 @@ impl Store {
     pub fn update_job(&self, row: &JobRow) -> Result<()> {
         let row = row.clone();
         self.send(move |reply| Request::UpdateJob { row, reply })
+    }
+
+    /// Atomic compare-and-swap job transition: the row is rewritten
+    /// only if its status, lease token and updated_at still equal
+    /// the expected snapshot and (when `unexpired_at` is given) its
+    /// lease has not expired by then. Returns whether it applied —
+    /// a stale snapshot can never overwrite a concurrent transition.
+    pub fn update_job_transition(
+        &self,
+        row: &JobRow,
+        expected_status: &str,
+        expected_token: Option<&str>,
+        expected_updated_at: i64,
+        unexpired_at: Option<i64>,
+    ) -> Result<bool> {
+        let row = row.clone();
+        let expected_status = expected_status.to_string();
+        let expected_token = expected_token.map(str::to_string);
+        self.send(move |reply| Request::UpdateJobTransition {
+            row,
+            expected_status,
+            expected_token,
+            expected_updated_at,
+            unexpired_at,
+            reply,
+        })
+    }
+
+    /// Atomically inserts `new_version` and marks the job succeeded
+    /// with it, provided the lease token still matches the running
+    /// job and has not expired at `now_ms`. `Ok(None)` means the
+    /// lease check failed and nothing was written.
+    pub fn publish_version_and_complete(
+        &self,
+        new_version: NewVersion,
+        job_id: &str,
+        lease_token: &str,
+        now_ms: i64,
+    ) -> Result<Option<AssetVersion>> {
+        let job_id = job_id.to_string();
+        let lease_token = lease_token.to_string();
+        self.send(move |reply| Request::PublishVersion {
+            new_version,
+            job_id,
+            lease_token,
+            now_ms,
+            reply,
+        })
+        .map(|maybe| {
+            maybe.map(|mut version| {
+                version.path = self
+                    .blob_path(&version.blob_hash)
+                    .to_string_lossy()
+                    .into_owned();
+                version
+            })
+        })
     }
 
     pub fn get_job(&self, id: &str) -> Result<Option<JobRow>> {
@@ -933,8 +1034,11 @@ impl Store {
     pub fn list_messages(&self, workspace_id: &str) -> Result<Vec<Message>> {
         let conn = self.open_read_connection()?;
         let mut stmt = conn.prepare(
+            // Equal timestamps tie-break on rowid — the persisted
+            // insertion sequence — not on the random UUID id, so
+            // transcript order survives a database reopen.
             "SELECT id, workspace_id, role, content, created_at FROM messages \
-             WHERE workspace_id = ?1 ORDER BY created_at, id",
+             WHERE workspace_id = ?1 ORDER BY created_at, rowid",
         )?;
         let rows = stmt.query_map(params![workspace_id], |row| {
             Ok(Message {
@@ -1210,6 +1314,88 @@ fn update_job_row(conn: &Connection, row: &JobRow) -> Result<()> {
     Ok(())
 }
 
+/// Conditional job update (see `Store::update_job_transition`).
+/// Runs on the single writer connection, so the predicate check
+/// and the rewrite are atomic with respect to every other write.
+fn update_job_transition_row(
+    conn: &Connection,
+    row: &JobRow,
+    expected_status: &str,
+    expected_token: Option<&str>,
+    expected_updated_at: i64,
+    unexpired_at: Option<i64>,
+) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE jobs SET status = ?2, lease_token = ?3, lease_expires_at = ?4, \
+         result_version_id = ?5, submission_unknown = ?6, external_job_id = ?7, \
+         attempt = ?8, next_retry_at = ?9, last_error = ?10, updated_at = ?11 \
+         WHERE id = ?1 AND status = ?12 AND updated_at = ?13 \
+         AND lease_token IS ?14 \
+         AND (?15 IS NULL OR lease_expires_at IS NULL OR lease_expires_at > ?15)",
+        params![
+            row.id,
+            row.status,
+            row.lease_token,
+            row.lease_expires_at,
+            row.result_version_id,
+            i64::from(row.submission_unknown),
+            row.external_job_id,
+            row.attempt,
+            row.next_retry_at,
+            row.last_error,
+            row.updated_at_ms,
+            expected_status,
+            expected_updated_at,
+            expected_token,
+            unexpired_at,
+        ],
+    )?;
+    if changed > 0 {
+        log_change(conn, "job", &row.id, "update", row.updated_at_ms)?;
+    }
+    Ok(changed > 0)
+}
+
+/// One transaction: verify the running job's lease, insert the new
+/// version, and mark the job succeeded with it. `Ok(None)` (lease
+/// mismatch/expiry/not running) writes nothing.
+fn publish_version_in_writer(
+    conn: &mut Connection,
+    new_version: &NewVersion,
+    job_id: &str,
+    lease_token: &str,
+    now_ms: i64,
+) -> Result<Option<AssetVersion>> {
+    let lease_row: Option<(String, Option<String>, Option<i64>)> = conn
+        .query_row(
+            "SELECT status, lease_token, lease_expires_at FROM jobs WHERE id = ?1",
+            params![job_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((status, current_token, expires)) = lease_row else {
+        return Ok(None);
+    };
+    let lease_valid = status == "running"
+        && current_token.as_deref() == Some(lease_token)
+        && expires.is_none_or(|expires| now_ms < expires);
+    if !lease_valid {
+        return Ok(None);
+    }
+    let tx = conn.transaction()?;
+    let version = create_version_in_writer(&tx, new_version)?;
+    tx.execute(
+        "UPDATE jobs SET status = 'succeeded', result_version_id = ?2, \
+         lease_token = NULL, lease_expires_at = NULL, submission_unknown = 0, \
+         next_retry_at = NULL, last_error = NULL, updated_at = ?3 \
+         WHERE id = ?1",
+        params![job_id, version.id, now_ms],
+    )?;
+    log_change(&tx, "job", job_id, "update", now_ms)?;
+    tx.commit()?;
+    Ok(Some(version))
+}
+
 fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result<()>>) {
     let mut conn = match open_writer_connection(&db_path) {
         Ok(conn) => conn,
@@ -1244,6 +1430,7 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                         title: title.clone(),
                         created_at_ms: now_ms,
                         updated_at_ms: now_ms,
+                        message_count: 0,
                     })
                     .map_err(StoreError::from);
                 let _ = reply.send(result);
@@ -1263,16 +1450,24 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                     Ok(_) => log_change(&conn, "workspace", &id, "rename", now_ms)
                         .and_then(|_| {
                             conn.query_row(
-                                "SELECT created_at FROM workspaces WHERE id = ?1",
+                                "SELECT created_at, \
+                                 (SELECT COUNT(*) FROM messages WHERE workspace_id = workspaces.id) \
+                                 FROM workspaces WHERE id = ?1",
                                 params![id],
-                                |row| row.get::<_, i64>(0),
+                                |row| {
+                                    Ok((
+                                        row.get::<_, i64>(0)?,
+                                        row.get::<_, i64>(1)?,
+                                    ))
+                                },
                             )
                         })
-                        .map(|created_at_ms| Workspace {
+                        .map(|(created_at_ms, message_count)| Workspace {
                             id: id.clone(),
                             title: title.clone(),
                             created_at_ms,
                             updated_at_ms: now_ms,
+                            message_count,
                         })
                         .map_err(StoreError::from),
                     Err(e) => Err(StoreError::from(e)),
@@ -1318,6 +1513,20 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                     .map_err(StoreError::from);
                 let _ = reply.send(result);
             }
+            Request::DeleteAssetIfEmpty { id, now_ms, reply } => {
+                let result: Result<bool> = (|| -> Result<bool> {
+                    let deleted = conn.execute(
+                        "DELETE FROM assets WHERE id = ?1 AND NOT EXISTS \
+                         (SELECT 1 FROM asset_versions WHERE asset_id = ?1)",
+                        params![id],
+                    )?;
+                    if deleted > 0 {
+                        log_change(&conn, "asset", &id, "delete", now_ms)?;
+                    }
+                    Ok(deleted > 0)
+                })();
+                let _ = reply.send(result);
+            }
             Request::CreateVersion { new_version, reply } => {
                 let result = create_version_in_writer(&conn, &new_version);
                 let _ = reply.send(result);
@@ -1330,6 +1539,41 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                 let result = update_job_row(&conn, &row);
                 let _ = reply.send(result);
             }
+            Request::UpdateJobTransition {
+                row,
+                expected_status,
+                expected_token,
+                expected_updated_at,
+                unexpired_at,
+                reply,
+            } => {
+                let result = update_job_transition_row(
+                    &conn,
+                    &row,
+                    &expected_status,
+                    expected_token.as_deref(),
+                    expected_updated_at,
+                    unexpired_at,
+                )
+                .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
+            Request::PublishVersion {
+                new_version,
+                job_id,
+                lease_token,
+                now_ms,
+                reply,
+            } => {
+                let result = publish_version_in_writer(
+                    &mut conn,
+                    &new_version,
+                    &job_id,
+                    &lease_token,
+                    now_ms,
+                );
+                let _ = reply.send(result);
+            }
             Request::InsertExport {
                 id,
                 version_id,
@@ -1338,21 +1582,27 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                 now_ms,
                 reply,
             } => {
-                let result = conn
-                    .execute(
+                // Row + change-log commit atomically: an error here
+                // means nothing was recorded (the caller may remove
+                // the file it just wrote, knowing no row points at it).
+                let result = (|| -> rusqlite::Result<ExportRecord> {
+                    let tx = conn.transaction()?;
+                    tx.execute(
                         "INSERT INTO exports (id, version_id, path, byte_len, created_at) \
                          VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![id, version_id, path, byte_len, now_ms],
-                    )
-                    .and_then(|_| log_change(&conn, "export", &id, "create", now_ms))
-                    .map(|()| ExportRecord {
+                    )?;
+                    log_change(&tx, "export", &id, "create", now_ms)?;
+                    tx.commit()?;
+                    Ok(ExportRecord {
                         id: id.clone(),
                         version_id: version_id.clone(),
                         path: path.clone(),
                         byte_len,
                         created_at_ms: now_ms,
                     })
-                    .map_err(StoreError::from);
+                })()
+                .map_err(StoreError::from);
                 let _ = reply.send(result);
             }
             Request::InsertUsage {
@@ -1587,13 +1837,24 @@ fn catalog_replace(
     models: &[CatalogModel],
 ) -> rusqlite::Result<()> {
     // A fresh provider fetch replaces provider/builtin rows only;
-    // models the user added by hand always survive.
+    // models the user added by hand always survive — including
+    // against a fetched entry with the same model id, which must
+    // not overwrite the manual row's source (or it would be
+    // deleted as a provider row on the next refresh).
+    let manual_ids: std::collections::HashSet<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT model_id FROM catalog_models \
+             WHERE profile_id = ?1 AND source = 'manual'",
+        )?;
+        let rows = stmt.query_map(params![profile_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
     conn.execute(
         "DELETE FROM catalog_models WHERE profile_id = ?1 AND source != 'manual'",
         params![profile_id],
     )?;
     for model in models {
-        if model.source == "manual" {
+        if model.source == "manual" || manual_ids.contains(&model.model_id) {
             continue;
         }
         catalog_insert(conn, model)?;
@@ -1963,9 +2224,88 @@ mod tests {
             "manual survives, stale provider row replaced"
         );
 
+        // A fetched entry reusing a manual model id must not claim
+        // the manual row (which would lose its protection), and a
+        // second refresh omitting it must still keep it.
+        store
+            .replace_catalog(
+                "p1",
+                vec![
+                    CatalogModel {
+                        profile_id: "p1".to_string(),
+                        model_id: "mine".to_string(),
+                        vision_capable: false,
+                        source: "provider".to_string(),
+                    },
+                    CatalogModel {
+                        profile_id: "p1".to_string(),
+                        model_id: "vision-c".to_string(),
+                        vision_capable: true,
+                        source: "provider".to_string(),
+                    },
+                ],
+            )
+            .expect("replace overlapping");
+        let catalog = store.list_catalog("p1").expect("catalog");
+        let mine = catalog
+            .iter()
+            .find(|m| m.model_id == "mine")
+            .expect("manual row kept");
+        assert_eq!(
+            mine.source, "manual",
+            "fetched overlap must not claim the manual row"
+        );
+        assert!(
+            mine.vision_capable,
+            "manual row is not overwritten by the fetch"
+        );
+        store
+            .replace_catalog(
+                "p1",
+                vec![CatalogModel {
+                    profile_id: "p1".to_string(),
+                    model_id: "vision-d".to_string(),
+                    vision_capable: true,
+                    source: "provider".to_string(),
+                }],
+            )
+            .expect("replace omitting manual");
+        let catalog = store.list_catalog("p1").expect("catalog");
+        let ids: Vec<&str> = catalog.iter().map(|m| m.model_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["mine", "vision-d"],
+            "manual row survives both refreshes"
+        );
+
         store.delete_profile("p1").expect("delete");
         assert!(store.list_profiles().expect("list").is_empty());
         assert!(store.list_catalog("p1").expect("catalog").is_empty());
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn messages_keep_insertion_order_for_equal_timestamps() {
+        let root = temp_root("msg-order");
+        let workspace_id = {
+            let store = Store::open(root.clone()).expect("open store");
+            let workspace = store.create_workspace("Chat").expect("workspace");
+            for i in 0..24 {
+                store
+                    .insert_message(&workspace.id, "user", &format!("message-{i}"))
+                    .expect("insert");
+            }
+            workspace.id
+        };
+        // Reopen: order must be insertion order, not UUID order
+        // (many inserts share the same created_at millisecond).
+        let store = Store::open(root.clone()).expect("reopen");
+        let messages = store.list_messages(&workspace_id).expect("messages");
+        let contents: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
+        let expected: Vec<String> = (0..24).map(|i| format!("message-{i}")).collect();
+        let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+        assert_eq!(contents, expected_refs);
         drop(store);
         let _ = fs::remove_dir_all(&root);
     }
@@ -2025,6 +2365,71 @@ mod tests {
             store.get_setting("llm_token_budget").expect("setting"),
             Some("5000".to_string())
         );
+        // The sidebar hides chats that never started: counts track
+        // persisted messages per workspace.
+        let listed = store.list_workspaces().expect("workspaces");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].message_count, 2);
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_message_counts_start_at_zero_and_survive_rename() {
+        let root = temp_root("ws-counts");
+        let store = Store::open(root.clone()).expect("open store");
+        let workspace = store.create_workspace("My first model").expect("workspace");
+        assert_eq!(workspace.message_count, 0);
+        assert_eq!(store.list_workspaces().expect("list")[0].message_count, 0);
+        store
+            .insert_message(&workspace.id, "user", "make a chest")
+            .expect("insert");
+        let renamed = store
+            .rename_workspace(&workspace.id, "Treasure chest")
+            .expect("rename");
+        assert_eq!(renamed.title, "Treasure chest");
+        assert_eq!(renamed.message_count, 1);
+        assert_eq!(
+            store
+                .get_workspace(&workspace.id)
+                .expect("get")
+                .expect("workspace")
+                .message_count,
+            1
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_deletes_only_empty_assets() {
+        let root = temp_root("reconcile");
+        let store = Store::open(root.clone()).expect("open store");
+        let workspace = store.create_workspace("Test").expect("workspace");
+
+        // An asset with no versions goes.
+        let empty = store.create_asset(&workspace.id, "Empty").expect("asset");
+        assert!(store.delete_asset_if_empty(&empty.id).expect("delete"));
+        assert!(store.get_asset(&empty.id).expect("get").is_none());
+
+        // An asset with a version stays.
+        let kept = store.create_asset(&workspace.id, "Kept").expect("asset");
+        let hash = store.store_blob(b"kept-bytes").expect("blob");
+        store
+            .create_version(new_version(&kept.id, &workspace.id, &hash, 10))
+            .expect("version");
+        assert!(!store.delete_asset_if_empty(&kept.id).expect("delete"));
+        assert!(store.get_asset(&kept.id).expect("get").is_some());
+
+        // Blobs are immutable by trigger and content-addressed: a
+        // blob stored just before a later persistence failure stays
+        // (deduplicated and reusable, referenced by no version) —
+        // only the empty asset row is reconciled away.
+        assert!(store.blob_exists(&hash));
+        let orphan = store.store_blob(b"orphan-bytes").expect("orphan blob");
+        assert!(store.blob_exists(&orphan));
+        assert_eq!(store.blob_count().expect("count"), 2);
+
         drop(store);
         let _ = fs::remove_dir_all(&root);
     }

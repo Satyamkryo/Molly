@@ -119,6 +119,10 @@ impl OpenAiCompatibleProvider {
     pub async fn list_models(&self) -> Result<Vec<RawModel>, String> {
         let client = self.client()?;
         let url = self.endpoint("models");
+        // Credentials only ever go to HTTPS (or loopback HTTP).
+        if self.api_key.is_some() {
+            net::validate_credential_destination(&url)?;
+        }
         let api_key = self.api_key.clone();
         let max_retries = self.config.max_connect_retries;
         let response = net::retry_idempotent(
@@ -349,6 +353,9 @@ impl ChatStreamProvider for OpenAiCompatibleProvider {
     ) -> Result<Vec<ToolCall>, String> {
         let client = self.client()?;
         let url = self.endpoint("chat/completions");
+        if self.api_key.is_some() {
+            net::validate_credential_destination(&url)?;
+        }
         let body = self.request_body(messages, tools);
         let mut attempt: u32 = 0;
         let mut sent_any_token = false;
@@ -397,12 +404,22 @@ impl ChatStreamProvider for OpenAiCompatibleProvider {
 
             let mut response = response;
             let mut buffer: Vec<u8> = Vec::new();
+            let mut saw_done = false;
             loop {
                 if tx.is_closed() {
                     // The user stopped the reply (receiver dropped).
                     return Err("the reply was stopped".to_string());
                 }
-                let chunk_result = timeout(self.config.idle_timeout, response.chunk()).await;
+                // Also wake the moment the receiver closes — while
+                // still waiting on a chunk that may never arrive —
+                // instead of only noticing at the idle timeout.
+                let chunk_result = tokio::select! {
+                    biased;
+                    _ = tx.closed() => {
+                        return Err("the reply was stopped".to_string());
+                    }
+                    result = timeout(self.config.idle_timeout, response.chunk()) => result,
+                };
                 let chunk = match chunk_result {
                     Ok(Ok(maybe_bytes)) => maybe_bytes,
                     Ok(Err(_)) => {
@@ -415,10 +432,18 @@ impl ChatStreamProvider for OpenAiCompatibleProvider {
                     }
                 };
                 let Some(bytes) = chunk else {
-                    break;
+                    // HTTP EOF: success only if the protocol
+                    // terminator arrived; otherwise the reply was cut.
+                    if saw_done {
+                        break;
+                    }
+                    return Err(sent_or_plain(sent_any_token));
                 };
                 if bytes.is_empty() {
-                    break;
+                    if saw_done {
+                        break;
+                    }
+                    return Err(sent_or_plain(sent_any_token));
                 }
                 buffer.extend_from_slice(&bytes);
                 // Process complete lines; keep any partial tail.
@@ -439,6 +464,12 @@ impl ChatStreamProvider for OpenAiCompatibleProvider {
                     let Some(payload) = line.strip_prefix("data:") else {
                         continue;
                     };
+                    if payload.trim() == "[DONE]" {
+                        // Protocol complete: finish now, without
+                        // waiting for HTTP EOF or the idle timeout.
+                        saw_done = true;
+                        break;
+                    }
                     let Some(delta) = parse_sse_payload(payload.trim()) else {
                         continue;
                     };
@@ -449,6 +480,9 @@ impl ChatStreamProvider for OpenAiCompatibleProvider {
                             return Err("the reply was stopped".to_string());
                         }
                     }
+                }
+                if saw_done {
+                    break;
                 }
             }
             break 'attempts;
@@ -609,6 +643,60 @@ mod tests {
             .expect("provider must stop after receiver drop")
             .expect("task ok");
         assert!(result.is_err(), "expected stopped error, got {result:?}");
+    }
+
+    #[tokio::test]
+    async fn receiver_drop_before_first_chunk_stops_promptly() {
+        // The first chunk hangs far beyond the idle timeout; dropping
+        // the receiver must still stop with the stopped error, not
+        // the timeout wording.
+        let server = MockOpenAiServer::start(OpenAiMode::HangFirst).await;
+        let provider = OpenAiCompatibleProvider::new(&server.base_url(), "vision-a", None)
+            .with_config(fast_config());
+        let (tx, rx) = mpsc::channel::<String>(32);
+        let messages = vec![ChatMessage::user("hello")];
+        let task = tokio::spawn(async move { provider.stream_reply(&messages, tx).await });
+        drop(rx);
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("provider must stop after receiver drop")
+            .expect("task ok");
+        let error = result.expect_err("stopped expected");
+        assert!(error.contains("stopped"), "error: {error}");
+    }
+
+    #[tokio::test]
+    async fn eof_without_done_marker_is_interrupted_not_success() {
+        let server = MockOpenAiServer::start(OpenAiMode::EofWithoutDone).await;
+        let provider = OpenAiCompatibleProvider::new(&server.base_url(), "vision-a", None)
+            .with_config(fast_config());
+        let (tokens, result) = collect(provider, &[ChatMessage::user("hi")]).await;
+        assert!(!tokens.is_empty(), "tokens streamed before the cut");
+        let error = result.expect_err("EOF without [DONE] must fail");
+        assert!(error.contains("interrupted"), "error: {error}");
+    }
+
+    #[tokio::test]
+    async fn credentials_refuse_remote_plaintext_but_allow_keyless_local() {
+        // Remote http:// with a key: refused before anything sends.
+        let remote =
+            OpenAiCompatibleProvider::new("http://api.example.com/v1", "m", Some("k".into()));
+        let list_error = remote.list_models().await.expect_err("remote http refused");
+        assert!(list_error.contains("HTTPS"), "{list_error}");
+        let (tx, _rx) = mpsc::channel::<String>(4);
+        let stream_error = remote
+            .stream_reply(&[ChatMessage::user("hi")], tx)
+            .await
+            .expect_err("stream refuses remote http with key");
+        assert!(stream_error.contains("HTTPS"), "{stream_error}");
+        // Keyless loopback still works (the documented local path).
+        let server = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let local = OpenAiCompatibleProvider::new(&server.base_url(), "vision-a", None);
+        assert!(!local
+            .list_models()
+            .await
+            .expect("local keyless lists")
+            .is_empty());
     }
 
     #[tokio::test]

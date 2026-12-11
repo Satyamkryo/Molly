@@ -4,6 +4,7 @@ import type { Brief } from "./reducer";
 interface Props {
   brief: Brief;
   confirmed: boolean;
+  confirmPending?: boolean;
   onSave: (brief: Brief) => void;
   onConfirm: (brief: Brief) => void;
   onReference: (brief: Brief) => void;
@@ -29,7 +30,7 @@ function splitCommas(text: string): string[] {
  * opening the same fields the core validates. "Make it" is the
  * explicit confirmation action: ordinary chat never starts a job.
  */
-export default function BriefCard({ brief, confirmed, onSave, onConfirm, onReference }: Props) {
+export default function BriefCard({ brief, confirmed, confirmPending = false, onSave, onConfirm, onReference }: Props) {
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(brief.title);
   const [intendedUse, setIntendedUse] = useState(brief.intendedUse);
@@ -86,7 +87,12 @@ export default function BriefCard({ brief, confirmed, onSave, onConfirm, onRefer
           <p className="brief-cell">Tell Molly a little more and she will fill this in.</p>
         )}
         <div className="brief-actions">
-          <button type="button" className="btn btn-primary" onClick={() => onConfirm(brief)}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={confirmPending}
+            onClick={() => onConfirm(brief)}
+          >
             Make it
           </button>
           <button type="button" className="btn" onClick={() => onReference(brief)}>

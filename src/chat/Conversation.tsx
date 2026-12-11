@@ -6,6 +6,7 @@ import ConnectionBanner from "../ui/ConnectionBanner";
 interface Props {
   items: ChatItem[];
   briefConfirmed: boolean;
+  confirmPending?: boolean;
   onSaveBrief: (brief: Brief) => void;
   onConfirmBrief: (brief: Brief) => void;
   onReferenceBrief: (brief: Brief) => void;
@@ -28,6 +29,7 @@ export default function Conversation(props: Props) {
   const {
     items,
     briefConfirmed,
+    confirmPending = false,
     onSaveBrief,
     onConfirmBrief,
     onReferenceBrief,
@@ -58,6 +60,7 @@ export default function Conversation(props: Props) {
             key={`brief-${JSON.stringify(item.brief)}`}
             brief={item.brief}
             confirmed={briefConfirmed}
+            confirmPending={confirmPending}
             onSave={onSaveBrief}
             onConfirm={onConfirmBrief}
             onReference={onReferenceBrief}

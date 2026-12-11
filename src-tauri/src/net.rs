@@ -10,16 +10,90 @@ use std::time::Duration;
 use reqwest::StatusCode;
 
 /// Builds the shared HTTP client. TLS is rustls only (the `rustls-tls`
-/// feature); no native TLS is compiled in.
+/// feature); no native TLS is compiled in. Redirects are followed
+/// (bounded), except an HTTPS→HTTP downgrade hop, which is refused:
+/// a credential attached to the first request must never be sent
+/// over plaintext on a later hop.
 pub fn build_client(
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<reqwest::Client, String> {
+    build_client_with_policy(
+        connect_timeout,
+        request_timeout,
+        credential_redirect_policy(),
+    )
+}
+
+/// Like [`build_client`], with an explicit redirect policy (the
+/// service-protocol submission uses `Policy::none()` so a redirect
+/// can never replay the buffered job body to a new target).
+pub fn build_client_with_policy(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    redirect: reqwest::redirect::Policy,
+) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
+        .redirect(redirect)
         .build()
         .map_err(|_| "I couldn't set up the connection just now.".to_string())
+}
+
+/// Redirect policy for credential-bearing flows: follow at most 10
+/// hops, never downgrade HTTPS to HTTP.
+pub fn credential_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let downgrade = attempt
+            .previous()
+            .last()
+            .is_some_and(|url| url.scheme() == "https")
+            && attempt.url().scheme() == "http";
+        if downgrade {
+            attempt.error("refusing an HTTPS to HTTP redirect")
+        } else if attempt.previous().len() > 10 {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+/// Whether a URL host is loopback (localhost, 127.0.0.0/8, ::1).
+fn host_is_loopback(url: &reqwest::Url) -> bool {
+    match url.host_str() {
+        Some("localhost") => true,
+        Some(host) => {
+            if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+                ip.octets()[0] == 127
+            } else {
+                host == "::1" || host == "[::1]"
+            }
+        }
+        None => false,
+    }
+}
+
+/// Plain refusal for sending credentials to an unsafe destination:
+/// HTTPS anywhere, or HTTP to a loopback address (the documented
+/// local-server exception). Non-loopback HTTP is refused. Callers
+/// with no key never need this check.
+pub fn validate_credential_destination(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| {
+        "That address doesn't look right. Check it in Settings → Models.".to_string()
+    })?;
+    let ok = parsed.scheme() == "https" || (parsed.scheme() == "http" && host_is_loopback(&parsed));
+    if ok {
+        Ok(())
+    } else {
+        Err(
+            "That address isn't secure enough for a key: Molly only sends \
+             keys over HTTPS, or to a local server on this computer. \
+             Check the address in Settings → Models."
+                .to_string(),
+        )
+    }
 }
 
 /// Replaces every occurrence of each non-empty secret with the mask,
@@ -33,24 +107,34 @@ pub fn mask_secrets(text: &str, secrets: &[&str]) -> String {
         }
     }
     // Redact "Bearer xyz" / "bearer xyz" tokens without a regex.
-    let bytes = out.as_bytes();
+    // All offsets come from char_indices, so scanning never stops
+    // inside a multi-byte character (a byte-wise scan misreads
+    // continuation bytes such as 0x85 as whitespace).
     let mut result = String::with_capacity(out.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let rest = &out[i..];
-        let lower: String = rest.chars().take(7).collect::<String>().to_lowercase();
-        if lower == "bearer " {
+    let mut indices = out.char_indices().peekable();
+    while let Some((byte_index, ch)) = indices.next() {
+        let rest = &out[byte_index..];
+        let starts_bearer = rest
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "));
+        if starts_bearer {
             result.push_str(&rest[..7]);
             result.push_str("•••");
-            let mut j = i + 7;
-            while j < bytes.len() && !(bytes[j] as char).is_whitespace() {
-                j += 1;
+            // Advance past the remaining "earer " of the prefix
+            // (the iterator has only consumed 'B' so far), then
+            // skip the token's characters wholesale.
+            for _ in 0..6 {
+                indices.next();
             }
-            i = j;
+            while let Some(&(next_index, next_ch)) = indices.peek() {
+                if next_ch.is_whitespace() {
+                    break;
+                }
+                let _ = next_index;
+                indices.next();
+            }
         } else {
-            let ch_len = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-            result.push_str(&rest[..ch_len]);
-            i += ch_len;
+            result.push(ch);
         }
     }
     result
@@ -126,7 +210,10 @@ where
         match make_request().await {
             Ok(response) => {
                 if response.status().is_server_error() && attempt < max_retries {
-                    let _ = response.bytes().await;
+                    // Discard unread: buffering a whole error body
+                    // just to throw it away wastes time and memory
+                    // (the connection need not be reused here).
+                    drop(response);
                     attempt += 1;
                     tokio::time::sleep(Duration::from_millis(200u64 << attempt.min(4))).await;
                     continue;
@@ -146,17 +233,28 @@ where
 }
 
 /// Joins a configured base URL with a path, tolerating a trailing
-/// slash on the base and a leading slash on the path.
+/// slash on the base and a leading slash on the path. A query string
+/// on the base stays last: the endpoint path is inserted before it
+/// (`http://h/v1?key=x` + `/jobs` becomes `http://h/v1/jobs?key=x`),
+/// never appended after the query.
 pub fn join_url(base: &str, path: &str) -> String {
-    let base = base.trim().trim_end_matches('/');
+    let base = base.trim();
     let path = path.trim();
     let path = path.strip_prefix('/').unwrap_or(path);
-    if base.is_empty() {
+    let (head, query) = match base.split_once('?') {
+        Some((head, query)) => (head.trim_end_matches('/'), Some(query)),
+        None => (base.trim_end_matches('/'), None),
+    };
+    let joined = if head.is_empty() {
         format!("/{path}")
     } else if path.is_empty() {
-        base.to_string()
+        head.to_string()
     } else {
-        format!("{base}/{path}")
+        format!("{head}/{path}")
+    };
+    match query {
+        Some(query) if !query.is_empty() => format!("{joined}?{query}"),
+        _ => joined,
     }
 }
 
@@ -185,6 +283,48 @@ mod tests {
             "http://x/v1/chat/completions"
         );
         assert_eq!(join_url("", "/models"), "/models");
+    }
+
+    #[test]
+    fn join_url_keeps_query_parameters_last() {
+        assert_eq!(
+            join_url("http://x/v1?key=abc", "/molly/v1/capabilities"),
+            "http://x/v1/molly/v1/capabilities?key=abc"
+        );
+        assert_eq!(
+            join_url("http://x/v1/?key=abc&mode=fast", "jobs"),
+            "http://x/v1/jobs?key=abc&mode=fast"
+        );
+        assert_eq!(join_url("http://x/v1?", "/jobs"), "http://x/v1/jobs");
+    }
+
+    #[test]
+    fn credential_destinations_require_https_or_loopback() {
+        assert!(validate_credential_destination("https://api.example.com/v1").is_ok());
+        assert!(validate_credential_destination("http://localhost:1234/v1").is_ok());
+        assert!(validate_credential_destination("http://127.0.0.1:11434/v1").is_ok());
+        assert!(validate_credential_destination("http://127.9.9.9:8080/v1").is_ok());
+        assert!(validate_credential_destination("http://[::1]:8080/v1").is_ok());
+        let remote_http = validate_credential_destination("http://api.example.com/v1")
+            .expect_err("remote plaintext must be refused");
+        assert!(remote_http.contains("HTTPS"), "{remote_http}");
+        assert!(validate_credential_destination("http://192.168.1.20:8080/v1").is_err());
+        assert!(validate_credential_destination("not a url").is_err());
+        assert!(validate_credential_destination("ftp://127.0.0.1/x").is_err());
+    }
+
+    #[test]
+    fn masking_handles_unicode_without_stopping_mid_character() {
+        // ą is 0xC4 0x85: byte-wise scanning sees 0x85 as whitespace
+        // and would slice inside the character on the next step.
+        let shown = mask_secrets("leak Bearer ąbcdef rest Bearer plain", &[]);
+        assert!(shown.contains("Bearer •••"), "shown: {shown}");
+        assert!(!shown.contains("ąbcdef"), "token leaked: {shown}");
+        assert!(!shown.contains("plain"), "second token leaked: {shown}");
+        assert!(shown.contains("rest"), "shown: {shown}");
+        // Secret replacement itself is str-based and Unicode-safe.
+        let shown = mask_secrets("kéy ą value", &["kéy ą"]);
+        assert_eq!(shown, "••• value");
     }
 
     #[test]

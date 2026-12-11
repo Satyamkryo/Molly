@@ -1,10 +1,29 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import ModelsSettings from "./settings/ModelsSettings";
 import Appearance from "./settings/Appearance";
 import Podium from "./podium/Podium";
 import Sidebar, { type SidebarScreen } from "./ui/Sidebar";
+import ResizeHandle, {
+  loadPanelWidths,
+  savePanelWidths,
+  PODIUM_WIDTH_DEFAULT,
+  PODIUM_WIDTH_MAX,
+  PODIUM_WIDTH_MIN,
+  SIDEBAR_WIDTH_DEFAULT,
+  SIDEBAR_WIDTH_MAX,
+  SIDEBAR_WIDTH_MIN,
+  type PanelWidths,
+} from "./ui/ResizeHandle";
 import Composer, { ComposerContextRow, type ModelMenuGroup } from "./ui/Composer";
 import Gallery, {
   buildGalleryItems,
@@ -51,6 +70,14 @@ import {
   type DeliveryEvent,
   type Region,
 } from "./chat/reducer";
+import {
+  HOME_DRAFT_KEY,
+  draftKeyFor,
+  loadDraftCache,
+  saveDraftCache,
+  withDraft,
+  type DraftCache,
+} from "./chat/drafts";
 import { applyTheme, loadTheme, themeIds, type ThemeId } from "./design-system/tokens";
 import { screenSeed, type SeedScreen } from "./dev/screenSeed";
 
@@ -59,6 +86,9 @@ interface Workspace {
   title: string;
   createdAtMs: number;
   updatedAtMs: number;
+  /** Persisted messages; 0 means the chat never started and it
+   *  stays out of the sidebar list. */
+  messageCount: number;
 }
 
 interface ExportOutcome {
@@ -74,6 +104,7 @@ interface ProfileSummary {
   modelId: string | null;
   adapter: string;
   hasKey: boolean;
+  activeChat?: boolean;
 }
 
 interface GalleryView {
@@ -118,7 +149,7 @@ export default function App() {
   const [announce, setAnnounce] = useState("");
   const [triangles, setTriangles] = useState<number | null>(null);
   const [fps, setFps] = useState<number | null>(null);
-  const [showHud] = useState(
+  const [showHud, setShowHud] = useState(
     () =>
       import.meta.env.DEV &&
       typeof window !== "undefined" &&
@@ -128,10 +159,26 @@ export default function App() {
   const [podiumState, dispatchPodium] = useReducer(podiumReducer, initialPodiumState);
   const [podiumFull, setPodiumFull] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  // Home (new chat, not sent yet): no workspace exists for it until
+  // the first message is sent, so nothing appears in the sidebar.
+  const [atHome, setAtHome] = useState(false);
+  // Unsent drafts per surface (home + each workspace), cached so
+  // typing survives navigation and restarts until it is sent.
+  const [drafts, setDrafts] = useState<DraftCache>(() => loadDraftCache());
+  useEffect(() => {
+    saveDraftCache(drafts);
+  }, [drafts]);
+  // Draggable sidebar/podium widths, persisted across restarts.
+  const [panelWidths, setPanelWidths] = useState<PanelWidths>(() => loadPanelWidths());
+  useEffect(() => {
+    savePanelWidths(panelWidths);
+  }, [panelWidths]);
   const [exportOutcome, setExportOutcome] = useState<ExportOutcomeView | null>(null);
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [pendingCardVersionId, setPendingCardVersionId] = useState<string | null>(null);
   const [briefConfirmed, setBriefConfirmed] = useState(false);
+  const [confirmPending, setConfirmPending] = useState(false);
+  const confirmPendingRef = useRef(false);
   const [theme, setTheme] = useState<ThemeId>(() => loadTheme());
   const [galleryItems, setGalleryItems] = useState<GalleryItem[]>([]);
   const [galleryLoading, setGalleryLoading] = useState(false);
@@ -139,7 +186,21 @@ export default function App() {
   const [galleryDraft, setGalleryDraft] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const workspaceIdRef = useRef<string | null>(null);
-  workspaceIdRef.current = workspaceId;
+  // At home there is no selected workspace: reads see null, so
+  // every async continuation for the previous chat stands down.
+  workspaceIdRef.current = atHome ? null : workspaceId;
+  const atHomeRef = useRef(atHome);
+  atHomeRef.current = atHome;
+  const draftsRef = useRef<DraftCache>(drafts);
+  draftsRef.current = drafts;
+  const homeSendInFlightRef = useRef(false);
+  // Synchronous selection: async continuations capture the workspace
+  // they belong to and compare against this ref before updating
+  // the visible transcript/viewer (see applyDelivery/sendText).
+  const applyWorkspaceId = (id: string) => {
+    workspaceIdRef.current = id;
+    setWorkspaceId(id);
+  };
   const bundlesRef = useRef<AssetBundle[]>([]);
   bundlesRef.current = bundles;
   const approvedRef = useRef<string | null>(null);
@@ -156,7 +217,13 @@ export default function App() {
       );
       if (found) return found;
     }
-    return chatProfiles.find((p) => p.modelId) ?? null;
+    // The persisted active chat connection (Settings save or the
+    // composer menu) is the one the resolver will use.
+    return (
+      chatProfiles.find((p) => p.activeChat && p.modelId) ??
+      chatProfiles.find((p) => p.modelId) ??
+      null
+    );
   }, [chatProfiles, selectedChat]);
   const generation3dProfileId = useMemo(() => {
     const gen = profiles.filter((p) => p.kind === "generation");
@@ -209,6 +276,11 @@ export default function App() {
   }, []);
 
   const applyDelivery = useCallback((delivery: DeliveryEvent) => {
+    // Scope every update to the workspace it belongs to: events for
+    // an off-screen workspace must not touch the visible transcript
+    // or viewer.
+    const ownerWorkspaceId = delivery.conversationId;
+    if (ownerWorkspaceId && workspaceIdRef.current !== ownerWorkspaceId) return;
     dispatch({ type: "delivery", event: delivery });
     const podiumAction = podiumActionForDelivery(delivery);
     if (podiumAction) dispatchPodium(podiumAction);
@@ -217,15 +289,16 @@ export default function App() {
       const cardId = delivery.cardId;
       const versionId = kind.versionId;
       void getImageData(versionId)
-        .then((url) =>
+        .then((url) => {
+          if (workspaceIdRef.current !== ownerWorkspaceId) return;
           dispatch({
             type: "image_data_loaded",
             cardId,
             versionId,
             imageDataUrl: url,
             approved: approvedRef.current === versionId,
-          }),
-        )
+          });
+        })
         .catch(() => {});
     }
   }, []);
@@ -233,6 +306,9 @@ export default function App() {
   const refreshAssetsRef = useRef<(id: string) => Promise<AssetBundle[]>>(async () => []);
   const refreshAssets = useCallback(async (id: string) => {
     const result = await invoke<AssetBundle[]>("list_assets", { workspaceId: id });
+    // A refresh that resolves after the user switched elsewhere
+    // must not overwrite the visible workspace's asset data.
+    if (workspaceIdRef.current !== id) return result;
     setBundles(result);
     dispatchPodium({
       type: "assets_loaded",
@@ -257,26 +333,33 @@ export default function App() {
     if (!isTauri()) return;
     void listen<DeliveryEvent>("molly-delivery", (event) => {
       const delivery = event.payload;
-      applyDelivery(delivery);
       const kind = delivery.kind;
       if (kind.kind === "completed" && kind.versionId) {
-        const ws = workspaceIdRef.current;
-        if (ws) {
-          void refreshAssetsRef
-            .current(ws)
-            .then((fresh) => {
-              const version = fresh
-                .flatMap((b) => b.versions)
-                .find((v) => v.id === kind.versionId);
-              if (version) {
-                setAnnounce(
-                  `Your model is ready — Version ${version.versionNumber}.`,
-                );
-              }
-            })
-            .catch(() => {});
-        }
+        // Refresh before opening: the delivered version must exist
+        // in the asset data before the podium selects it, so the
+        // exact delivered version opens (never a latest-candidate
+        // fallback from stale data). The owning workspace comes
+        // from the event, not whichever workspace is on screen.
+        const ws = delivery.conversationId;
+        const versionId = kind.versionId;
+        void refreshAssetsRef
+          .current(ws)
+          .then((fresh) => {
+            applyDelivery(delivery);
+            if (workspaceIdRef.current !== ws) return;
+            const version = fresh
+              .flatMap((b) => b.versions)
+              .find((v) => v.id === versionId);
+            if (version) {
+              setAnnounce(
+                `Your model is ready — Version ${version.versionNumber}.`,
+              );
+            }
+          })
+          .catch(() => applyDelivery(delivery));
+        return;
       }
+      applyDelivery(delivery);
     })
       .then((fn) => {
         if (cancelled) fn();
@@ -297,10 +380,13 @@ export default function App() {
       setSelectedCardId(null);
       try {
         const messages = await listMessages(id);
+        if (workspaceIdRef.current !== id) return;
         if (messages.length > 0) dispatch({ type: "history_loaded", messages });
         const brief = await getBrief(id);
+        if (workspaceIdRef.current !== id) return;
         if (brief) dispatch({ type: "brief_proposed", brief });
         const cards = await listImageCards(id);
+        if (workspaceIdRef.current !== id) return;
         if (cards.length > 0) {
           const versionsByCard = await Promise.all(
             cards.map(async (c) => {
@@ -311,6 +397,7 @@ export default function App() {
               }
             }),
           );
+          if (workspaceIdRef.current !== id) return;
           const versionsMap = new Map(versionsByCard);
           dispatch({
             type: "cards_loaded",
@@ -321,21 +408,26 @@ export default function App() {
               stage: c.stage,
               percent: c.progressPercent,
               versions: versionsMap.get(c.id) ?? [],
+              // Restore the saved approval: an earlier approved
+              // picture stays approved (and usable) across reloads,
+              // distinct from a newer unapproved revision.
+              approvedVersionId: c.approvedVersionId ?? null,
             })),
           });
           for (const card of cards) {
             if (card.versionId) {
               const versionId = card.versionId;
               void getImageData(versionId)
-                .then((url) =>
+                .then((url) => {
+                  if (workspaceIdRef.current !== id) return;
                   dispatch({
                     type: "image_data_loaded",
                     cardId: card.id,
                     versionId,
                     imageDataUrl: url,
-                    approved: false,
-                  }),
-                )
+                    approved: card.approvedVersionId === versionId,
+                  });
+                })
                 .catch(() => {});
             }
           }
@@ -375,23 +467,24 @@ export default function App() {
     }
   }, [pendingCardVersionId, chatState.items]);
 
-  // First load: workspaces, first one created when there is none.
+  // First load: workspaces. No workspace is created up front —
+  // with no started chat the app opens on the home surface, and a
+  // chat only comes into being (and appears in the sidebar) when
+  // its first message is sent.
   useEffect(() => {
     let cancelled = false;
     void (async () => {
       try {
-        let list = await invoke<Workspace[]>("list_workspaces");
-        if (cancelled) return;
-        if (list.length === 0) {
-          const created = await invoke<Workspace>("create_workspace", {
-            title: "My first model",
-          });
-          list = [created];
-        }
+        const list = await invoke<Workspace[]>("list_workspaces");
         if (cancelled) return;
         setWorkspaces(list);
-        const first = list[0];
-        setWorkspaceId(first.id);
+        const first = list.find((w) => (w.messageCount ?? 0) > 0) ?? null;
+        if (!first) {
+          setAtHome(true);
+          if (!cancelled) setLoaded(true);
+          return;
+        }
+        applyWorkspaceId(first.id);
         await refreshAssets(first.id);
         await loadConversation(first.id);
         if (!cancelled) setLoaded(true);
@@ -423,6 +516,103 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Measurement mode (scripts/measure-m0.ps1): enabled by the
+  // ?measure HUD flag or MOLLY_MEASURE=1 in the app environment.
+  // After a settling delay (the script samples the idle working
+  // set in that window) it drives the real flows — inspect + offscreen
+  // render in the core, a chat turn with first-token timing, and the
+  // 1M-triangle test GLB seeded as a stored version and opened in
+  // the viewer — emitting M0_MEASURE breadcrumbs as it goes. The
+  // script errors out when any required breadcrumb never arrives.
+  const measureStartedRef = useRef(false);
+  useEffect(() => {
+    if (!isTauri()) return;
+    void invoke<boolean>("measure_enabled")
+      .then((enabled) => {
+        if (enabled) setShowHud(true);
+      })
+      .catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (!showHud || !loaded || measureStartedRef.current) return;
+    measureStartedRef.current = true;
+    const measure = async () => {
+      // A fresh home has no workspace yet (one is only created by
+      // the first send); measurement creates its own.
+      let ws = workspaceId;
+      if (!ws) {
+        const created = await invoke<Workspace>("create_workspace", {
+          title: "Measure",
+        });
+        ws = created.id;
+        setWorkspaces((prev) => [...prev, created]);
+        setAtHome(false);
+        applyWorkspaceId(ws);
+        await refreshAssets(ws);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 6000));
+      const breadcrumb = async (label: string, value: number, triangles: number | null = null) => {
+        await invoke("spike_measure", { label, value, triangles }).catch(() => {});
+      };
+      try {
+        const path = await invoke<string>("test_glb_path");
+        const info = await invoke<{ triangles: number }>("inspect_glb", { path });
+        await breadcrumb("glb_loaded_triangles_rust", info.triangles);
+        // Chat timing through the normal send flow.
+        dispatch({
+          type: "user_sent",
+          id: `measure-${Date.now()}`,
+          text: "Measure ping: say hello.",
+        });
+        const started = performance.now();
+        let firstTokenMs: number | null = null;
+        try {
+          const dto = await sendMessage(ws, "Measure ping: say hello.", (token) => {
+            if (firstTokenMs === null) {
+              firstTokenMs = performance.now() - started;
+              void breadcrumb("chat_first_token_ms", firstTokenMs);
+            }
+            dispatch({ type: "token", text: token });
+          });
+          if (dto.brief) dispatch({ type: "brief_proposed", brief: dto.brief });
+        } catch {
+          // No chat model connected: the chat breadcrumbs simply
+          // never arrive and the measurement script reports that.
+        } finally {
+          dispatch({ type: "reply_ended" });
+        }
+        await breadcrumb("chat_total_ms", performance.now() - started);
+        // Offscreen render in the core (it prints its own breadcrumb).
+        await invoke("render_offscreen", { path });
+        // Seed the test GLB as a stored version and open it in the
+        // viewer; the fps effect below reports viewer breadcrumbs.
+        const seeded = await invoke<{ versionId: string; assetId: string }>(
+          "measure_seed_test_glb",
+          { workspaceId: ws },
+        );
+        await refreshAssets(ws);
+        dispatchPodium({
+          type: "select_version",
+          versionId: seeded.versionId,
+          assetId: seeded.assetId,
+          open: true,
+        });
+      } catch (error) {
+        // Surfaced by the script as missing measurements.
+        console.error("measure mode failed", error);
+      }
+    };
+    void measure();
+  }, [showHud, loaded, workspaceId, refreshAssets]);
+  useEffect(() => {
+    if (!showHud || !isTauri() || fps === null || !triangles) return;
+    void invoke("spike_measure", {
+      label: "viewer_fps",
+      value: fps,
+      triangles,
+    }).catch(() => {});
+  }, [showHud, fps, triangles]);
+
   const selectedVersion = useMemo(
     () =>
       bundles
@@ -436,6 +626,9 @@ export default function App() {
   const currentWorkspace = workspaces.find((w) => w.id === workspaceId) ?? null;
 
   const viewVersion = useCallback((version: AssetVersion, open = true) => {
+    // Shared entry to the GLB viewer: only model versions may
+    // reach useGLTF — image-kind versions open in the image modal.
+    if (version.kind !== "glb") return;
     dispatchPodium({
       type: "select_version",
       versionId: version.id,
@@ -445,9 +638,50 @@ export default function App() {
     setScreen("chat");
   }, []);
 
+  // --- Draft cache + surface switching -------------------------------
+  // The composer draft belongs to the visible surface (home or one
+  // workspace). Leaving a surface caches its draft; arriving
+  // restores that surface's draft, so unsent text survives trips
+  // to other chats and back. Sending clears the cache entry.
+
+  const stashCurrentDraft = useCallback((): DraftCache => {
+    const key = draftKeyFor(atHomeRef.current, workspaceIdRef.current);
+    const next = withDraft(draftsRef.current, key, chatStateRef.current.draft);
+    draftsRef.current = next;
+    setDrafts(next);
+    return next;
+  }, []);
+
+  const clearDraft = useCallback((key: string) => {
+    const next = withDraft(draftsRef.current, key, "");
+    draftsRef.current = next;
+    setDrafts(next);
+  }, []);
+
+  const restoreDraft = useCallback((key: string) => {
+    dispatch({ type: "draft_changed", text: draftsRef.current[key] ?? "" });
+  }, []);
+
+  const goHome = useCallback(() => {
+    const next = stashCurrentDraft();
+    setScreen("chat");
+    setAtHome(true);
+    setPodiumFull(false);
+    setExportOutcome(null);
+    setSelectedCardId(null);
+    setBriefConfirmed(false);
+    setBundles([]);
+    dispatch({ type: "reset" });
+    dispatchPodium({ type: "reset_running" });
+    dispatch({ type: "draft_changed", text: next[HOME_DRAFT_KEY] ?? "" });
+    setComposerFocusNonce((n) => n + 1);
+  }, [stashCurrentDraft]);
+
   const selectWorkspace = useCallback(
     async (id: string) => {
-      setWorkspaceId(id);
+      stashCurrentDraft();
+      setAtHome(false);
+      applyWorkspaceId(id);
       setPodiumFull(false);
       setExportOutcome(null);
       setScreen("chat");
@@ -455,13 +689,14 @@ export default function App() {
       try {
         await refreshAssets(id);
         await loadConversation(id);
+        if (workspaceIdRef.current === id) restoreDraft(id);
       } catch (error) {
         setAnnounce(`Could not load that workspace: ${String(error)}`);
       } finally {
         setBusy(false);
       }
     },
-    [refreshAssets, loadConversation],
+    [refreshAssets, loadConversation, stashCurrentDraft, restoreDraft],
   );
 
   const createWorkspace = useCallback(
@@ -478,13 +713,11 @@ export default function App() {
     [],
   );
 
-  const newChat = useCallback(async () => {
-    if (busy) return;
-    const created = await createWorkspace("New chat");
-    if (!created) return;
-    await selectWorkspace(created.id);
-    setComposerFocusNonce((n) => n + 1);
-  }, [busy, createWorkspace, selectWorkspace]);
+  // New chat is just the home surface: nothing is created (or
+  // listed) until the first message is actually sent.
+  const newChat = useCallback(() => {
+    goHome();
+  }, [goHome]);
 
   const renameWorkspace = useCallback(
     async (id: string, title: string) => {
@@ -501,17 +734,35 @@ export default function App() {
     [],
   );
 
+  const refreshWorkspaces = useCallback(async () => {
+    try {
+      const list = await invoke<Workspace[]>("list_workspaces");
+      setWorkspaces(list);
+    } catch {
+      // Best effort: counts/titles refresh on the next load.
+    }
+  }, []);
+
   const sendText = useCallback(
     async (wsId: string, text: string) => {
+      // The first exchange names the chat: the brief title Molly
+      // proposes from it, or a dedicated title suggestion call.
+      const isFirstTurn = !chatStateRef.current.items.some(
+        (item) => item.type === "user",
+      );
+      clearDraft(wsId);
       dispatch({
         type: "user_sent",
         id: `u-${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
         text,
       });
+      const stillSelected = () => workspaceIdRef.current === wsId;
       try {
         const dto = await sendMessage(wsId, text, (token) => {
+          if (!stillSelected()) return;
           dispatch({ type: "token", text: token });
         });
+        if (!stillSelected()) return;
         if (dto.brief) {
           dispatch({ type: "brief_proposed", brief: dto.brief });
           setBriefConfirmed(false);
@@ -522,7 +773,28 @@ export default function App() {
             text: "I kept your earlier brief — the new one didn't come through clearly. Tell me again what you'd like, and I'll refresh it.",
           });
         }
+        if (isFirstTurn) {
+          const briefTitle = dto.brief?.title?.trim();
+          if (briefTitle) {
+            void renameWorkspace(wsId, briefTitle.slice(0, 60)).then(() =>
+              refreshWorkspaces(),
+            );
+          } else {
+            void (async () => {
+              try {
+                const title = await invoke<string | null>("suggest_chat_title", {
+                  workspaceId: wsId,
+                });
+                if (title) await renameWorkspace(wsId, title);
+                await refreshWorkspaces();
+              } catch {
+                // Naming is best-effort; the placeholder stays.
+              }
+            })();
+          }
+        }
       } catch (error) {
+        if (!stillSelected()) return;
         const message = String(error);
         dispatch({
           type: "notice_added",
@@ -531,18 +803,43 @@ export default function App() {
           settingsAction: message.includes("Connect a model"),
         });
       } finally {
-        dispatch({ type: "reply_ended" });
+        if (stillSelected()) dispatch({ type: "reply_ended" });
+        // First send makes the chat listable; refresh counts even
+        // if the user already switched away mid-turn.
+        if (isFirstTurn) void refreshWorkspaces();
       }
     },
-    [],
+    [clearDraft, renameWorkspace, refreshWorkspaces],
   );
 
   const sendChat = useCallback(async () => {
     const text = chatStateRef.current.draft.trim();
+    if (!text || chatStateRef.current.replyStreaming) return;
+    if (atHomeRef.current) {
+      // First send from home creates the chat (and its sidebar
+      // entry) right now — not before.
+      if (homeSendInFlightRef.current) return;
+      homeSendInFlightRef.current = true;
+      try {
+        const created = await createWorkspace(text.slice(0, 60));
+        if (!created) return;
+        clearDraft(HOME_DRAFT_KEY);
+        setAtHome(false);
+        atHomeRef.current = false;
+        applyWorkspaceId(created.id);
+        setScreen("chat");
+        await refreshAssets(created.id);
+        await loadConversation(created.id);
+        await sendText(created.id, text);
+      } finally {
+        homeSendInFlightRef.current = false;
+      }
+      return;
+    }
     const ws = workspaceIdRef.current;
-    if (!text || !ws || chatStateRef.current.replyStreaming) return;
+    if (!ws) return;
     await sendText(ws, text);
-  }, [sendText]);
+  }, [createWorkspace, clearDraft, refreshAssets, loadConversation, sendText]);
 
   const startNewChatWithText = useCallback(
     async (text: string) => {
@@ -550,10 +847,12 @@ export default function App() {
       if (!trimmed || busy) return;
       setBusy(true);
       try {
+        stashCurrentDraft();
         const created = await createWorkspace(trimmed.slice(0, 60));
         if (!created) return;
         setGalleryDraft("");
-        setWorkspaceId(created.id);
+        setAtHome(false);
+        applyWorkspaceId(created.id);
         setScreen("chat");
         await refreshAssets(created.id);
         await loadConversation(created.id);
@@ -562,7 +861,14 @@ export default function App() {
         setBusy(false);
       }
     },
-    [busy, createWorkspace, refreshAssets, loadConversation, sendText],
+    [
+      busy,
+      createWorkspace,
+      refreshAssets,
+      loadConversation,
+      sendText,
+      stashCurrentDraft,
+    ],
   );
 
   const exportVersion = useCallback(
@@ -608,6 +914,9 @@ export default function App() {
           id: `brief-err-${Date.now()}`,
           text: String(error),
         });
+        // Propagate: callers that start generation must stop here
+        // rather than proceed on an unsaved brief.
+        throw error;
       }
     },
     [],
@@ -617,8 +926,20 @@ export default function App() {
     async (brief: Brief) => {
       const ws = workspaceIdRef.current;
       if (!ws || busy) return;
-      await saveBriefForm(brief);
+      // One confirmation at a time: the ref is set synchronously
+      // before the first await (state alone would lag a fast
+      // second click), and released in finally.
+      if (confirmPendingRef.current) return;
+      confirmPendingRef.current = true;
+      setConfirmPending(true);
       try {
+        try {
+          await saveBriefForm(brief);
+        } catch {
+          // Notice already shown by saveBriefForm; do not start.
+          return;
+        }
+        try {
         const result = await confirmGeneration(
           ws,
           generation3dProfileId,
@@ -643,6 +964,10 @@ export default function App() {
           text: String(error),
           settingsAction: true,
         });
+        }
+      } finally {
+        confirmPendingRef.current = false;
+        setConfirmPending(false);
       }
     },
     [busy, generation3dProfileId, saveBriefForm],
@@ -652,7 +977,12 @@ export default function App() {
     async (brief: Brief) => {
       const ws = workspaceIdRef.current;
       if (!ws) return;
-      await saveBriefForm(brief);
+      try {
+        await saveBriefForm(brief);
+      } catch {
+        // Notice already shown by saveBriefForm; do not start.
+        return;
+      }
       try {
         const card = await startReferenceImage(ws);
         applyDelivery({
@@ -911,7 +1241,9 @@ export default function App() {
 
   const openGalleryAsset = useCallback(
     async (item: GalleryAssetItem) => {
-      setWorkspaceId(item.workspaceId);
+      stashCurrentDraft();
+      setAtHome(false);
+      applyWorkspaceId(item.workspaceId);
       setScreen("chat");
       setPodiumFull(false);
       try {
@@ -925,12 +1257,14 @@ export default function App() {
         setAnnounce(`That model couldn't be opened: ${String(error)}`);
       }
     },
-    [refreshAssets, loadConversation, viewVersion],
+    [refreshAssets, loadConversation, viewVersion, stashCurrentDraft],
   );
 
   const openGalleryImage = useCallback(
     async (item: GalleryImageItem) => {
-      setWorkspaceId(item.workspaceId);
+      stashCurrentDraft();
+      setAtHome(false);
+      applyWorkspaceId(item.workspaceId);
       setScreen("chat");
       setPendingCardVersionId(item.versionId);
       try {
@@ -940,7 +1274,7 @@ export default function App() {
         setAnnounce(`That picture couldn't be opened: ${String(error)}`);
       }
     },
-    [refreshAssets, loadConversation],
+    [refreshAssets, loadConversation, stashCurrentDraft],
   );
 
   // --- Derived layout state ------------------------------------------
@@ -954,7 +1288,10 @@ export default function App() {
       ? "Ready"
       : null;
 
-  const goChat = useCallback(() => setScreen("chat"), []);
+  // The sidebar Home tab is the home surface (new chat, unsent).
+  const goChat = useCallback(() => {
+    goHome();
+  }, [goHome]);
   const goGallery = useCallback(() => setScreen("gallery"), []);
   const goSettings = useCallback(() => {
     setScreen("settings");
@@ -1046,11 +1383,17 @@ export default function App() {
     </div>
   );
 
+  // Only chats that have started (at least one message) are
+  // listed; the currently open one always shows while it goes.
+  const visibleWorkspaces = workspaces.filter(
+    (w) => (w.messageCount ?? 1) > 0 || w.id === workspaceId,
+  );
+
   const sidebar = (
     <Sidebar
       screen={sidebarScreen}
-      workspaces={workspaces}
-      currentId={workspaceId}
+      workspaces={visibleWorkspaces}
+      currentId={atHome ? null : workspaceId}
       collapsed={sidebarCollapsed}
       onToggleCollapsed={() => setSidebarCollapsed((v) => !v)}
       onHome={goChat}
@@ -1135,37 +1478,46 @@ export default function App() {
               </div>
             ) : isEmpty ? (
               <div className="opening">
-                <div className="opening-center">
-                  <span className="opening-icon" aria-hidden="true">
-                    <CubeIcon size={28} />
-                  </span>
-                  <h1 className="opening-title">What would you like to make?</h1>
-                  <div className="example-chips">
-                    {EXAMPLE_CHIPS.map((chip) => (
-                      <button
-                        key={chip}
-                        type="button"
-                        className="example-chip"
-                        onClick={() => {
-                          dispatch({ type: "draft_changed", text: chip });
-                          setComposerFocusNonce((n) => n + 1);
-                        }}
-                      >
-                        {chip}
-                      </button>
-                    ))}
+                {chatProfile ? (
+                  <>
+                    <div className="opening-center">
+                      <span className="opening-icon" aria-hidden="true">
+                        <CubeIcon size={28} />
+                      </span>
+                      <h1 className="opening-title">What would you like to make?</h1>
+                      <div className="example-chips">
+                        {EXAMPLE_CHIPS.map((chip) => (
+                          <button
+                            key={chip}
+                            type="button"
+                            className="example-chip"
+                            onClick={() => {
+                              dispatch({ type: "draft_changed", text: chip });
+                              setComposerFocusNonce((n) => n + 1);
+                            }}
+                          >
+                            {chip}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="opening-composer">{mainComposer}</div>
+                  </>
+                ) : (
+                  // No model connected yet: nothing else on this
+                  // surface — just the connect card, centred.
+                  <div className="opening-center opening-center-connect">
+                    {connectCard}
                   </div>
-                </div>
-                <div className="opening-composer">
-                  {chatProfile ? mainComposer : connectCard}
-                </div>
+                )}
               </div>
             ) : (
               <>
                 <Conversation
                   items={chatState.items}
                   briefConfirmed={briefConfirmed}
-                  onSaveBrief={(brief) => void saveBriefForm(brief)}
+                  confirmPending={confirmPending}
+                  onSaveBrief={(brief) => void saveBriefForm(brief).catch(() => {})}
                   onConfirmBrief={(brief) => void confirmMake(brief)}
                   onReferenceBrief={(brief) => void createReference(brief)}
                   onOpenImageCard={setSelectedCardId}
@@ -1180,6 +1532,18 @@ export default function App() {
           </main>
         ) : null}
         {podiumOpen ? (
+          <>
+            {!podiumFull ? (
+              <ResizeHandle
+                label="Resize podium"
+                value={panelWidths.podium}
+                min={PODIUM_WIDTH_MIN}
+                max={PODIUM_WIDTH_MAX}
+                defaultWidth={PODIUM_WIDTH_DEFAULT}
+                direction={-1}
+                onChange={(podium) => setPanelWidths((prev) => ({ ...prev, podium }))}
+              />
+            ) : null}
           <Podium
             bundles={bundles}
             selectedVersion={selectedVersion}
@@ -1194,10 +1558,6 @@ export default function App() {
             showHud={showHud}
             exportOutcome={exportOutcome}
             onSelectVersion={(version) => viewVersion(version)}
-            onCollapse={() => {
-              dispatchPodium({ type: "set_open", open: false });
-              setPodiumFull(false);
-            }}
             onToggleFull={() => setPodiumFull((v) => !v)}
             onExportSelected={() => {
               if (selectedVersion) void exportVersion(selectedVersion);
@@ -1210,14 +1570,39 @@ export default function App() {
             onTriangles={handleTriangles}
             onFps={handleFps}
           />
+          </>
         ) : null}
       </>
     );
   }
 
   return (
-    <div className={podiumFull ? "app-shell podium-full" : "app-shell"}>
+    <div
+      className={[
+        "app-shell",
+        podiumFull ? "podium-full" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+      style={
+        {
+          "--sidebar-w": `${panelWidths.sidebar}px`,
+          "--podium-w": `${panelWidths.podium}px`,
+        } as CSSProperties
+      }
+    >
       {sidebar}
+      {!sidebarCollapsed ? (
+        <ResizeHandle
+          label="Resize sidebar"
+          value={panelWidths.sidebar}
+          min={SIDEBAR_WIDTH_MIN}
+          max={SIDEBAR_WIDTH_MAX}
+          defaultWidth={SIDEBAR_WIDTH_DEFAULT}
+          direction={1}
+          onChange={(sidebar) => setPanelWidths((prev) => ({ ...prev, sidebar }))}
+        />
+      ) : null}
       {content}
       {selectedCard ? (
         <ImageModal

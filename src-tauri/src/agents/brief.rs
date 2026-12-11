@@ -90,7 +90,12 @@ impl Brief {
         if !self.title.trim().is_empty() {
             parts.push(self.title.trim().to_string());
         }
-        for line in self.summary_lines().into_iter().skip(1) {
+        // Skip the first summary line only when it is the "Make:"
+        // title line we just pushed; with no title, the first line
+        // (For/Must have/…) carries real requirements ("four legs")
+        // and must reach the prompt.
+        let skip = usize::from(!self.title.trim().is_empty());
+        for line in self.summary_lines().into_iter().skip(skip) {
             parts.push(line);
         }
         parts.join(". ")
@@ -317,6 +322,26 @@ mod tests {
         let brief = parse_brief_value(&value).expect("brief");
         assert_eq!(brief.title, "Chest");
         assert_eq!(brief.polygon_target, Some(1200));
+    }
+
+    #[test]
+    fn prompt_text_keeps_first_requirement_when_title_is_empty() {
+        let brief = Brief {
+            title: String::new(),
+            intended_use: String::new(),
+            must_haves: vec!["four legs".to_string(), "a curved back".to_string()],
+            ..Default::default()
+        };
+        let text = brief.prompt_text();
+        assert!(text.contains("four legs"), "prompt text: {text}");
+        assert!(text.contains("a curved back"), "prompt text: {text}");
+        // With a title, it leads and the Make: line is not repeated.
+        let mut titled = brief.clone();
+        titled.title = "Small stool".to_string();
+        let titled_text = titled.prompt_text();
+        assert!(titled_text.starts_with("Small stool"), "{titled_text}");
+        assert!(titled_text.contains("four legs"), "{titled_text}");
+        assert!(!titled_text.contains("Make:"), "{titled_text}");
     }
 
     #[test]

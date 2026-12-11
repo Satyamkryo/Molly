@@ -93,7 +93,11 @@ Other numbers from the same run:
   working set of the Rust process 282.2 MB** (`K32GetProcessMemoryInfo`
   peak figure, reported by the command). An earlier cold run of the same
   build measured 1890 ms / 322.3 MB; adapter creation and shader
-  compilation dominate at this triangle count.
+  compilation dominate at this triangle count. Qualification found in
+  the Milestone 4 investigation: that timing reflects a render in
+  which every fragment was discarded (the multisample mask was zero),
+  not a completed visible render of the model — treat it as
+  pipeline/parse overhead, not as a visible-render cost.
 
 Exact commands used for these numbers:
 
@@ -111,7 +115,9 @@ pwsh -File scripts/measure-m0.ps1
   chat tokenize round-trip, fake provider streams the full reply in order,
   empty-prompt reply, tiny-GLB load/triangle/bounds counts, missing-file
   error path, normal fallback, camera matrix sanity, and a real wgpu
-  offscreen render asserting PNG signature, dimensions and visible pixels.
+  offscreen render asserting PNG signature and dimensions (the
+  investigation later found that render produced no visible fragments
+  at all — see the offscreen qualification above).
 - `npm run build` (strict `tsc --noEmit` + Vite build) — **pass**.
   `npm run lint` is currently the same TypeScript check.
 - `npm run tauri:build` (`tauri build --debug`) — **pass**, built
@@ -134,10 +140,10 @@ No GPL/AGPL is taken. Two metadata cases to know:
 
 - `r-efi` (two versions, transitive) is `MIT OR Apache-2.0 OR
   LGPL-2.1-or-later`; this project elects the MIT/Apache-2.0 terms only.
-- `webgl-constants` (wgpu WebGL backend only, not compiled into the
-  Windows build) publishes no licence field; verify before ever enabling
-  that backend. The generator script exits 1 listing the r-efi election
-  case for manual acknowledgement.
+- `webgl-constants` (an npm package via `detect-gpu` ← `@react-three/drei`)
+  publishes no licence field; verify its licence before relying on it
+  beyond the current transitive use. The generator script exits 1
+  listing the r-efi election case for manual acknowledgement.
 
 No Blender dependency, no outside app, no competitor product names in code
 or UI. Tauri permissions are minimal (`core:default`, `dialog:allow-open`)

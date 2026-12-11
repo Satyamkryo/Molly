@@ -44,7 +44,7 @@ interface Props {
 
 /**
  * Left sidebar per the designs: a 52px icon rail (Home, Gallery,
- * Settings), the one allowed soft fade between rail and chat list,
+ * Settings), the one allowed separator line between rail and chat list,
  * then the wordmark, search, New chat and the chat list from the
  * store. Collapsing leaves the rail only.
  */
@@ -132,7 +132,7 @@ export default function Sidebar(props: Props) {
         <div className="rail-spacer" />
         {railButton("Settings", screen === "settings", onSettings, <SettingsIcon size={20} />)}
       </nav>
-      <div className="rail-fade" role="separator" aria-orientation="vertical" aria-hidden="true" />
+      <div className="rail-separator" role="separator" aria-orientation="vertical" aria-hidden="true" />
       <div className="chat-list-panel">
         <div className="sidebar-head">
           <span className="wordmark">Molly</span>
@@ -180,12 +180,12 @@ export default function Sidebar(props: Props) {
           New chat
         </button>
         <div className="chat-list" aria-label="Chats">
-          <div className="chat-list-caption">Chats</div>
-          {workspaces.length === 0 ? (
-            <p className="chat-list-empty">No chats yet. Start one above.</p>
-          ) : shown.length === 0 ? (
-            <p className="chat-list-empty">No chats match “{query}”.</p>
-          ) : (
+          {workspaces.length === 0 ? null : (
+            <>
+              <div className="chat-list-caption">Chats</div>
+              {shown.length === 0 ? (
+                <p className="chat-list-empty">No chats match “{query}”.</p>
+              ) : (
             shown.map((workspace) => {
               const active = workspace.id === currentId && screen === "chat";
               const renaming = renamingId === workspace.id;
@@ -245,6 +245,8 @@ export default function Sidebar(props: Props) {
                 </div>
               );
             })
+              )}
+            </>
           )}
         </div>
       </div>

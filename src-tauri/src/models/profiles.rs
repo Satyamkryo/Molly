@@ -8,7 +8,7 @@
 //! empty key field keeps the saved key, so replacing an expired
 //! address never loses the key, the chosen model, or the catalog.
 
-use crate::secrets::SecretStore;
+use crate::secrets::{SecretError, SecretStore};
 use crate::store::{ConnectionProfile, Store};
 
 pub const KIND_CHAT: &str = "chat";
@@ -23,6 +23,9 @@ pub fn secret_name(profile_id: &str) -> String {
 
 /// Input for creating or updating a profile. `api_key: None` or an
 /// empty string means "keep whatever is saved" on update.
+/// `model_id: None` on update also preserves the saved model —
+/// unless `clear_model` is set, the explicit clear that stores no
+/// model, distinct from preserving the existing one.
 #[derive(Debug, Clone, Default)]
 pub struct SaveProfileInput {
     pub id: Option<String>,
@@ -30,6 +33,8 @@ pub struct SaveProfileInput {
     pub kind: String,
     pub base_url: String,
     pub model_id: Option<String>,
+    /// Explicitly clear the stored model on update.
+    pub clear_model: bool,
     pub adapter: Option<String>,
     pub options_json: Option<String>,
     pub api_key: Option<String>,
@@ -60,6 +65,21 @@ pub fn save_profile(
     if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
         return Err(
             "That address doesn't look right. It should start with http:// or https://."
+                .to_string(),
+        );
+    }
+    // Query parameters are supported (the endpoint path is inserted
+    // before them when joining — see `net::join_url`), but a
+    // fragment has no place in a service address.
+    if base_url.contains('#') {
+        return Err("That address includes a # mark, which Molly can't use. \
+             Paste the address without anything after a #."
+            .to_string());
+    }
+    if base_url.matches('?').count() > 1 {
+        return Err(
+            "That address doesn't look right — it has more than one ? mark. \
+             Check the address in Settings → Models."
                 .to_string(),
         );
     }
@@ -98,7 +118,11 @@ pub fn save_profile(
                 label,
                 kind,
                 base_url,
-                model_id: model_id.or(existing.model_id),
+                model_id: if input.clear_model {
+                    None
+                } else {
+                    model_id.or(existing.model_id)
+                },
                 adapter,
                 options_json,
                 created_at_ms: existing.created_at_ms,
@@ -118,29 +142,82 @@ pub fn save_profile(
         },
     };
 
-    let saved = store.upsert_profile(profile).map_err(|e| e.to_string())?;
-
-    match input.api_key.as_deref() {
-        Some(key) if !key.trim().is_empty() => {
-            secrets
-                .set_secret(&secret_name(&saved.id), key.trim())
-                .map_err(|e| e.to_string())?;
-        }
-        _ => {}
+    // Profile row + key become visible only once BOTH writes have
+    // succeeded: write the new key first (remembering the previous
+    // one), then the profile; if the profile write fails, restore
+    // the previous key so the old profile keeps working with its
+    // old key. A blank key field writes no key at all (existing
+    // address-only behavior).
+    let new_key = input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty());
+    let profile_id = profile.id.clone();
+    let previous_key = saved_key_before(&profile_id, secrets);
+    if let Some(key) = new_key {
+        secrets
+            .set_secret(&secret_name(&profile_id), key)
+            .map_err(|e| e.to_string())?;
     }
+    let saved = match store.upsert_profile(profile) {
+        Ok(saved) => saved,
+        Err(error) => {
+            if new_key.is_some() {
+                restore_key(&profile_id, previous_key.as_deref(), secrets);
+            }
+            return Err(error.to_string());
+        }
+    };
     Ok(saved)
 }
 
-/// Deletes a profile, its catalog, and its saved key.
+/// The key saved for a profile right now (compensation snapshot).
+fn saved_key_before(profile_id: &str, secrets: &dyn SecretStore) -> Option<String> {
+    secrets
+        .get_secret(&secret_name(profile_id))
+        .ok()
+        .flatten()
+        .filter(|key| !key.trim().is_empty())
+}
+
+/// Best-effort key restore after a failed profile write: put the
+/// previous key back, or remove the just-written one if there was
+/// none before.
+fn restore_key(profile_id: &str, previous: Option<&str>, secrets: &dyn SecretStore) {
+    match previous {
+        Some(key) => {
+            let _ = secrets.set_secret(&secret_name(profile_id), key);
+        }
+        None => {
+            let _ = secrets.delete_secret(&secret_name(profile_id));
+        }
+    }
+}
+
+/// Deletes a profile, its catalog, and its saved key. The key is
+/// removed first: if credential cleanup fails (other than the key
+/// already being gone), the profile stays put and deletion can be
+/// retried — success is never reported with the key left behind.
 pub fn delete_profile(
     store: &Store,
     secrets: &dyn SecretStore,
     profile_id: &str,
 ) -> Result<(), String> {
+    match secrets.delete_secret(&secret_name(profile_id)) {
+        Ok(()) => {}
+        Err(SecretError::NotFound(_)) => {}
+        Err(error) => {
+            return Err(format!(
+                "That connection wasn't removed because its saved key \
+                 couldn't be removed from this computer's credential \
+                 store just now ({error}). Try again."
+            ));
+        }
+    }
     store
         .delete_profile(profile_id)
         .map_err(|e| e.to_string())?;
-    let _ = secrets.delete_secret(&secret_name(profile_id));
     Ok(())
 }
 
@@ -448,6 +525,124 @@ mod tests {
             },
         );
         assert!(bad_url.expect_err("url").contains("http"));
+        let fragment_url = save_profile(
+            &store,
+            &secrets,
+            &SaveProfileInput {
+                label: "x".to_string(),
+                kind: KIND_CHAT.to_string(),
+                base_url: "http://x/v1#frag".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(fragment_url.expect_err("fragment").contains('#'));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn query_addresses_are_accepted_and_models_clear_explicitly() {
+        let (store, secrets, root) = setup();
+        let created = save_profile(
+            &store,
+            &secrets,
+            &SaveProfileInput {
+                label: "Query chat".to_string(),
+                kind: KIND_CHAT.to_string(),
+                base_url: "http://localhost:1234/v1?key=abc".to_string(),
+                model_id: Some("vision-a".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("query address saves");
+        assert_eq!(created.base_url, "http://localhost:1234/v1?key=abc");
+        // Omitting the model on update preserves it...
+        let preserved = save_profile(
+            &store,
+            &secrets,
+            &SaveProfileInput {
+                id: Some(created.id.clone()),
+                label: "Query chat".to_string(),
+                kind: KIND_CHAT.to_string(),
+                base_url: "http://localhost:1234/v1?key=abc".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("preserve update");
+        assert_eq!(preserved.model_id.as_deref(), Some("vision-a"));
+        // ...while the explicit clear stores none.
+        let cleared = save_profile(
+            &store,
+            &secrets,
+            &SaveProfileInput {
+                id: Some(created.id.clone()),
+                label: "Query chat".to_string(),
+                kind: KIND_CHAT.to_string(),
+                base_url: "http://localhost:1234/v1?key=abc".to_string(),
+                clear_model: true,
+                ..Default::default()
+            },
+        )
+        .expect("clear update");
+        assert_eq!(cleared.model_id, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_reports_secret_cleanup_failure_and_keeps_profile() {
+        use crate::secrets::SecretError;
+        struct FailingDelete {
+            inner: MemorySecretStore,
+            mode: u8,
+        }
+        impl crate::secrets::SecretStore for FailingDelete {
+            fn set_secret(&self, name: &str, value: &str) -> Result<(), SecretError> {
+                self.inner.set_secret(name, value)
+            }
+            fn get_secret(&self, name: &str) -> Result<Option<String>, SecretError> {
+                self.inner.get_secret(name)
+            }
+            fn delete_secret(&self, name: &str) -> Result<(), SecretError> {
+                match self.mode {
+                    1 => Err(SecretError::StoreUnavailable("locked".to_string())),
+                    2 => Err(SecretError::NotFound(name.to_string())),
+                    _ => self.inner.delete_secret(name),
+                }
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("molly-profiles-del-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(root.clone()).expect("store");
+        // Cleanup failure: error reported, profile survives, retryable.
+        let failing = FailingDelete {
+            inner: MemorySecretStore::default(),
+            mode: 1,
+        };
+        let created = save_profile(
+            &store,
+            &failing,
+            &SaveProfileInput {
+                label: "Del chat".to_string(),
+                kind: KIND_CHAT.to_string(),
+                base_url: "http://localhost:1234/v1".to_string(),
+                api_key: Some("keep".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("create");
+        let error = delete_profile(&store, &failing, &created.id)
+            .expect_err("cleanup failure must be reported");
+        assert!(error.contains("wasn't removed"), "error: {error}");
+        assert!(
+            store.get_profile(&created.id).expect("get").is_some(),
+            "profile remains after failed cleanup"
+        );
+        // Already-missing key counts as deleted: profile goes.
+        let missing = FailingDelete {
+            inner: MemorySecretStore::default(),
+            mode: 2,
+        };
+        delete_profile(&store, &missing, &created.id).expect("missing key deletes");
+        assert!(store.get_profile(&created.id).expect("get").is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

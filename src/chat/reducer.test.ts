@@ -232,4 +232,118 @@ describe("chat reducer delivery invariants", () => {
     state = chatReducer(state, { type: "image_approved", versionId: "v2" });
     expect(state.approvedImageVersionId).toBe("v2");
   });
+
+  it("keeps appending tokens to the tracked reply when items land after it", () => {
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "user_sent",
+      id: "u1",
+      text: "make a chest",
+    });
+    state = chatReducer(state, { type: "token", text: "Here is " });
+    // A notice and a job card arrive while the reply streams.
+    state = chatReducer(state, {
+      type: "notice_added",
+      id: "n1",
+      text: "meanwhile",
+    });
+    state = chatReducer(state, {
+      type: "delivery",
+      event: {
+        conversationId: "ws",
+        jobId: "job-1",
+        kind: { kind: "jobStarted", stage: "3D generation running in background" },
+      },
+    });
+    state = chatReducer(state, { type: "token", text: "your chest." });
+    const assistants = state.items.filter((i) => i.type === "assistant");
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0]?.type === "assistant" && assistants[0].text).toBe(
+      "Here is your chest.",
+    );
+    expect(state.items.map((i) => i.type)).toEqual([
+      "user",
+      "assistant",
+      "notice",
+      "job",
+    ]);
+    state = chatReducer(state, { type: "reply_ended" });
+    expect(state.activeReplyId).toBeNull();
+  });
+
+  it("restores saved version history and approved version on cards_loaded", () => {
+    const state = chatReducer(initialChatState, {
+      type: "cards_loaded",
+      cards: [
+        {
+          cardId: "card-1",
+          versionId: "v2",
+          state: "ready",
+          stage: "Reference image ready",
+          percent: null,
+          versions: ["v1", "v2"],
+          approvedVersionId: "v1",
+        },
+      ],
+    });
+    const cardItem = state.items.find((i) => i.type === "imageCard");
+    if (!cardItem || cardItem.type !== "imageCard") throw new Error("card");
+    expect(cardItem.card.versions).toEqual(["v1", "v2"]);
+    expect(cardItem.card.approvedVersionId).toBe("v1");
+    expect(cardItem.card.versionId).toBe("v2");
+    expect(state.approvedImageVersionId).toBe("v1");
+  });
+
+  it("clears prior pixels when cardMoved changes the version without new pixels", () => {
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "delivery",
+      event: cardStarted("card-1"),
+    });
+    state = chatReducer(state, {
+      type: "delivery",
+      event: cardMoved("card-1", "v1"),
+      imageDataUrl: "data:image/png;base64,V1",
+    });
+    // Same version again: pixels stay.
+    state = chatReducer(state, { type: "delivery", event: cardMoved("card-1", "v1") });
+    let cardItem = state.items.find((i) => i.type === "imageCard");
+    expect(cardItem?.type === "imageCard" && cardItem.card.imageDataUrl).toContain("V1");
+    // New version, no pixels delivered with the move: stale pixels go.
+    state = chatReducer(state, { type: "delivery", event: cardMoved("card-1", "v2") });
+    cardItem = state.items.find((i) => i.type === "imageCard");
+    expect(cardItem?.type === "imageCard" && cardItem.card.versionId).toBe("v2");
+    expect(cardItem?.type === "imageCard" && cardItem.card.imageDataUrl).toBeNull();
+  });
+
+  it("ignores an image fetch that resolves for a superseded version", () => {
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "delivery",
+      event: cardStarted("card-1"),
+    });
+    state = chatReducer(state, {
+      type: "delivery",
+      event: cardMoved("card-1", "v1"),
+      imageDataUrl: "data:image/png;base64,V1",
+    });
+    state = chatReducer(state, { type: "delivery", event: cardMoved("card-1", "v2") });
+    // The v1 fetch lands late, claiming approval: both ignored.
+    const stale = chatReducer(state, {
+      type: "image_data_loaded",
+      cardId: "card-1",
+      versionId: "v1",
+      imageDataUrl: "data:image/png;base64,V1-LATE",
+      approved: true,
+    });
+    expect(stale).toBe(state);
+    // The current version's fetch still lands.
+    state = chatReducer(state, {
+      type: "image_data_loaded",
+      cardId: "card-1",
+      versionId: "v2",
+      imageDataUrl: "data:image/png;base64,V2",
+      approved: false,
+    });
+    const cardItem = state.items.find((i) => i.type === "imageCard");
+    expect(cardItem?.type === "imageCard" && cardItem.card.imageDataUrl).toContain("V2");
+    expect(state.approvedImageVersionId).toBeNull();
+  });
 });

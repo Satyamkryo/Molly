@@ -9,8 +9,13 @@
   loads, then collects the M0_MEASURE lines the app prints for chat timing,
   offscreen render timing/peak memory and viewer FPS while it auto-orbits.
 
-  The app's spike page auto-runs load -> chat -> offscreen render starting
-  6 seconds after launch, which leaves a clean idle window for sampling.
+  The app runs an explicit measurement mode when MOLLY_MEASURE=1 is in
+  its environment (this script sets it for the launched process; the
+  ?measure URL flag enables the same mode in dev). Starting 6 seconds
+  after launch it drives inspect -> chat -> offscreen render -> the
+  seeded 1M-triangle model in the viewer, leaving a clean idle window
+  for sampling first. If any required measurement never arrives the
+  script exits with an error instead of printing empty results.
 
 .EXAMPLE
   pwsh -File scripts/measure-m0.ps1
@@ -69,6 +74,8 @@ function Get-MeasureLines {
         ForEach-Object { $_.Line }
 }
 
+$previousMeasureEnv = $env:MOLLY_MEASURE
+$env:MOLLY_MEASURE = '1'
 $proc = Start-Process -FilePath $exePath -RedirectStandardOutput $logOut `
     -RedirectStandardError $logErr -PassThru
 $started = Get-Date
@@ -130,12 +137,38 @@ finally {
         & taskkill.exe /PID $proc.Id /T /F *> $null
         Write-Host "killed app tree pid=$($proc.Id)"
     }
+    if ($null -eq $previousMeasureEnv) {
+        Remove-Item Env:MOLLY_MEASURE -ErrorAction SilentlyContinue
+    } else {
+        $env:MOLLY_MEASURE = $previousMeasureEnv
+    }
 }
 
 function Median([double[]]$values) {
     if (-not $values -or $values.Count -eq 0) { return $null }
     $s = $values | Sort-Object
     $s[[int](($s.Count - 1) / 2)]
+}
+
+# Required measurements must have arrived; empty results are an
+# error, not a report (the app may have been built without the
+# measurement mode, or a flow failed silently).
+$missing = @()
+if (-not $loadedTris) { $missing += 'glb_loaded_triangles_rust' }
+if ($null -eq $chatFirst) { $missing += 'chat_first_token_ms' }
+if ($null -eq $chatTotal) { $missing += 'chat_total_ms' }
+if ($null -eq $renderMs) { $missing += 'offscreen_render_ms' }
+if ($null -eq $renderPeakMB) { $missing += 'offscreen_peak_working_set_mb' }
+if ($fpsValues.Count -lt 4) { $missing += "viewer_fps (only $($fpsValues.Count) sample(s))" }
+if ($idleSamples.Count -eq 0) { $missing += 'idle working-set samples' }
+if ($loadedSamples.Count -eq 0) { $missing += 'loaded working-set samples' }
+if ($missing.Count -gt 0) {
+    Write-Host ""
+    Write-Host "=== Milestone 0 measurements INCOMPLETE ($exePath) ==="
+    Write-Host "missing required measurements: $($missing -join ', ')"
+    Write-Host "stderr log: $logErr"
+    Get-MeasureLines | Select-Object -First 40 | ForEach-Object { Write-Host "  $_" }
+    throw "required measurements did not arrive: $($missing -join ', ')"
 }
 
 Write-Host ""

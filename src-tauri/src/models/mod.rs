@@ -126,6 +126,20 @@ impl CatalogCandidate {
     }
 }
 
+/// Trims model ids, drops empties, and de-duplicates while keeping
+/// first-seen order. Used for generation-service model lists,
+/// where the service's own list is the only source.
+pub fn dedupe_model_ids<'a>(raw: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in raw {
+        let id = id.trim();
+        if !id.is_empty() && !out.iter().any(|existing| existing == id) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
 /// Applies the catalog rule to raw `(id, reported_vision)` pairs:
 /// keeps provider-reported vision models and known-list matches,
 /// drops everything else (including provider-reported text-only
@@ -255,6 +269,15 @@ mod tests {
         assert_eq!(ids, vec!["vision-a", "gpt-4o", "provider/gpt-4o-mini"]);
         assert_eq!(kept[0].source, "provider");
         assert_eq!(kept[1].source, "builtin");
+    }
+
+    #[test]
+    fn dedupe_model_ids_trims_skips_blanks_and_dedupes() {
+        assert_eq!(
+            dedupe_model_ids([" a ", "b", "a", "", "  ", "b", "c"]),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        assert!(dedupe_model_ids(Vec::<&str>::new()).is_empty());
     }
 
     #[test]

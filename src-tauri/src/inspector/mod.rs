@@ -74,10 +74,12 @@ pub fn inspect_glb_bytes(bytes: &[u8]) -> Result<AssetTraits, String> {
         document.skins().next().is_some() || document.nodes().any(|node| node.skin().is_some());
 
     let mut names: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut push_name = |name: Option<&str>| {
         if let Some(name) = name {
             let trimmed = name.trim();
-            if !trimmed.is_empty() && !names.iter().any(|n| n == trimmed) {
+            if !trimmed.is_empty() && !seen.contains(trimmed) {
+                seen.insert(trimmed.to_string());
                 names.push(trimmed.to_string());
             }
         }

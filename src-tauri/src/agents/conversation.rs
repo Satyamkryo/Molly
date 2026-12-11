@@ -173,6 +173,7 @@ pub trait ModelBackend: Send + Sync {
         cancelled: &AtomicBool,
         progress: &ProgressCallback,
         on_submission_unknown: &Arc<dyn Fn() + Send + Sync>,
+        lease_check: &Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Vec<u8>, String>;
 }
 
@@ -192,7 +193,16 @@ impl ModelBackend for ProtocolModelBackend {
         cancelled: &AtomicBool,
         progress: &ProgressCallback,
         on_submission_unknown: &Arc<dyn Fn() + Send + Sync>,
+        lease_check: &Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Vec<u8>, String> {
+        // The prompt/image travel as the request's own fields;
+        // never duplicate them inside the params object.
+        let mut params = params;
+        if let Some(object) = params.as_object_mut() {
+            for key in ["prompt", "imageBase64", "referenceImageBase64"] {
+                object.remove(key);
+            }
+        }
         let request = SubmitJobRequest {
             id: external_id.to_string(),
             prompt,
@@ -205,6 +215,7 @@ impl ModelBackend for ProtocolModelBackend {
                 cancelled,
                 progress,
                 Some(on_submission_unknown.as_ref()),
+                Some(lease_check.as_ref()),
             )
             .await
             .map_err(|e| e.to_string())
@@ -219,6 +230,23 @@ pub struct ConversationCore {
     provider_factory: ProviderFactory,
     manifests: Vec<ToolManifest>,
     stop_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// Per-conversation emit locks: queue decisions and the sink
+    /// calls that publish them are serialized per conversation, so
+    /// a later event can never reach the sink while an earlier
+    /// drained batch is still being emitted. Sinks must not call
+    /// back into `feed` (the production sink only emits a Tauri
+    /// event; test sinks only record).
+    emit_locks: EmitLocks,
+}
+
+/// Per-conversation emit-lock map (see `ConversationCore::emit_locks`).
+type EmitLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
+
+fn emit_lock_for(locks: &EmitLocks, conversation_id: &str) -> Arc<Mutex<()>> {
+    let mut map = locks.lock().expect("emit locks poisoned");
+    map.entry(conversation_id.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
 }
 
 impl ConversationCore {
@@ -236,6 +264,7 @@ impl ConversationCore {
             provider_factory,
             manifests,
             stop_flags: Arc::new(Mutex::new(HashMap::new())),
+            emit_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -273,9 +302,26 @@ impl ConversationCore {
             .store(true, Ordering::SeqCst);
     }
 
+    fn emit_lock(&self, conversation_id: &str) -> Arc<Mutex<()>> {
+        emit_lock_for(&self.emit_locks, conversation_id)
+    }
+
     /// Feeds one input to the delivery queue, forwards everything the
     /// queue releases to `sink`, and returns the released events.
+    /// The conversation's emit lock is held across apply + sink
+    /// calls, so released batches publish atomically per
+    /// conversation (no idle event can overtake a drained batch).
     pub fn feed(&self, input: DeliveryInput, sink: &DeliverySink) -> Vec<DeliveryEvent> {
+        let conversation_id = match &input {
+            DeliveryInput::UserSent { conversation_id }
+            | DeliveryInput::ReplyStarted { conversation_id }
+            | DeliveryInput::ReplyEnded {
+                conversation_id, ..
+            } => conversation_id.clone(),
+            DeliveryInput::JobEvent(event) => event.conversation_id.clone(),
+        };
+        let emit_lock = self.emit_lock(&conversation_id);
+        let _emit_guard = emit_lock.lock().expect("emit lock poisoned");
         let actions = {
             let mut queue = self.delivery.lock().expect("delivery poisoned");
             queue.apply(input)
@@ -632,8 +678,18 @@ impl ConversationCore {
         client: &MollyServiceClient,
         sink: &DeliverySink,
     ) -> Result<ImageCard, String> {
-        let region = region.validated()?;
-        let capabilities = client.capabilities().await.map_err(|e| e.to_string())?;
+        // The caller has already published CardStarted, so every
+        // failure from here on must settle the card through the
+        // terminal failure path (the earlier version stays put) —
+        // never a bare `?` that leaves the card creating forever.
+        let region = match region.validated() {
+            Ok(region) => region,
+            Err(error) => return Err(self.fail_image_card_delivery(card, error, sink)),
+        };
+        let capabilities = match client.capabilities().await {
+            Ok(capabilities) => capabilities,
+            Err(error) => return Err(self.fail_image_card_delivery(card, error.to_string(), sink)),
+        };
         let localized_supported = capabilities.supports_region_edit;
         let context = ImageEditContext {
             parent_version_id: Some(parent_version_id.to_string()),
@@ -727,8 +783,19 @@ impl ConversationCore {
             })),
             "parentVersionId": edit.parent_version_id,
         });
+        // A revision reuses the same card (it relocates in place),
+        // so it needs its own remote job id — resubmitting the
+        // card's id would collide with the earlier picture job at
+        // the service. `card.id` still identifies the card for
+        // every delivery event and the stored card row below.
+        // The initial generation keeps the card id as its remote id.
+        let remote_id = if edit.is_revision() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            card.id.clone()
+        };
         let request = SubmitJobRequest {
-            id: card.id.clone(),
+            id: remote_id,
             prompt: Some(artist_prompt.clone()),
             images: source_image.map(|i| vec![i]).unwrap_or_default(),
             params,
@@ -736,6 +803,7 @@ impl ConversationCore {
 
         let seen_percent: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));
         let progress_delivery = self.delivery.clone();
+        let progress_emit_locks = self.emit_locks.clone();
         let progress_card = card.clone();
         let progress_sink: DeliverySink = sink.clone();
         let seen_for_progress = seen_percent.clone();
@@ -752,6 +820,10 @@ impl ConversationCore {
                         percent: p.percent,
                     },
                 );
+                // Same per-conversation emit serialization as feed().
+                let progress_lock =
+                    emit_lock_for(&progress_emit_locks, &progress_card.workspace_id);
+                let _emit_guard = progress_lock.lock().expect("emit lock poisoned");
                 let actions = {
                     let mut queue = progress_delivery.lock().expect("delivery poisoned");
                     queue.apply(DeliveryInput::JobEvent(event))
@@ -766,7 +838,7 @@ impl ConversationCore {
             });
         let cancelled = AtomicBool::new(false);
         let outcome = client
-            .submit_and_wait(&request, &cancelled, &progress, None)
+            .submit_and_wait(&request, &cancelled, &progress, None, None)
             .await;
 
         match outcome {
@@ -897,6 +969,39 @@ impl ConversationCore {
         self.record_llm_tokens(&card.workspace_id, Some(&card.id), estimated);
         let output = parsed?;
         Ok(output.image_prompt)
+    }
+
+    /// Terminal failure for a card whose start was already
+    /// published: settle the stored card as failed (its current
+    /// version is preserved) and deliver exactly one error event.
+    /// Returns the message for the caller to propagate.
+    fn fail_image_card_delivery(
+        &self,
+        card: &ImageCard,
+        message: String,
+        sink: &DeliverySink,
+    ) -> String {
+        // Settle from the stored row (not the caller's copy, which
+        // may predate the current version) so the earlier ready
+        // version and its asset link survive the failure.
+        let base = self
+            .store
+            .get_image_card(&card.id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| card.clone());
+        let _ = self.fail_image_card(&base, &message);
+        self.deliver_event(
+            DeliveryEvent::for_card(
+                &card.workspace_id,
+                &card.id,
+                DeliveryKind::Error {
+                    message: message.clone(),
+                },
+            ),
+            sink,
+        );
+        message
     }
 
     fn fail_image_card(&self, card: &ImageCard, message: &str) -> ImageCard {
@@ -1179,6 +1284,7 @@ impl ConversationCore {
 
         let progress_sink: DeliverySink = sink.clone();
         let progress_delivery = self.delivery.clone();
+        let progress_emit_locks = self.emit_locks.clone();
         let progress_job = job.id.clone();
         let progress_workspace = workspace_id.clone();
         let progress: ProgressCallback =
@@ -1191,6 +1297,9 @@ impl ConversationCore {
                         percent: p.percent,
                     },
                 );
+                // Same per-conversation emit serialization as feed().
+                let progress_lock = emit_lock_for(&progress_emit_locks, &progress_workspace);
+                let _emit_guard = progress_lock.lock().expect("emit lock poisoned");
                 let actions = {
                     let mut queue = progress_delivery.lock().expect("delivery poisoned");
                     queue.apply(DeliveryInput::JobEvent(event))
@@ -1264,6 +1373,9 @@ impl ConversationCore {
         let use_image = matches!(prepared.path, GenerationPath::ImageRequired);
         let mut asset_id: Option<String> = None;
         let mut candidates: Vec<CandidateRecord> = Vec::new();
+        // The candidate whose exact verdict stopped the loop, when
+        // one did: it, not the closest-by-rank, is delivered then.
+        let mut exact_candidate: Option<CandidateRecord> = None;
         let mut invalid_attempts = 0usize;
         let mut submissions = 0usize;
         let mut current_prompt: Option<String> = if use_image {
@@ -1338,6 +1450,15 @@ impl ConversationCore {
             } else {
                 current_prompt.clone()
             };
+            // Lease watchdog: each backend poll renews this job's
+            // lease; once heartbeat fails the backend stops polling
+            // (and cancels remotely) instead of waiting for a result
+            // this worker can no longer commit.
+            let lease_engine = engine.clone();
+            let lease_job_id = job.id.clone();
+            let lease_token = claim.lease_token.clone();
+            let lease_check: Arc<dyn Fn() -> bool + Send + Sync> =
+                Arc::new(move || lease_engine.heartbeat(&lease_job_id, &lease_token, 1_800_000));
             let outcome = backend
                 .generate_model(
                     prompt_arg,
@@ -1347,6 +1468,7 @@ impl ConversationCore {
                     cancelled,
                     &progress,
                     &on_unknown,
+                    &lease_check,
                 )
                 .await;
             let bytes = match outcome {
@@ -1439,37 +1561,69 @@ impl ConversationCore {
             // Persist the candidate as a new immutable version.
             // The asset is created once per run; later candidates
             // are versions of it, chained to their predecessor.
-            let asset_id_value = match &asset_id {
-                Some(id) => id.clone(),
-                None => {
-                    let asset = self
-                        .store
-                        .create_asset(&workspace_id, &asset_name)
-                        .map_err(|e| e.to_string())?;
-                    asset_id = Some(asset.id.clone());
-                    asset.id
+            // A persistence failure fails the job here (with or
+            // without a reviewer): the job is recorded failed, the
+            // terminal error is delivered, the original error is
+            // reported, and anything written before the failure is
+            // reconciled: a just-created (still empty) asset row is
+            // deleted. A blob stored before a failed version insert
+            // stays — blobs are immutable and content-addressed, so
+            // it is deduplicated, reusable, and referenced by no
+            // version.
+            let mut created_asset_id: Option<String> = None;
+            let persist_result: Result<AssetVersion, String> = (|| {
+                let asset_id_value = match &asset_id {
+                    Some(id) => id.clone(),
+                    None => {
+                        let asset = self
+                            .store
+                            .create_asset(&workspace_id, &asset_name)
+                            .map_err(|e| e.to_string())?;
+                        created_asset_id = Some(asset.id.clone());
+                        asset_id = Some(asset.id.clone());
+                        asset.id
+                    }
+                };
+                let hash = self.store.store_blob(&bytes).map_err(|e| e.to_string())?;
+                let parent_version_id = candidates.last().map(|c| c.version_id.clone());
+                self.store
+                    .create_version(NewVersion {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        asset_id: asset_id_value,
+                        workspace_id: workspace_id.clone(),
+                        parent_version_id,
+                        blob_hash: hash,
+                        kind: "glb".to_string(),
+                        mime: "model/gltf-binary".to_string(),
+                        tool_id: "generate".to_string(),
+                        job_id: Some(job.id.clone()),
+                        params_json: params.to_string(),
+                        traits,
+                        byte_len: bytes.len() as i64,
+                        created_at_ms: crate::clock::system_now_ms(),
+                    })
+                    .map_err(|e| e.to_string())
+            })();
+            let version = match persist_result {
+                Ok(version) => version,
+                Err(error) => {
+                    if let Some(id) = &created_asset_id {
+                        let _ = self.store.delete_asset_if_empty(id);
+                    }
+                    let _ = engine.fail(&job.id, &claim.lease_token, &error, false);
+                    self.deliver_event(
+                        DeliveryEvent::for_job(
+                            &workspace_id,
+                            &job.id,
+                            DeliveryKind::Error {
+                                message: error.clone(),
+                            },
+                        ),
+                        sink,
+                    );
+                    return Err(error);
                 }
             };
-            let hash = self.store.store_blob(&bytes).map_err(|e| e.to_string())?;
-            let parent_version_id = candidates.last().map(|c| c.version_id.clone());
-            let version = self
-                .store
-                .create_version(NewVersion {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    asset_id: asset_id_value,
-                    workspace_id: workspace_id.clone(),
-                    parent_version_id,
-                    blob_hash: hash,
-                    kind: "glb".to_string(),
-                    mime: "model/gltf-binary".to_string(),
-                    tool_id: "generate".to_string(),
-                    job_id: Some(job.id.clone()),
-                    params_json: params.to_string(),
-                    traits,
-                    byte_len: bytes.len() as i64,
-                    created_at_ms: crate::clock::system_now_ms(),
-                })
-                .map_err(|e| e.to_string())?;
 
             let mut record = CandidateRecord {
                 version_id: version.id.clone(),
@@ -1492,9 +1646,30 @@ impl ConversationCore {
                     temp_dir.as_ref(),
                     approved_ref_data_url.as_deref(),
                     sink,
+                    cancelled,
                 )
                 .await;
+            // Cancelled while checking: stop now with the terminal
+            // event instead of acting on the verdict (the step has
+            // already cleared its temporary views).
+            if cancelled.load(Ordering::SeqCst) {
+                let _ = engine.cancel(&job.id);
+                self.deliver_event(
+                    DeliveryEvent::for_job(
+                        &workspace_id,
+                        &job.id,
+                        DeliveryKind::Error {
+                            message: cancel_message.clone(),
+                        },
+                    ),
+                    sink,
+                );
+                return Err(cancel_message);
+            }
             record.review = review_outcome.clone();
+            if matches!(&record.review, Some(review) if review.is_exact()) {
+                exact_candidate = Some(record.clone());
+            }
             let candidate_version_id = record.version_id.clone();
             candidates.push(record);
 
@@ -1563,7 +1738,10 @@ impl ConversationCore {
             return Err(cancel_message);
         }
 
-        let Some(selected) = closest_candidate(&candidates).cloned() else {
+        // An exact verdict stops the loop for that candidate; only
+        // when no attempt was exact does closest-by-rank decide.
+        let Some(selected) = exact_candidate.or_else(|| closest_candidate(&candidates).cloned())
+        else {
             let message = if invalid_attempts > 0 {
                 "None of the models that came back could be opened, so I haven't \
                  saved a finished model. Your brief is saved — please try Make it again."
@@ -1640,6 +1818,7 @@ impl ConversationCore {
         temp_dir: Option<&ReviewTempDir>,
         approved_ref_data_url: Option<&str>,
         sink: &DeliverySink,
+        cancelled: &AtomicBool,
     ) -> (Option<ReviewOutcome>, bool) {
         self.deliver_event(
             DeliveryEvent::for_job(
@@ -1675,16 +1854,33 @@ impl ConversationCore {
             },
             None => views.clone(),
         };
-        let outcome = reviewer
-            .review_candidate(
-                workspace_id,
-                job_id,
-                brief,
-                &views_for_review,
-                approved_ref_data_url,
-            )
-            .await
-            .ok();
+        // Race the reviewer against the job's cancellation flag:
+        // the production reviewer stops itself (scheduler admission
+        // and provider work both honour the flag, and its ticket
+        // guard releases the ticket), and any reviewer that ignores
+        // the flag is abandoned here by dropping its future — the
+        // temporary views are cleared either way, promptly, without
+        // waiting for the reviewer to return.
+        let review_future = reviewer.review_candidate_cancellable(
+            workspace_id,
+            job_id,
+            brief,
+            &views_for_review,
+            approved_ref_data_url,
+            cancelled,
+        );
+        tokio::pin!(review_future);
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                result = &mut review_future => break result.ok(),
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                    if cancelled.load(Ordering::SeqCst) {
+                        break None;
+                    }
+                }
+            }
+        };
         if let Some(dir) = temp_dir {
             dir.clear_files();
         }
@@ -2117,6 +2313,13 @@ mod tests {
             .await
             .expect("first image");
         let v1 = first.version_id.clone().expect("v1");
+        // The initial generation submits under the card id.
+        let first_submission = image_server.last_submission().await.expect("submission");
+        assert_eq!(
+            first_submission["id"].as_str(),
+            Some(card.id.as_str()),
+            "initial generation keeps the card id as its remote id"
+        );
 
         let region = Region {
             x: 0.2,
@@ -2138,6 +2341,16 @@ mod tests {
             .expect("edit");
         let v2 = second.version_id.clone().expect("v2");
         assert_ne!(v1, v2);
+        // A revision reuses the card but submits under a fresh
+        // remote job id, never the card id again.
+        let revision_submission = image_server.last_submission().await.expect("submission");
+        let revision_remote_id = revision_submission["id"].as_str().expect("remote id");
+        assert_ne!(
+            revision_remote_id,
+            card.id.as_str(),
+            "a revision gets a distinct remote job id"
+        );
+        assert!(!revision_remote_id.is_empty());
         // Previous version remains available and the edit request
         // did not approve the new one.
         assert!(harness.store.get_version(&v1).expect("v1").is_some());
@@ -2153,6 +2366,62 @@ mod tests {
             harness.count("delivery:card_moved:"),
             2,
             "one move per delivered image"
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn image_edit_capability_failure_settles_card_and_keeps_previous_version() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let image_server = MockMollyServer::start(MollyMode::ImageService).await;
+        let client = fast_client(&image_server.base_url(), 10);
+        let card = harness
+            .core
+            .begin_image_card(&harness.workspace_id, "Creating reference image")
+            .expect("card");
+        let first = harness
+            .core
+            .complete_reference_image(&card, "worn treasure chest", &client, &sink)
+            .await
+            .expect("first image");
+        let v1 = first.version_id.clone().expect("v1");
+
+        // The revision's capability probe cannot reach any service.
+        let dead_client = fast_client("http://127.0.0.1:1", 10);
+        let region = Region {
+            x: 0.1,
+            y: 0.1,
+            width: 0.2,
+            height: 0.2,
+        };
+        let outcome = harness
+            .core
+            .complete_image_edit(
+                &card,
+                &v1,
+                region,
+                "make the buckle brass",
+                &dead_client,
+                &sink,
+            )
+            .await;
+        assert!(outcome.is_err(), "the probe failure is reported");
+        // The published card settles as failed (not stuck creating),
+        // its earlier version is preserved, and one error landed.
+        let settled = harness
+            .store
+            .get_image_card(&card.id)
+            .expect("card")
+            .expect("row");
+        assert_eq!(settled.state, "failed");
+        assert_eq!(settled.version_id.as_deref(), Some(v1.as_str()));
+        assert!(harness.store.get_version(&v1).expect("v1").is_some());
+        assert_eq!(harness.count("delivery:error:"), 1);
+        assert_eq!(
+            harness.count("delivery:card_moved:"),
+            1,
+            "only the first image moved"
         );
         let _ = std::fs::remove_dir_all(&harness.root);
     }
@@ -2555,6 +2824,7 @@ mod tests {
             _cancelled: &AtomicBool,
             _progress: &ProgressCallback,
             _on_submission_unknown: &Arc<dyn Fn() + Send + Sync>,
+            _lease_check: &Arc<dyn Fn() -> bool + Send + Sync>,
         ) -> Result<Vec<u8>, String> {
             self.prompts.lock().expect("prompts").push((prompt, params));
             self.results
@@ -2600,6 +2870,29 @@ mod tests {
                 .expect("outcomes")
                 .pop_front()
                 .unwrap_or_else(|| Err("no scripted review left".to_string()))
+        }
+    }
+
+    /// A reviewer that never returns (until its future is dropped):
+    /// proves cancellation does not wait for the reviewer.
+    struct HangingReviewer {
+        entered: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Reviewer for HangingReviewer {
+        async fn review_candidate(
+            &self,
+            _workspace_id: &str,
+            _job_id: &str,
+            _brief: &Brief,
+            _views: &[(ReviewView, Vec<u8>)],
+            _approved_reference_data_url: Option<&str>,
+        ) -> Result<ReviewOutcome, String> {
+            self.entered.store(true, Ordering::SeqCst);
+            loop {
+                tokio::time::sleep(StdDuration::from_secs(3600)).await;
+            }
         }
     }
 
@@ -3456,6 +3749,200 @@ mod tests {
         );
         let job = engine.get(&finding_job).expect("job").expect("job row");
         assert_eq!(job.status.as_str(), "cancelled");
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn exact_candidate_wins_over_a_higher_scored_nonexact_one() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, _sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let brief = two_must_have_brief();
+        let engine = JobEngine::with_system_clock(harness.store.clone());
+        let backend = ScriptedBackend::new(vec![Ok(cube(1.0)), Ok(cube(1.1))]);
+        let reviewer = ScriptedReviewer {
+            outcomes: Arc::new(Mutex::new(
+                vec![
+                    // Attempt 1: both must-haves met but a visible
+                    // discrepancy, score 99 — not exact, and it
+                    // out-ranks attempt 2 by score alone.
+                    Ok(outcome(
+                        &brief,
+                        &[true, true],
+                        &["the lid paint is off"],
+                        99,
+                    )),
+                    // Attempt 2: exact (all met, no discrepancies)
+                    // despite the low score; the score never decides.
+                    Ok(outcome(&brief, &[true, true], &[], 10)),
+                ]
+                .into(),
+            )),
+            calls: Arc::new(Mutex::new(0)),
+            temp_seen: Arc::new(Mutex::new(Vec::new())),
+            store_root: harness.root.clone(),
+            flip_cancel: None,
+        };
+        let (sink, _events) = event_sink();
+        let prepared = prepared_literal(&harness.workspace_id, brief, false);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let executed = harness
+            .core
+            .execute_generation_reviewed(
+                &prepared,
+                &engine,
+                &backend,
+                &cancelled,
+                None,
+                &sink,
+                Some(Arc::new(reviewer)),
+                Some(Arc::new(FakeRenderer)),
+            )
+            .await
+            .expect("delivers the exact candidate");
+        assert_eq!(backend.submissions(), 2, "exact stops the loop");
+        let bundles = harness
+            .store
+            .list_assets_with_versions(&harness.workspace_id)
+            .expect("bundles");
+        assert_eq!(bundles[0].versions.len(), 2);
+        assert_eq!(
+            executed.version_id, bundles[0].versions[1].id,
+            "the exact attempt-2 candidate is delivered, not the higher-scored attempt 1"
+        );
+        assert!(
+            executed.message.contains("matches your brief"),
+            "message: {}",
+            executed.message
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_a_hanging_review_returns_promptly_and_cleans_up() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, _sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let brief = two_must_have_brief();
+        let engine = JobEngine::with_system_clock(harness.store.clone());
+        let backend = ScriptedBackend::new(vec![Ok(cube(1.0))]);
+        let entered = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (sink, events) = event_sink();
+        let prepared = prepared_literal(&harness.workspace_id, brief, false);
+        let mut exec_task = {
+            let core = harness.core.clone();
+            let sink = sink.clone();
+            let engine = engine.clone();
+            let prepared = prepared.clone();
+            let entered = entered.clone();
+            let cancelled = cancelled.clone();
+            let backend = backend.clone();
+            tokio::spawn(async move {
+                core.execute_generation_reviewed(
+                    &prepared,
+                    &engine,
+                    &backend,
+                    &cancelled,
+                    None,
+                    &sink,
+                    Some(Arc::new(HangingReviewer { entered }) as Arc<dyn Reviewer>),
+                    Some(Arc::new(FakeRenderer)),
+                )
+                .await
+            })
+        };
+        wait_until("reviewer entered", || entered.load(Ordering::SeqCst)).await;
+        cancelled.store(true, Ordering::SeqCst);
+        let outcome = tokio::time::timeout(StdDuration::from_secs(5), &mut exec_task)
+            .await
+            .expect("cancel returns without waiting for the reviewer")
+            .expect("exec task");
+        assert!(outcome.is_err(), "cancelled run must not succeed");
+        assert_eq!(
+            backend.submissions(),
+            1,
+            "no second submission after cancel"
+        );
+        let events = events.lock().expect("events");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.kind, DeliveryKind::Completed { .. })),
+            "a cancelled job never appears as a success"
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.kind, DeliveryKind::Error { .. })));
+        let job_id = events
+            .iter()
+            .find_map(|e| e.job_id.clone())
+            .expect("job id");
+        assert!(
+            !harness
+                .root
+                .join("tmp")
+                .join("review")
+                .join(&job_id)
+                .exists(),
+            "no review images remain after cancel"
+        );
+        let job = engine.get(&job_id).expect("job").expect("job row");
+        assert_eq!(job.status.as_str(), "cancelled");
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn persist_failure_without_a_reviewer_fails_the_job_and_leaves_no_asset() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, _sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let brief = two_must_have_brief();
+        let engine = JobEngine::with_system_clock(harness.store.clone());
+        let backend = ScriptedBackend::new(vec![Ok(cube(1.0))]);
+        // Break blob storage: the assets path becomes a plain file,
+        // so storing the candidate blob fails after the asset row
+        // was created.
+        let assets_path = harness.root.join("assets");
+        let _ = std::fs::remove_dir_all(&assets_path);
+        let _ = std::fs::remove_file(&assets_path);
+        std::fs::write(&assets_path, b"not a directory").expect("block assets dir");
+        let (sink, events) = event_sink();
+        let prepared = prepared_literal(&harness.workspace_id, brief, false);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let outcome = harness
+            .core
+            .execute_generation_reviewed(
+                &prepared, &engine, &backend, &cancelled, None, &sink, None, None,
+            )
+            .await;
+        let message = outcome.expect_err("a persistence failure must fail the run");
+        assert!(!message.trim().is_empty(), "the original error is reported");
+        let events = events.lock().expect("events");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                DeliveryKind::Error { message: m } if *m == message
+            )),
+            "the terminal event carries the original error"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.kind, DeliveryKind::Completed { .. })),
+            "a persistence failure never appears as a success"
+        );
+        let job_id = events
+            .iter()
+            .find_map(|e| e.job_id.clone())
+            .expect("job id");
+        let job = engine.get(&job_id).expect("job").expect("job row");
+        assert_eq!(job.status.as_str(), "failed");
+        let bundles = harness
+            .store
+            .list_assets_with_versions(&harness.workspace_id)
+            .expect("bundles");
+        assert!(
+            bundles.is_empty(),
+            "the asset row written before the failure is reconciled"
+        );
         let _ = std::fs::remove_dir_all(&harness.root);
     }
 

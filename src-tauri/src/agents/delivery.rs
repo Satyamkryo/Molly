@@ -195,6 +195,24 @@ struct ConversationState {
     last_transition_ms: i64,
 }
 
+impl ConversationState {
+    /// True when a start event (JobStarted/CardStarted) for this
+    /// event's job/card is still in the held queue, unpublished.
+    fn has_held_start_for(&self, event: &DeliveryEvent) -> bool {
+        self.held
+            .iter()
+            .any(|held| match (&held.kind, &event.kind) {
+                (DeliveryKind::JobStarted { .. }, _) => {
+                    held.job_id.is_some() && held.job_id == event.job_id
+                }
+                (DeliveryKind::CardStarted { .. }, _) => {
+                    held.card_id.is_some() && held.card_id == event.card_id
+                }
+                _ => false,
+            })
+    }
+}
+
 /// The pure delivery state machine. `std::sync::Mutex` around it in
 /// the app; tests drive it directly. No clock is read except the
 /// injected one, and only to stamp transitions.
@@ -298,9 +316,14 @@ impl DeliveryQueue {
                         vec![DeliveryAction::Hold]
                     }
                     DeliveryPhase::Streaming => {
-                        if event.kind.is_progress_like() {
+                        if event.kind.is_progress_like() && !state.has_held_start_for(&event) {
                             vec![DeliveryAction::UpdateInPlace(event)]
                         } else {
+                            // A progress event whose start is still
+                            // held (it arrived while awaiting the
+                            // first token and ReplyStarted does not
+                            // release the queue) queues behind that
+                            // start, preserving arrival order.
                             state.held.push_back(event);
                             vec![DeliveryAction::Hold]
                         }
@@ -442,6 +465,70 @@ mod tests {
         });
         assert_eq!(released.len(), 3);
         assert_eq!(q.phase("ws"), DeliveryPhase::Idle);
+    }
+
+    #[test]
+    fn progress_behind_a_held_start_queues_until_the_start_publishes() {
+        let mut q = queue();
+        q.apply(DeliveryInput::UserSent {
+            conversation_id: "ws".to_string(),
+        });
+        let started = DeliveryEvent::for_job(
+            "ws",
+            "job-3d",
+            DeliveryKind::JobStarted {
+                stage: "3D generation running in background".to_string(),
+            },
+        );
+        // Arrives while awaiting the first token: held.
+        assert_eq!(
+            q.apply(DeliveryInput::JobEvent(started.clone())),
+            vec![DeliveryAction::Hold]
+        );
+        // The reply starts streaming, but the held start has not
+        // published yet.
+        q.apply(DeliveryInput::ReplyStarted {
+            conversation_id: "ws".to_string(),
+        });
+        let progress = DeliveryEvent::for_job(
+            "ws",
+            "job-3d",
+            DeliveryKind::Progress {
+                stage: "Creating your model".to_string(),
+                percent: Some(40),
+            },
+        );
+        assert_eq!(
+            q.apply(DeliveryInput::JobEvent(progress.clone())),
+            vec![DeliveryAction::Hold],
+            "progress must queue behind its unpublished start"
+        );
+        // Progress for a different, already-visible job still
+        // updates in place.
+        let visible = DeliveryEvent::for_job(
+            "ws",
+            "job-other",
+            DeliveryKind::Progress {
+                stage: "Creating".to_string(),
+                percent: Some(10),
+            },
+        );
+        assert_eq!(
+            q.apply(DeliveryInput::JobEvent(visible.clone())),
+            vec![DeliveryAction::UpdateInPlace(visible)]
+        );
+        // Release preserves arrival order: start, then its progress.
+        let released = q.apply(DeliveryInput::ReplyEnded {
+            conversation_id: "ws".to_string(),
+            outcome: ReplyOutcome::Ended,
+        });
+        assert_eq!(
+            released,
+            vec![
+                DeliveryAction::DeliverNow(started),
+                DeliveryAction::DeliverNow(progress)
+            ]
+        );
     }
 
     #[test]

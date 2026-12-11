@@ -120,6 +120,49 @@ fn transform_normal(nmat: &[f32; 9], n: [f32; 3]) -> [f32; 3] {
     normalized(out)
 }
 
+/// Expands a triangle fan into a triangle list, pivoting on the
+/// first index: (0,1,2), (0,2,3), (0,3,4), … Degenerate triangles
+/// (repeated index) are skipped.
+fn expand_triangle_fan(indices: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(indices.len().saturating_sub(2) * 3);
+    if let Some((&first, rest)) = indices.split_first() {
+        for tri in rest.windows(2) {
+            if tri[0] == tri[1] || tri[0] == first || tri[1] == first {
+                continue;
+            }
+            out.extend_from_slice(&[first, tri[0], tri[1]]);
+        }
+    }
+    out
+}
+
+/// Per-vertex normals generated from triangle geometry: each
+/// vertex accumulates its faces' cross products (area-weighted),
+/// then normalizes. Degenerate faces contribute nothing, and a
+/// vertex in no face falls back to `normalized`'s default.
+fn face_normals(positions: &[[f32; 3]], triangles: &[u32]) -> Vec<[f32; 3]> {
+    let mut acc = vec![[0.0f32; 3]; positions.len()];
+    for tri in triangles.as_chunks::<3>().0 {
+        let a = positions[tri[0] as usize];
+        let b = positions[tri[1] as usize];
+        let c = positions[tri[2] as usize];
+        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let n = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        for &index in tri {
+            let slot = &mut acc[index as usize];
+            slot[0] += n[0];
+            slot[1] += n[1];
+            slot[2] += n[2];
+        }
+    }
+    acc.iter().map(|n| normalized(*n)).collect()
+}
+
 fn normalized(p: [f32; 3]) -> [f32; 3] {
     let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
     if len > f32::EPSILON && len.is_finite() {
@@ -236,13 +279,74 @@ fn node_world_matrix<'a>(node: &gltf::Node<'a>, parent: &[f32; 16]) -> [f32; 16]
     mat_mul(parent, &local)
 }
 
+/// Hard bounds for scene traversal: a valid large scene stays far
+/// below these, while a cyclic or exploding hierarchy is rejected
+/// instead of exhausting CPU/memory.
+const MAX_NODE_VISITS: usize = 10_000;
+const MAX_PLACEMENTS: usize = 100_000;
+
+/// Validates the node hierarchy reachable from the given roots is a
+/// forest: no cycles, no node with more than one parent, and visit
+/// count within bounds. Runs before any expansion.
+fn validate_scene_forest<'a>(roots: &[gltf::Node<'a>]) -> Result<(), String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        InStack,
+        Done,
+    }
+    let mut marks: std::collections::HashMap<usize, Mark> = std::collections::HashMap::new();
+    let mut parents: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut visits = 0usize;
+    // Iterative DFS with explicit stack (node, child index state).
+    fn visit<'a>(
+        node: gltf::Node<'a>,
+        marks: &mut std::collections::HashMap<usize, Mark>,
+        parents: &mut std::collections::HashMap<usize, usize>,
+        visits: &mut usize,
+    ) -> Result<(), String> {
+        let index = node.index();
+        match marks.get(&index) {
+            Some(Mark::InStack) => {
+                return Err("the model has a loop in its node hierarchy".to_string())
+            }
+            Some(Mark::Done) => return Ok(()),
+            None => {}
+        }
+        *visits += 1;
+        if *visits > MAX_NODE_VISITS {
+            return Err("the model has too many nodes".to_string());
+        }
+        marks.insert(index, Mark::InStack);
+        for child in node.children() {
+            let child_index = child.index();
+            if marks.get(&child_index) == Some(&Mark::InStack) {
+                return Err("the model has a loop in its node hierarchy".to_string());
+            }
+            if let Some(&existing_parent) = parents.get(&child_index) {
+                if existing_parent != index {
+                    return Err("the model has a node in more than one place".to_string());
+                }
+            } else {
+                parents.insert(child_index, index);
+            }
+            visit(child, marks, parents, visits)?;
+        }
+        marks.insert(index, Mark::Done);
+        Ok(())
+    }
+    for root in roots {
+        visit(root.clone(), &mut marks, &mut parents, &mut visits)?;
+    }
+    Ok(())
+}
+
 fn collect_placements<'a>(
     node: gltf::Node<'a>,
     parent: &[f32; 16],
     out: &mut Vec<(gltf::Mesh<'a>, [f32; 16])>,
     depth: usize,
 ) {
-    if depth > 64 {
+    if depth > 64 || out.len() >= MAX_PLACEMENTS {
         return;
     }
     let world = node_world_matrix(&node, parent);
@@ -254,11 +358,39 @@ fn collect_placements<'a>(
     }
 }
 
+fn texture_pixels_within_limit(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_TEXTURE_PIXELS
+}
+
 fn decode_image_bytes(bytes: &[u8]) -> Option<DecodedTexture> {
-    let decoded = image::load_from_memory(bytes).ok()?;
+    use std::io::Cursor;
+
+    // Read the dimensions from the header first and refuse
+    // oversized images before any pixel data is allocated or
+    // converted.
+    let dims_reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (width, height) = dims_reader.into_dimensions().ok()?;
+    if !texture_pixels_within_limit(width, height) {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
+    limits.max_alloc = Some(
+        u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(8)
+            .saturating_add(16 * 1024 * 1024),
+    );
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
     let rgba = decoded.to_rgba8();
-    let (width, height) = (rgba.width(), rgba.height());
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_TEXTURE_PIXELS {
+    if (rgba.width(), rgba.height()) != (width, height) {
         return None;
     }
     Some(DecodedTexture {
@@ -295,8 +427,15 @@ where
     F: Clone + for<'a> Fn(gltf::Buffer<'a>) -> Option<&'buf [u8]>,
 {
     let mut placements: Vec<(gltf::Mesh<'_>, [f32; 16])> = Vec::new();
-    if let Some(scene) = document.scenes().next() {
-        for node in scene.nodes() {
+    // The declared default scene wins; only documents without one
+    // fall back to the first scene.
+    if let Some(scene) = document
+        .default_scene()
+        .or_else(|| document.scenes().next())
+    {
+        let roots: Vec<gltf::Node<'_>> = scene.nodes().collect();
+        validate_scene_forest(&roots)?;
+        for node in roots {
             collect_placements(node, &IDENTITY, &mut placements, 0);
         }
     }
@@ -329,14 +468,6 @@ where
                 return Err("mesh has non-finite coordinates".to_string());
             }
             let base = positions.len() as u32;
-
-            let prim_normals: Vec<[f32; 3]> = match reader.read_normals() {
-                Some(iter) => iter.collect(),
-                None => prim_positions.iter().map(|p| normalized(*p)).collect(),
-            };
-            if prim_normals.len() != prim_positions.len() {
-                return Err("NORMAL accessor count does not match POSITION".to_string());
-            }
 
             let prim_uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
                 Some(iter) => iter.into_f32().collect(),
@@ -379,20 +510,23 @@ where
                     }
                     out
                 }
-                gltf::mesh::Mode::TriangleFan => {
-                    let mut out = Vec::with_capacity(prim_indices.len().saturating_sub(2) * 3);
-                    for tri in prim_indices.windows(3) {
-                        if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
-                            continue;
-                        }
-                        out.extend_from_slice(tri);
-                    }
-                    out
-                }
+                gltf::mesh::Mode::TriangleFan => expand_triangle_fan(&prim_indices),
                 _ => Vec::new(),
             };
             if triangles.is_empty() {
                 continue;
+            }
+
+            // Supplied normals pass through unchanged; without a
+            // NORMAL accessor, generate face-derived normals (the
+            // old normalized-position fallback pointed along the
+            // vertex position, which is wrong off-origin).
+            let prim_normals: Vec<[f32; 3]> = match reader.read_normals() {
+                Some(iter) => iter.collect(),
+                None => face_normals(&prim_positions, &triangles),
+            };
+            if prim_normals.len() != prim_positions.len() {
+                return Err("NORMAL accessor count does not match POSITION".to_string());
             }
 
             let material = primitive.material();
@@ -539,6 +673,165 @@ mod tests {
     fn missing_file_is_an_error_not_a_panic() {
         let path = std::env::temp_dir().join("molly-does-not-exist-12345.glb");
         assert!(load_glb_mesh(&path).is_err());
+    }
+
+    /// Writes a GLB from a JSON document value + binary chunk.
+    fn write_glb(doc: serde_json::Value, bin: Vec<u8>, tag: &str) -> std::path::PathBuf {
+        let json = serde_json::to_string(&doc).expect("serialize glb json");
+        let mut json_padded = json.into_bytes();
+        while !json_padded.len().is_multiple_of(4) {
+            json_padded.push(b' ');
+        }
+        let mut bin_padded = bin;
+        while !bin_padded.len().is_multiple_of(4) {
+            bin_padded.push(0);
+        }
+        let total_len = 12 + 8 + json_padded.len() + 8 + bin_padded.len();
+        let mut glb: Vec<u8> = Vec::new();
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_padded.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json_padded);
+        glb.extend_from_slice(&(bin_padded.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&bin_padded);
+        let path =
+            std::env::temp_dir().join(format!("molly-glbfix-{tag}-{}.glb", uuid::Uuid::new_v4()));
+        let mut file = File::create(&path).expect("create glb fixture");
+        file.write_all(&glb).expect("write glb fixture");
+        path
+    }
+
+    fn tiny_bin() -> Vec<u8> {
+        let mut bin: Vec<u8> = Vec::new();
+        for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for x in v {
+                bin.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        for v in [[0.0f32, 0.0, 1.0]; 3] {
+            for x in v {
+                bin.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        for i in [0u32, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        bin
+    }
+
+    fn tiny_doc(
+        nodes: serde_json::Value,
+        scenes: serde_json::Value,
+        scene: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": scene,
+            "scenes": scenes,
+            "nodes": nodes,
+            "meshes": [{"primitives": [{
+                "attributes": {"POSITION": 0, "NORMAL": 1},
+                "indices": 2,
+                "mode": 4,
+            }]}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                 "min": [0, 0, 0], "max": [1, 1, 0]},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 2, "componentType": 5125, "count": 3, "type": "SCALAR"},
+            ],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 72, "byteLength": 12},
+            ],
+            "buffers": [{"byteLength": 84}],
+        })
+    }
+
+    #[test]
+    fn triangle_fan_pivots_on_first_index() {
+        assert_eq!(
+            expand_triangle_fan(&[0, 1, 2, 3, 4]),
+            vec![0, 1, 2, 0, 2, 3, 0, 3, 4]
+        );
+        assert!(expand_triangle_fan(&[7]).is_empty());
+        assert!(expand_triangle_fan(&[7, 8]).is_empty());
+        // Degenerate fan triangles are dropped, later ones kept.
+        assert_eq!(expand_triangle_fan(&[0, 1, 1, 2]), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn branching_cycle_fixture_is_rejected() {
+        // Three nodes: 0 -> [1, 2], 1 -> [2], 2 -> [0]. Node 2 has
+        // two parents and the graph loops back to the root.
+        let doc = tiny_doc(
+            serde_json::json!([
+                {"mesh": 0, "children": [1, 2]},
+                {"children": [2]},
+                {"children": [0]},
+            ]),
+            serde_json::json!([{"nodes": [0]}]),
+            serde_json::json!(0),
+        );
+        let path = write_glb(doc, tiny_bin(), "cycle");
+        let result = load_glb_mesh(&path);
+        assert!(result.is_err(), "cyclic hierarchy must be rejected");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn default_scene_is_used_over_first_scene() {
+        // Scene 0 has no nodes; the declared default scene 1 holds
+        // the mesh translated by +10 in x.
+        let doc = tiny_doc(
+            serde_json::json!([
+                {},
+                {"mesh": 0, "translation": [10.0, 0.0, 0.0]},
+            ]),
+            serde_json::json!([{"nodes": [0]}, {"nodes": [1]}]),
+            serde_json::json!(1),
+        );
+        let path = write_glb(doc, tiny_bin(), "default-scene");
+        let mesh = load_glb_mesh(&path).expect("loads default scene");
+        assert_eq!(mesh.min, [10.0, 0.0, 0.0]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn face_normals_are_perpendicular_to_the_triangle() {
+        // Triangle in the z=5 plane, far off-origin: the old
+        // radial fallback would point along position (~+Z-ish but
+        // tilted); face normals must be exactly +Z here.
+        let positions = [[2.0, 3.0, 5.0], [5.0, 3.0, 5.0], [2.0, 7.0, 5.0]];
+        let normals = face_normals(&positions, &[0, 1, 2]);
+        for n in &normals {
+            assert!(
+                (n[2] - 1.0).abs() < 1e-6 && n[0].abs() < 1e-6 && n[1].abs() < 1e-6,
+                "normal {n:?}"
+            );
+        }
+        // Reversed winding flips the normal.
+        let flipped = face_normals(&positions, &[0, 2, 1]);
+        assert!((flipped[0][2] + 1.0).abs() < 1e-6, "{flipped:?}");
+    }
+
+    #[test]
+    fn texture_pixel_limit_is_checked_before_decode() {
+        assert!(texture_pixels_within_limit(1, 1));
+        assert!(texture_pixels_within_limit(8192, 8192));
+        assert!(!texture_pixels_within_limit(0, 10));
+        assert!(!texture_pixels_within_limit(100_000, 100_000));
+        assert!(!texture_pixels_within_limit(u32::MAX, u32::MAX));
+        // A tiny encoder-produced PNG still decodes through the
+        // header-first path.
+        let png = crate::testsupport::fixture_png_1x1();
+        let decoded = decode_image_bytes(&png).expect("tiny png decodes");
+        assert_eq!((decoded.width, decoded.height), (1, 1));
+        assert_eq!(decoded.rgba, vec![200, 30, 30, 255]);
     }
 
     #[test]

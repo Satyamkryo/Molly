@@ -264,15 +264,25 @@ fn look_at(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> [f32; 16] {
     ]
 }
 
-/// Fits a fixed camera for `spec` to the mesh bounds. The distance
-/// comes from the bounding sphere, so every view uses the same
-/// distance and framing is deterministic for a given mesh.
-fn fitted_mvp(mesh: &GlbMesh, spec: &ViewSpec, width: u32, height: u32) -> [f32; 16] {
-    let center = [
+/// Bounds centre of the mesh: uploaded positions are recentered by
+/// subtracting it, and camera fitting happens in that same local
+/// frame (target at the origin), so translating a mesh cannot
+/// change its rendered review images.
+fn mesh_center(mesh: &GlbMesh) -> [f32; 3] {
+    [
         (mesh.min[0] + mesh.max[0]) * 0.5,
         (mesh.min[1] + mesh.max[1]) * 0.5,
         (mesh.min[2] + mesh.max[2]) * 0.5,
-    ];
+    ]
+}
+
+/// Fits a fixed camera for `spec` to the mesh bounds. The distance
+/// comes from the bounding sphere, so every view uses the same
+/// distance and framing is deterministic for a given mesh. Fitting
+/// is done in the recentered local frame (see [`mesh_center`]):
+/// the eye sits at `view_dir * distance`, aimed at the origin.
+fn fitted_mvp(mesh: &GlbMesh, spec: &ViewSpec, width: u32, height: u32) -> [f32; 16] {
+    let center = [0.0f32; 3];
     let size = [
         mesh.max[0] - mesh.min[0],
         mesh.max[1] - mesh.min[1],
@@ -419,6 +429,25 @@ struct DrawGpu {
     base_color: [f32; 4],
 }
 
+/// A draw texture must fit the device's 2D texture limits before
+/// upload: an oversized GLB texture would otherwise fail inside
+/// `create_texture` (or worse). Textures within the limits pass
+/// through unchanged.
+fn check_texture_within_limits(
+    width: u32,
+    height: u32,
+    limits: &wgpu::Limits,
+) -> Result<(), RenderError> {
+    if width > limits.max_texture_dimension_2d || height > limits.max_texture_dimension_2d {
+        return Err(RenderError::Other(format!(
+            "that model has a picture texture of {width}x{height}, too large to show here \
+             (limit {}x{})",
+            limits.max_texture_dimension_2d, limits.max_texture_dimension_2d
+        )));
+    }
+    Ok(())
+}
+
 async fn render_specs(
     mesh: &GlbMesh,
     width: u32,
@@ -468,10 +497,14 @@ async fn render_specs(
 
     // One interleaved vertex buffer for the whole mesh:
     // position(3) + normal(3) + uv(2) + colour(4) = 12 floats.
+    // Positions are recentered into the local frame the camera
+    // fitting uses (see `mesh_center`).
+    let center = mesh_center(mesh);
     let vertex_count = mesh.positions.len();
     let mut interleaved: Vec<f32> = Vec::with_capacity(vertex_count * 12);
     for i in 0..vertex_count {
-        interleaved.extend_from_slice(&mesh.positions[i]);
+        let p = mesh.positions[i];
+        interleaved.extend_from_slice(&[p[0] - center[0], p[1] - center[1], p[2] - center[2]]);
         interleaved.extend_from_slice(&mesh.normals[i]);
         interleaved.extend_from_slice(&mesh.uvs[i]);
         interleaved.extend_from_slice(&mesh.colors[i]);
@@ -671,9 +704,11 @@ async fn render_specs(
     // (MVP + material colour) is per-draw per-view.
     let mut draw_gpus: Vec<DrawGpu> = Vec::with_capacity(draws.len());
     let mut owned_textures: Vec<wgpu::Texture> = Vec::new();
+    let limits = device.limits();
     for draw in &draws {
         let view = match &draw.texture {
             Some(tex) => {
+                check_texture_within_limits(tex.width, tex.height, &limits)?;
                 let texture = make_texture("molly-draw-texture", tex.width, tex.height, &tex.rgba);
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
                 owned_textures.push(texture);
@@ -883,6 +918,47 @@ mod tests {
     use super::*;
     use crate::render::glb::{load_glb_mesh_from_reader, DecodedTexture};
     use std::io::Cursor as StdCursor;
+
+    #[test]
+    fn texture_limits_reject_oversized_dimensions_only() {
+        let limits = wgpu::Limits::default();
+        let max = limits.max_texture_dimension_2d;
+        assert!(check_texture_within_limits(1, 1, &limits).is_ok());
+        assert!(check_texture_within_limits(max, max, &limits).is_ok());
+        assert!(check_texture_within_limits(max + 1, 1, &limits).is_err());
+        assert!(check_texture_within_limits(1, max + 1, &limits).is_err());
+        assert!(check_texture_within_limits(max + 1, max + 1, &limits).is_err());
+    }
+
+    #[test]
+    fn fitted_camera_is_translation_invariant() {
+        let spec = ViewSpec {
+            eye_dir: [0.3, 0.5, 1.0],
+            up: [0.0, 1.0, 0.0],
+        };
+        let moved = GlbMesh::simple(
+            vec![
+                [99.0, 199.0, -50.0],
+                [101.0, 199.0, -50.0],
+                [100.0, 201.0, -50.0],
+            ],
+            vec![[0.0, 0.0, 1.0]; 3],
+            vec![0, 1, 2],
+        );
+        let origin = GlbMesh::simple(
+            vec![[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![[0.0, 0.0, 1.0]; 3],
+            vec![0, 1, 2],
+        );
+        let a = fitted_mvp(&moved, &spec, 64, 64);
+        let b = fitted_mvp(&origin, &spec, 64, 64);
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert!(
+                (x - y).abs() < 1e-5,
+                "mvp differs after translation: {a:?} vs {b:?}"
+            );
+        }
+    }
 
     fn test_mesh() -> GlbMesh {
         // One large triangle facing +Z, well inside the fitted camera.

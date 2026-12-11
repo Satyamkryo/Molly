@@ -79,7 +79,10 @@ pub type ProgressCallback = Arc<dyn Fn(GenerationProgress) + Send + Sync>;
 /// GLB bytes. Implementations poll their service, honour
 /// `cancelled`, report real progress through `progress`, and invoke
 /// `on_submission_unknown` the moment a remote submission's outcome
-/// becomes unknown.
+/// becomes unknown. `lease_check` renews/validates the caller's job
+/// lease while polling and returns false once the worker no longer
+/// owns the job: polling providers stop (and cancel remotely) then,
+/// instead of waiting for a result nobody can commit.
 #[async_trait]
 pub trait GenerationProvider: Send + Sync {
     async fn generate_glb(
@@ -88,6 +91,7 @@ pub trait GenerationProvider: Send + Sync {
         cancelled: &AtomicBool,
         progress: &ProgressCallback,
         on_submission_unknown: &Arc<dyn Fn() + Send + Sync>,
+        lease_check: &Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> std::result::Result<Vec<u8>, GenerationError>;
 }
 
@@ -106,6 +110,7 @@ impl GenerationProvider for StubGenerationProvider {
         _cancelled: &AtomicBool,
         _progress: &ProgressCallback,
         _on_submission_unknown: &Arc<dyn Fn() + Send + Sync>,
+        _lease_check: &Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> std::result::Result<Vec<u8>, GenerationError> {
         let prompt = request.prompt.as_deref().unwrap_or_default();
         Ok(build_cube_glb(scale_for_prompt(prompt)))
@@ -269,6 +274,21 @@ pub fn build_cube_glb(scale: f32) -> Vec<u8> {
 }
 
 /// The `generate` built-in tool.
+/// Extra generation parameters with the already-extracted request
+/// fields removed: `prompt`, `imageBase64` and
+/// `referenceImageBase64` travel as the request's own fields, never
+/// duplicated inside the service params object. Unrelated settings
+/// are preserved untouched.
+pub fn generation_extra_params(params: &serde_json::Value) -> serde_json::Value {
+    let mut extra = params.clone();
+    if let Some(object) = extra.as_object_mut() {
+        for key in ["prompt", "imageBase64", "referenceImageBase64"] {
+            object.remove(key);
+        }
+    }
+    extra
+}
+
 pub struct GenerateTool {
     provider: Arc<dyn GenerationProvider>,
     /// When set, an unknown remote submission is recorded on the
@@ -338,24 +358,71 @@ impl Tool for GenerateTool {
             prompt,
             image_base64,
             external_job_id: ctx.job_id.clone(),
-            params: input.params.clone(),
+            params: generation_extra_params(&input.params),
         };
         let engine = self.engine.clone();
         let job_id = ctx.job_id.clone();
         let lease_token = ctx.lease_token.clone();
+        let lease_engine = engine.clone();
+        let lease_job_id = job_id.clone();
+        let lease_token_for_check = lease_token.clone();
+        let clear_engine = engine.clone();
+        let clear_job_id = job_id.clone();
+        let clear_lease_token = lease_token.clone();
+        // Persist the remote id + submission-in-progress marker
+        // BEFORE the POST: a crash after sending but before any
+        // reply must recover as NeedsRecovery, never blindly
+        // resubmit as Pending. If the marker write fails, do not
+        // send at all.
+        if let Some(engine) = &engine {
+            engine
+                .mark_submission_unknown(&job_id, &lease_token, Some(&job_id))
+                .map_err(|e| {
+                    ToolError::Message(format!(
+                        "Molly couldn't record the service request before sending it: {e}"
+                    ))
+                })?;
+        }
+        let unknown_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let unknown_fired_in_hook = unknown_fired.clone();
         let on_unknown: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            unknown_fired_in_hook.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(engine) = &engine {
                 let _ = engine.mark_submission_unknown(&job_id, &lease_token, Some(&job_id));
             }
         });
-        let bytes = self
+        let lease_check: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(move || match &lease_engine {
+                Some(engine) => engine.heartbeat(&lease_job_id, &lease_token_for_check, 1_800_000),
+                None => true,
+            });
+        let outcome = self
             .provider
-            .generate_glb(&request, &ctx.cancelled, &ctx.progress, &on_unknown)
-            .await
-            .map_err(|error| match error {
-                GenerationError::Cancelled => ToolError::Cancelled,
-                GenerationError::Message(msg) => ToolError::Message(msg),
-            })?;
+            .generate_glb(
+                &request,
+                &ctx.cancelled,
+                &ctx.progress,
+                &on_unknown,
+                &lease_check,
+            )
+            .await;
+        let bytes = match outcome {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                // A known outcome (no unknown hook fired): clear the
+                // pre-submission marker so recovery may requeue.
+                // An unknown outcome keeps the marker (NeedsRecovery).
+                if !unknown_fired.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Some(engine) = &clear_engine {
+                        let _ = engine.clear_submission_unknown(&clear_job_id, &clear_lease_token);
+                    }
+                }
+                return Err(match error {
+                    GenerationError::Cancelled => ToolError::Cancelled,
+                    GenerationError::Message(msg) => ToolError::Message(msg),
+                });
+            }
+        };
         if ctx.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
@@ -387,13 +454,14 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let progress: ProgressCallback = Arc::new(|_| {});
         let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let lease: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
         let request = GenerationRequest::text("a little house", "job-1");
         let a = provider
-            .generate_glb(&request, &cancelled, &progress, &hook)
+            .generate_glb(&request, &cancelled, &progress, &hook, &lease)
             .await
             .expect("gen a");
         let b = provider
-            .generate_glb(&request, &cancelled, &progress, &hook)
+            .generate_glb(&request, &cancelled, &progress, &hook, &lease)
             .await
             .expect("gen b");
         assert_eq!(a, b);

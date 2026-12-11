@@ -13,14 +13,19 @@ Spec section 3). You need: (1) a process in the notebook speaking
 Molly service protocol v1, and (2) a public HTTPS address that
 reaches it (a tunnel you control), saved in Molly.
 
-1. In a notebook cell, put your model code and the protocol
+1. In a notebook cell, set `MOLLY_SERVICE_TOKEN` to a secret token
+   in the session **before** launching the server, and save the same
+   value as the profile API key in Molly. The token is read at
+   startup: if you started the server first, restart it with the
+   token configured (stop the background process, set the variable,
+   relaunch) before opening the tunnel — a tokenless server would
+   accept anyone who finds the URL.
+2. In a notebook cell, put your model code and the protocol
    routes (see [`../README.md`](../README.md)). The standard-
    library skeleton in [`../reference_server.py`](../reference_server.py)
    can run as-is once you implement `generate_glb()`; run it in a
-   background cell (for example `!python deploy/reference_server.py &`
+   background cell (for example `!MOLLY_SERVICE_TOKEN=… python deploy/reference_server.py &`
    after fetching your copy of the file into the session).
-2. Set `MOLLY_SERVICE_TOKEN` to a secret token in the session and
-   save the same value as the profile API key in Molly.
 3. Expose the port with a tunnel you trust (for example a
    cloudflared quick/ named tunnel or an equivalent you control).
    The tunnel's HTTPS URL is your service address. Notebook page

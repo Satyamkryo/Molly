@@ -84,6 +84,12 @@ pub struct OutputFilter {
     shingles: std::collections::HashSet<String>,
     buffer: String,
     holdback: usize,
+    /// Trailing words already emitted, so an 8-word instruction run
+    /// split across chunks (even character by character) is still
+    /// seen whole by the shingle check.
+    recent_words: Vec<String>,
+    /// Word currently being accumulated across chunk boundaries.
+    pending_word: String,
     /// Set once a long copied instruction run is found: the rest of
     /// this reply is dropped rather than leaked in pieces.
     poisoned: bool,
@@ -112,6 +118,8 @@ impl OutputFilter {
             shingles: instruction_shingles(),
             buffer: String::new(),
             holdback,
+            recent_words: Vec::new(),
+            pending_word: String::new(),
             poisoned: false,
         }
     }
@@ -126,6 +134,28 @@ impl OutputFilter {
         let mut split = self.buffer.len() - self.holdback;
         while split > 0 && !self.buffer.is_char_boundary(split) {
             split -= 1;
+        }
+        // A blocked term straddling the split point must be kept
+        // whole in the buffer: emitting its first half now and the
+        // rest on the next chunk would recombine into the term in
+        // the shown text. Pull the split back to the term's start.
+        {
+            let lower = self.buffer.to_ascii_lowercase();
+            let mut adjusted = split;
+            for term in &self.blocked {
+                let mut from = 0usize;
+                while let Some(rel) = lower[from..].find(term.as_str()) {
+                    let pos = from + rel;
+                    if pos < adjusted && pos + term.len() > adjusted {
+                        adjusted = pos;
+                    }
+                    from = pos + term.len();
+                }
+            }
+            split = adjusted;
+            while split > 0 && !self.buffer.is_char_boundary(split) {
+                split -= 1;
+            }
         }
         // An address whose token continues past the split point is
         // held whole: emitting its first half would leak it in pieces.
@@ -145,42 +175,63 @@ impl OutputFilter {
     /// Flushes the held tail at the end of a reply.
     pub fn flush(&mut self) -> String {
         let taken = std::mem::take(&mut self.buffer);
-        self.sanitize(&taken)
+        self.sanitize_inner(&taken, true)
     }
 
     fn sanitize(&mut self, text: &str) -> String {
-        if text.is_empty() || self.poisoned {
-            // Once tripped, the remainder of the reply is dropped.
-            if self.poisoned {
-                return String::new();
+        self.sanitize_inner(text, false)
+    }
+
+    /// Commits the pending word into the rolling window. Returns
+    /// true when that word completes a copied-instruction shingle.
+    fn commit_pending_word(&mut self) -> bool {
+        if self.pending_word.is_empty() {
+            return false;
+        }
+        self.recent_words
+            .push(std::mem::take(&mut self.pending_word));
+        if self.recent_words.len() >= 8 {
+            let window = &self.recent_words[self.recent_words.len() - 8..];
+            if self.shingles.contains(&window.join(" ")) {
+                self.poisoned = true;
+                return true;
             }
+        }
+        while self.recent_words.len() > 7 {
+            self.recent_words.remove(0);
+        }
+        false
+    }
+
+    fn sanitize_inner(&mut self, text: &str, final_chunk: bool) -> String {
+        if self.poisoned {
+            // Once tripped, the remainder of the reply is dropped.
+            return String::new();
+        }
+        if text.is_empty() && !final_chunk {
             return String::new();
         }
         // Long copied run from the instructions: replace wholesale.
-        let words: Vec<String> = text
-            .to_lowercase()
-            .split(|c: char| !c.is_alphanumeric() && c != '\'')
-            .filter(|w| !w.is_empty())
-            .map(str::to_string)
-            .collect();
-        if words.len() >= 8 {
-            for window in words.windows(8) {
-                if self.shingles.contains(&window.join(" ")) {
-                    self.poisoned = true;
-                    return SAFE_SENTENCE.to_string();
-                }
+        // Words accumulate across chunks (a partial word at a chunk
+        // edge stays pending), so a run drip-fed character by
+        // character still completes an 8-word shingle here.
+        for ch in text.to_lowercase().chars() {
+            if ch.is_alphanumeric() || ch == '\'' {
+                self.pending_word.push(ch);
+            } else if self.commit_pending_word() {
+                return SAFE_SENTENCE.to_string();
             }
         }
+        if final_chunk && self.commit_pending_word() {
+            return SAFE_SENTENCE.to_string();
+        }
         let lower = text.to_ascii_lowercase();
-        let mut out: Option<String> = None;
         let mut current = text.to_string();
         let mut current_lower = lower;
+        // Every occurrence goes, not just the first per term.
         for term in &self.blocked {
-            if let Some(pos) = current_lower.find(term.as_str()) {
+            while let Some(pos) = current_lower.find(term.as_str()) {
                 let replacement = "I can't share how I work";
-                if out.is_none() {
-                    out = Some(current.clone());
-                }
                 let patched = format!(
                     "{}{replacement}{}",
                     &current[..pos],
@@ -190,9 +241,9 @@ impl OutputFilter {
                 current_lower = current.to_ascii_lowercase();
             }
         }
-        // Address-like text never reaches the user either.
+        // Address-like text never reaches the user either (each one).
         for marker in ["http://", "https://"] {
-            if let Some(pos) = current_lower.find(marker) {
+            while let Some(pos) = current_lower.find(marker) {
                 let end = current[pos..]
                     .find(|c: char| c.is_whitespace())
                     .map(|i| pos + i)
@@ -205,7 +256,6 @@ impl OutputFilter {
                 current_lower = current.to_ascii_lowercase();
             }
         }
-        let _ = &out;
         current
     }
 }
@@ -272,6 +322,50 @@ mod tests {
         let copied = "You always call yourself Molly. Asked who or what you are, say you are Molly, the user's 3D assistant.";
         let shown = filter_text(copied, &[]);
         assert_eq!(shown, SAFE_SENTENCE, "shown: {shown}");
+    }
+
+    #[test]
+    fn filter_blocks_every_repeated_term_and_address() {
+        let shown = filter_text(
+            "main_chat and again main_chat, see https://a.example/x and https://b.example/y too",
+            &[],
+        );
+        assert!(!shown.contains("main_chat"), "shown: {shown}");
+        assert!(!shown.contains("a.example"), "shown: {shown}");
+        assert!(!shown.contains("b.example"), "shown: {shown}");
+        assert!(!shown.contains("http"), "shown: {shown}");
+    }
+
+    #[test]
+    fn filter_blocks_instruction_run_dripped_character_by_character() {
+        let copied = "You always call yourself Molly. Asked who or what you are, say you are Molly, the user's 3D assistant.";
+        let mut filter = OutputFilter::new(&[]);
+        let mut shown = String::new();
+        for ch in copied.chars() {
+            shown.push_str(&filter.push(&ch.to_string()));
+        }
+        shown.push_str(&filter.flush());
+        assert!(
+            shown.contains(SAFE_SENTENCE),
+            "the rolling shingle check must trip: {shown}"
+        );
+        assert!(!shown.contains(copied), "full run leaked: {shown}");
+    }
+
+    #[test]
+    fn filter_holds_blocked_term_straddling_the_split_whole() {
+        // Filler + term + a 20-char tail puts the emission split
+        // inside the term (holdback is term.len() + 16 here).
+        let term = "vision-model-x";
+        let filler = "x".repeat(48);
+        let text = format!("{filler} powered by {term} and more text here");
+        let mut filter = OutputFilter::new(&[term.to_string()]);
+        let mut shown = filter.push(&text);
+        shown.push_str(&filter.flush());
+        assert!(
+            !shown.contains(term),
+            "term recombined in shown text: {shown}"
+        );
     }
 
     #[test]

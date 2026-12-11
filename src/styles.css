@@ -1,6 +1,7 @@
 /* Molly app styles. Colours, spacing and radii come only from the
    design tokens. Sections are set apart by spacing and tone; the
-   single allowed separator is the soft fade in the sidebar. */
+   single allowed separator is the hairline between the icon rail
+   and the chat list in the sidebar. */
 
 * {
   box-sizing: border-box;
@@ -132,6 +133,7 @@ button:disabled {
 
 .app-shell {
   display: flex;
+  align-items: stretch;
   height: 100vh;
   background: var(--podium);
   color: var(--ink);
@@ -140,6 +142,10 @@ button:disabled {
 .main-panel {
   flex: 1 1 0;
   min-width: 0;
+  min-height: 0;
+  /* Same explicit height as the podium card, so the two cards
+     always share top and bottom edges at any window size. */
+  height: calc(100vh - var(--space-2) * 2);
   margin: var(--space-2) var(--space-2) var(--space-2) 0;
   border-radius: 14px;
   background: var(--bg);
@@ -178,11 +184,11 @@ button:disabled {
   border-radius: var(--radius-md);
 }
 
-/* Sidebar: icon rail, soft fade, chat list */
+/* Sidebar: icon rail, separator line, chat list */
 
 .sidebar {
   flex: none;
-  width: 320px;
+  width: var(--sidebar-w, 320px);
   display: flex;
   min-height: 0;
 }
@@ -193,6 +199,39 @@ button:disabled {
 
 .sidebar-collapsed {
   width: 52px;
+}
+
+/* Podium full view: the chat-list panel collapses away too, so
+   only the icon rail (the page tabs) stays on the far left and
+   the podium takes the whole main screen. */
+.app-shell.podium-full .sidebar {
+  width: 52px;
+}
+.app-shell.podium-full .sidebar .chat-list-panel,
+.app-shell.podium-full .sidebar .rail-separator {
+  display: none;
+}
+
+/* Drag handles between panels: an invisible sash over the seam.
+   No separator is ever drawn; the col-resize cursor on hover and
+   during the drag is the only feedback. */
+.panel-resize-handle {
+  flex: none;
+  width: 8px;
+  margin: 0 -4px;
+  position: relative;
+  z-index: 30;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+.app-shell.podium-full .panel-resize-handle {
+  display: none;
+}
+body.panel-resizing,
+body.panel-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
 }
 
 .rail {
@@ -230,16 +269,12 @@ button:disabled {
   flex: 1;
 }
 
-.rail-fade {
-  width: var(--fade-size);
+/* The one allowed separator in the app: a 1px line between the
+   icon rail and the chat list. No fade, and no line anywhere else. */
+.rail-separator {
+  width: 1px;
   flex: none;
-  margin: 0 -8px;
-  background: linear-gradient(
-    to right,
-    transparent,
-    var(--surface-raised) 50%,
-    transparent
-  );
+  background: var(--line);
 }
 
 .chat-list-panel {
@@ -431,6 +466,12 @@ button:disabled {
   justify-content: center;
   gap: 20px;
   padding: 0 var(--space-6) 140px;
+}
+
+/* No model connected: the connect card is the whole surface,
+   centred without the composer clearance above. */
+.opening-center-connect {
+  padding-bottom: 0;
 }
 
 .opening-icon {
@@ -630,7 +671,11 @@ button:disabled {
   color: var(--ink-muted);
 }
 .composer-area:focus-visible {
-  outline: none;
+  /* Same shared token indicator as the global :focus-visible rule;
+     the suppressing outline:none above must not win for keyboard
+     focus (the composer card's :focus-within ring also shows). */
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .composer-actions {
@@ -1221,6 +1266,11 @@ button:disabled {
   flex-direction: column;
   gap: 20px;
   min-height: 100%;
+  /* Centre the settings column in the panel at any window width
+     and any sidebar state (the 1000px card column plus this
+     screen's side padding), instead of hugging the left edge. */
+  width: min(calc(1000px + var(--space-7) * 2), 100%);
+  margin-inline: auto;
 }
 
 .settings-head {
@@ -1567,8 +1617,10 @@ button:disabled {
 /* Podium */
 
 .podium {
-  flex: 0 1 560px;
+  flex: 0 1 var(--podium-w, 560px);
   min-width: 320px;
+  min-height: 0;
+  height: calc(100vh - var(--space-2) * 2);
   margin: var(--space-2) var(--space-2) var(--space-2) 0;
   border-radius: 14px;
   overflow: hidden;
@@ -1671,13 +1723,6 @@ button:disabled {
 .podium-version-btn {
   padding: 0 14px 0 18px;
 }
-.podium-collapse-btn {
-  width: 44px;
-  justify-content: center;
-  padding: 0;
-  color: var(--ink-muted);
-}
-
 .version-picker {
   position: relative;
 }
@@ -1722,10 +1767,14 @@ button:disabled {
   font-weight: 400;
 }
 
+/* Empty state: the white surface fills the podium panel exactly
+   (flush on every side, clipped by the panel's radius), so the
+   podium card is the same height as the main chat card — just as
+   the viewer fills the panel when an asset exists. The message
+   centres on it; the topbar buttons float over it. */
 .podium-empty {
   position: absolute;
   inset: 0;
-  padding: 72px 20px 20px;
   display: flex;
   z-index: 2;
   pointer-events: none;
@@ -1733,7 +1782,6 @@ button:disabled {
 .podium-empty-card {
   flex: 1;
   background: var(--surface);
-  border-radius: var(--radius-lg);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1842,6 +1890,9 @@ button:disabled {
 }
 
 .modal-panel {
+  /* Centering via auto margins: centered when it fits, flush with
+     the overlay's top padding (and scroll-reachable) when tall. */
+  margin: auto;
   width: min(1120px, 100%);
   height: min(720px, calc(100vh - 48px));
   background: var(--surface);
@@ -2057,13 +2108,13 @@ button:disabled {
 
 @media (max-width: 1100px) {
   .sidebar {
-    width: 260px;
+    width: min(var(--sidebar-w, 320px), 260px);
   }
   .app-shell.podium-open .sidebar {
-    width: 232px;
+    width: min(var(--sidebar-w, 320px), 232px);
   }
   .podium {
-    flex-basis: 440px;
+    flex-basis: min(var(--podium-w, 560px), 440px);
   }
   .theme-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2084,7 +2135,10 @@ button:disabled {
     width: 52px;
   }
   .sidebar .chat-list-panel,
-  .sidebar .rail-fade {
+  .sidebar .rail-separator {
+    display: none;
+  }
+  .panel-resize-handle {
     display: none;
   }
   /* Share the small window: neither the chat nor the podium is
@@ -2094,7 +2148,7 @@ button:disabled {
   }
   .podium {
     min-width: 300px;
-    flex-basis: 340px;
+    flex-basis: min(var(--podium-w, 560px), 340px);
   }
   /* The preset row would wrap into the gizmo's corner; orbit and the
      gizmo itself remain, and full view keeps the presets. */

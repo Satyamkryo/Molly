@@ -387,6 +387,57 @@ pub async fn collect_reply(
     }
 }
 
+/// Like [`collect_reply`], but stops as soon as `cancelled` flips:
+/// the receiver is dropped and the provider task aborted, so a
+/// cancelled review never waits for a slow or hung provider. The
+/// error is the plain `"cancelled"` marker; callers that surface
+/// errors to the user check their own cancellation flag first.
+pub async fn collect_reply_cancellable(
+    provider: &Arc<dyn ChatStreamProvider>,
+    messages: &[ChatMessage],
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<String, String> {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    if cancelled.load(Ordering::SeqCst) {
+        return Err("cancelled".to_string());
+    }
+    let (tx, mut rx) = mpsc::channel::<String>(64);
+    let owned = messages.to_vec();
+    let provider = provider.clone();
+    let task = tokio::spawn(async move { provider.stream_reply(&owned, tx).await });
+    let mut text = String::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                if cancelled.load(Ordering::SeqCst) {
+                    task.abort();
+                    return Err("cancelled".to_string());
+                }
+            }
+            token = rx.recv() => {
+                match token {
+                    Some(token) => text.push_str(&token),
+                    None => break,
+                }
+            }
+        }
+    }
+    match task.await {
+        Ok(Ok(())) => Ok(text),
+        Ok(Err(error)) => Err(error),
+        Err(_) => {
+            if cancelled.load(Ordering::SeqCst) {
+                Err("cancelled".to_string())
+            } else {
+                Err("the reply stopped unexpectedly".to_string())
+            }
+        }
+    }
+}
+
 /// Runs one structured specialist call with exactly one repair
 /// attempt: if the first reply is malformed, the model is asked once
 /// to return only a valid JSON object, and a second malformed reply
@@ -417,9 +468,23 @@ where
 /// Deterministic fallback generation prompt built from the brief
 /// itself, used only when no chat model is available to act as
 /// Creator (the brief is already validated plain data at that point).
+///
+/// A brief at the validated size limits can serialize past the
+/// specialist-prompt length cap: that case keeps a bounded prefix
+/// of the real requirements (title/must-haves come first) instead
+/// of collapsing to the generic "a 3D model". The generic fallback
+/// now covers only screen failures truncation cannot fix (e.g.
+/// injected-instruction text in a brief field).
 pub fn prompt_from_brief(brief: &Brief) -> String {
-    let mut text = validate_specialist_prompt(&brief.prompt_text())
-        .unwrap_or_else(|_| "a 3D model".to_string());
+    let raw = brief.prompt_text();
+    let mut text = match validate_specialist_prompt(&raw) {
+        Ok(text) => text,
+        Err(_) if raw.len() > 4000 => {
+            let truncated: String = raw.chars().take(4000).collect();
+            validate_specialist_prompt(&truncated).unwrap_or_else(|_| "a 3D model".to_string())
+        }
+        Err(_) => "a 3D model".to_string(),
+    };
     if let Some(target) = brief.polygon_target {
         text.push_str(&format!(", around {target} triangles"));
     }
@@ -593,6 +658,48 @@ mod tests {
 
         let unknown = ServiceCapabilities::default();
         assert!(select_generation_path(&unknown, true).is_err());
+    }
+
+    #[test]
+    fn oversized_brief_prompt_preserves_requirements_bounded() {
+        // A brief at the validated size limits serializes past the
+        // 4000-char specialist cap: the fallback must keep the real
+        // requirements (bounded), not collapse to "a 3D model".
+        let brief = Brief {
+            title: "Keepsake chest".to_string(),
+            intended_use: "mobile game".to_string(),
+            must_haves: (0..20)
+                .map(|i| {
+                    format!(
+                        "requirement number {i} {}",
+                        "with descriptive padding ".repeat(6)
+                    )
+                })
+                .collect(),
+            preferences: (0..20)
+                .map(|i| {
+                    format!(
+                        "preference number {i} {}",
+                        "with descriptive padding ".repeat(6)
+                    )
+                })
+                .collect(),
+            style: "stylised".to_string(),
+            materials: vec!["wood".to_string()],
+            polygon_target: Some(5000),
+        }
+        .validated()
+        .expect("at-limit brief validates");
+        assert!(
+            brief.prompt_text().len() > 4000,
+            "test brief must exceed the cap"
+        );
+        let prompt = prompt_from_brief(&brief);
+        assert_ne!(prompt, "a 3D model, around 5000 triangles");
+        assert!(prompt.contains("Keepsake chest"), "prompt: {prompt}");
+        assert!(prompt.contains("requirement number 0"), "prompt: {prompt}");
+        assert!(prompt.contains("around 5000 triangles"), "prompt: {prompt}");
+        assert!(prompt.len() <= 4200, "bounded: {} chars", prompt.len());
     }
 
     #[tokio::test]

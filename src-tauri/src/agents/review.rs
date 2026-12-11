@@ -21,6 +21,7 @@
 //! asset's blob lives independently in the blob store.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -30,9 +31,9 @@ use serde::{Deserialize, Serialize};
 use super::brief::Brief;
 use super::chat_stream::{ChatMessage, ChatStreamProvider};
 use super::roles::{
-    collect_reply, extract_json_object, validate_specialist_prompt, DATA_FRAMING, STRUCTURED_MARKER,
+    collect_reply_cancellable, validate_specialist_prompt, DATA_FRAMING, STRUCTURED_MARKER,
 };
-use super::scheduler::{estimate_tokens, LlmScheduler, RolePriority, TokenScope};
+use super::scheduler::{estimate_tokens, LlmScheduler, RolePriority, Ticket, TokenScope};
 use crate::inspector::{inspect_glb_bytes, AssetTraits};
 use crate::render::offscreen::{render_views_for_version, ReviewView};
 use crate::store::{AssetVersion, Store};
@@ -178,8 +179,74 @@ impl ReviewOutcome {
 /// out-of-range score, or injected instruction text in a note all
 /// make the reply malformed (the caller repairs once, then treats
 /// the candidate as unreviewable).
+/// Removes one outer code fence (``` or ```json) when the whole
+/// reply is fenced; anything else is left untouched.
+fn strip_outer_fence(text: &str) -> &str {
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    // Skip an optional language tag on the opening fence line.
+    let content = match rest.find('\n') {
+        Some(nl) => &rest[nl + 1..],
+        None => return trimmed,
+    };
+    match content.trim().strip_suffix("```") {
+        Some(inner) => inner.trim(),
+        None => trimmed,
+    }
+}
+
+/// Exactly one complete JSON object: after an optional outer code
+/// fence, the reply must contain a single object and nothing but
+/// whitespace after it. Trailing prose or a second verdict object
+/// is rejected, so contradictory verdicts cannot hide behind the
+/// first parse.
+fn extract_single_review_object(text: &str) -> Result<serde_json::Value, String> {
+    let unwrapped = strip_outer_fence(text);
+    let Some(start) = unwrapped.find('{') else {
+        return Err("no JSON object in the reply".to_string());
+    };
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in unwrapped[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let end = start + offset + ch.len_utf8();
+                    let candidate = &unwrapped[start..end];
+                    let value: serde_json::Value = serde_json::from_str(candidate)
+                        .map_err(|_| "the JSON object did not parse".to_string())?;
+                    if !unwrapped[end..].trim().is_empty() {
+                        return Err(
+                            "the review reply had extra content after its verdict".to_string()
+                        );
+                    }
+                    return Ok(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("the JSON object was incomplete".to_string())
+}
+
 pub fn parse_review(text: &str, must_haves: &[String]) -> Result<ReviewOutcome, String> {
-    let value = extract_json_object(text)?;
+    let value = extract_single_review_object(text)?;
     let object = value
         .as_object()
         .ok_or_else(|| "the review reply was not an object".to_string())?;
@@ -227,7 +294,7 @@ pub fn parse_review(text: &str, must_haves: &[String]) -> Result<ReviewOutcome, 
             .get("note")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| "a checklist entry had no note".to_string())?;
-        let note = clean_review_text(note_raw, "a checklist note")?;
+        let note = clean_review_note(note_raw)?;
         checklist.push(ChecklistEntry {
             must_have: must_have.to_string(),
             status,
@@ -273,6 +340,17 @@ pub fn parse_review(text: &str, must_haves: &[String]) -> Result<ReviewOutcome, 
 /// discrepancies are kept out by the caller semantics: an empty
 /// string after trimming is still a discrepancy entry here only if
 /// the reviewer wrote one; notes may be empty.
+/// Checklist-note cleaning: a blank note is valid (it carries no
+/// instruction and must not invalidate an otherwise exact verdict),
+/// so it is accepted before the prompt screen — which rejects empty
+/// text outright. Non-blank notes get the same screen as before.
+fn clean_review_note(text: &str) -> Result<String, String> {
+    if text.trim().is_empty() {
+        return Ok(String::new());
+    }
+    clean_review_text(text, "a checklist note")
+}
+
 fn clean_review_text(text: &str, what: &str) -> Result<String, String> {
     let trimmed = text.trim();
     if trimmed.len() > 300 {
@@ -676,6 +754,11 @@ pub fn sweep_review_temp(store_root: &Path) -> Result<usize, String> {
 /// The Creator-review seam: production uses [`CreatorReviewer`]
 /// over the configured chat model; tests script verdicts (and
 /// malformed replies) behind the same trait.
+/// Error marker for a review abandoned because the job was
+/// cancelled. Internal only: the conversation loop checks its own
+/// cancellation flag and delivers the plain cancel wording itself.
+pub const REVIEW_CANCELLED: &str = "the review was cancelled";
+
 #[async_trait]
 pub trait Reviewer: Send + Sync {
     /// Reviews one candidate from its six views. `Err` means the
@@ -690,6 +773,33 @@ pub trait Reviewer: Send + Sync {
         views: &[(ReviewView, Vec<u8>)],
         approved_reference_data_url: Option<&str>,
     ) -> Result<ReviewOutcome, String>;
+
+    /// Cancellation-aware review: when `cancelled` flips (the app's
+    /// cancel command), stop promptly — admit no provider work,
+    /// release the scheduler ticket, and return
+    /// [`REVIEW_CANCELLED`] — whether the review was still queued
+    /// for the model or already running. The default simply runs
+    /// the plain review (the caller also races it against the same
+    /// flag, so a blocking reviewer is still abandoned promptly).
+    async fn review_candidate_cancellable(
+        &self,
+        workspace_id: &str,
+        job_id: &str,
+        brief: &Brief,
+        views: &[(ReviewView, Vec<u8>)],
+        approved_reference_data_url: Option<&str>,
+        cancelled: &AtomicBool,
+    ) -> Result<ReviewOutcome, String> {
+        let _ = cancelled;
+        self.review_candidate(
+            workspace_id,
+            job_id,
+            brief,
+            views,
+            approved_reference_data_url,
+        )
+        .await
+    }
 }
 
 /// Renders the six views of a stored version (the tool-facing
@@ -753,6 +863,22 @@ pub struct CreatorReviewer {
     pub store: Store,
 }
 
+/// Releases a scheduler ticket when the review future is dropped
+/// (the conversation loop abandons a review on cancel without
+/// waiting for it). Disarmed once the ticket finished normally.
+struct TicketRelease {
+    scheduler: Arc<LlmScheduler>,
+    ticket: Option<Ticket>,
+}
+
+impl Drop for TicketRelease {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take() {
+            self.scheduler.cancel_ticket(&ticket);
+        }
+    }
+}
+
 #[async_trait]
 impl Reviewer for CreatorReviewer {
     async fn review_candidate(
@@ -763,6 +889,30 @@ impl Reviewer for CreatorReviewer {
         views: &[(ReviewView, Vec<u8>)],
         approved_reference_data_url: Option<&str>,
     ) -> Result<ReviewOutcome, String> {
+        let never = AtomicBool::new(false);
+        self.review_candidate_cancellable(
+            workspace_id,
+            job_id,
+            brief,
+            views,
+            approved_reference_data_url,
+            &never,
+        )
+        .await
+    }
+
+    async fn review_candidate_cancellable(
+        &self,
+        workspace_id: &str,
+        job_id: &str,
+        brief: &Brief,
+        views: &[(ReviewView, Vec<u8>)],
+        approved_reference_data_url: Option<&str>,
+        cancelled: &AtomicBool,
+    ) -> Result<ReviewOutcome, String> {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(REVIEW_CANCELLED.to_string());
+        }
         let mut images: Vec<String> = Vec::with_capacity(views.len() + 1);
         let mut labels: Vec<String> = Vec::new();
         for (view, bytes) in views {
@@ -804,46 +954,101 @@ impl Reviewer for CreatorReviewer {
         let messages = vec![ChatMessage::system(&creator_review_instruction()), user];
 
         let image_count = views.len() as i64 + i64::from(approved_reference_data_url.is_some());
-        let estimated = estimate_tokens(&text) + REVIEW_IMAGE_TOKEN_ALLOWANCE * image_count;
+        // Prompt tokens cover every message sent (system + user),
+        // not just the user text.
+        let prompt_tokens = |msgs: &[ChatMessage]| -> i64 {
+            msgs.iter().map(|m| estimate_tokens(&m.content)).sum()
+        };
+        let estimated = prompt_tokens(&messages) + REVIEW_IMAGE_TOKEN_ALLOWANCE * image_count;
         let scope = TokenScope {
             conversation_id: Some(workspace_id.to_string()),
             job_id: Some(job_id.to_string()),
         };
-        let ticket =
-            self.scheduler
-                .enqueue(RolePriority::Creator, "creator-review", scope, estimated)?;
-        self.scheduler.wait_turn(&ticket).await;
+        let ticket = self.scheduler.enqueue(
+            RolePriority::Creator,
+            "creator-review",
+            scope.clone(),
+            estimated,
+        )?;
+        // If this future is dropped on cancel, the guard releases
+        // the ticket (queued or running) instead of leaking it.
+        let mut release = TicketRelease {
+            scheduler: self.scheduler.clone(),
+            ticket: Some(ticket.clone()),
+        };
+        if !self
+            .scheduler
+            .wait_turn_cancellable(&ticket, cancelled)
+            .await
+        {
+            return Err(REVIEW_CANCELLED.to_string());
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            self.scheduler.finish(&ticket, 0);
+            release.ticket = None;
+            return Err(REVIEW_CANCELLED.to_string());
+        }
 
         let must_haves = brief.must_haves.clone();
         let parse = |reply: &str| parse_review(reply, &must_haves);
-        let mut tokens_used = REVIEW_IMAGE_TOKEN_ALLOWANCE * image_count;
-        let first = collect_reply(&self.provider, &messages).await;
+        // The recorded total carries the initial request's prompt
+        // tokens and image allowance from the start.
+        let mut tokens_used = prompt_tokens(&messages) + REVIEW_IMAGE_TOKEN_ALLOWANCE * image_count;
+        let first = collect_reply_cancellable(&self.provider, &messages, cancelled).await;
         let outcome: Result<ReviewOutcome, String> = match first {
             Ok(first_text) => {
                 tokens_used += estimate_tokens(&first_text);
                 match parse(&first_text) {
                     Ok(review) => Ok(review),
                     Err(_) => {
-                        // One repair attempt, then unreviewable.
+                        // One repair attempt, then unreviewable —
+                        // admitted like any Creator request first:
+                        // its prompt tokens plus a fresh image
+                        // allowance must fit what is left of the
+                        // budget after everything already incurred.
                         let mut repair = messages.clone();
                         repair.push(ChatMessage::user(
                             "Your previous reply was not valid. Return only one JSON \
                              object, with no other text, matching the requested shape.",
                         ));
-                        match collect_reply(&self.provider, &repair).await {
-                            Ok(second_text) => {
-                                tokens_used += estimate_tokens(&second_text);
-                                parse(&second_text)
-                                    .map_err(|e| format!("the review could not be read: {e}"))
+                        let repair_estimate =
+                            prompt_tokens(&repair) + REVIEW_IMAGE_TOKEN_ALLOWANCE * image_count;
+                        if !self.scheduler.can_admit(
+                            &scope,
+                            repair_estimate,
+                            tokens_used,
+                            Some(ticket.seq),
+                        ) {
+                            Err("the review could not be read: the token budget \
+                                 does not cover a second look"
+                                .to_string())
+                        } else {
+                            tokens_used += repair_estimate;
+                            match collect_reply_cancellable(&self.provider, &repair, cancelled)
+                                .await
+                            {
+                                Ok(second_text) => {
+                                    tokens_used += estimate_tokens(&second_text);
+                                    parse(&second_text)
+                                        .map_err(|e| format!("the review could not be read: {e}"))
+                                }
+                                Err(e) => Err(e),
                             }
-                            Err(e) => Err(e),
                         }
                     }
                 }
             }
             Err(e) => Err(e),
         };
+        // A cancel during provider work surfaces as the one
+        // REVIEW_CANCELLED marker, whichever side noticed first.
+        let outcome = if cancelled.load(Ordering::SeqCst) {
+            Err(REVIEW_CANCELLED.to_string())
+        } else {
+            outcome
+        };
         self.scheduler.finish(&ticket, tokens_used);
+        release.ticket = None;
         if tokens_used > 0 {
             let _ = self.store.record_usage(
                 Some(workspace_id),
@@ -993,6 +1198,36 @@ mod tests {
             &must_haves
         )
         .is_err());
+    }
+
+    #[test]
+    fn review_reply_must_be_exactly_one_object() {
+        let must_haves = vec!["curved lid".to_string()];
+        let exact = review_json(&[("curved lid", "met")], &[], 90);
+        // Trailing prose and a second (contradictory) verdict are
+        // both rejected instead of being silently ignored.
+        assert!(parse_review(&format!("{exact} looks good"), &must_haves).is_err());
+        let second = review_json(&[("curved lid", "unmet")], &["wrong lid"], 10);
+        assert!(parse_review(&format!("{exact} {second}"), &must_haves).is_err());
+        // One outer code fence is fine.
+        let fenced = format!("```json\n{exact}\n```");
+        assert!(parse_review(&fenced, &must_haves)
+            .expect("fenced exact")
+            .is_exact());
+        // A fence followed by trailing content is not.
+        assert!(parse_review(&format!("{fenced} extra"), &must_haves).is_err());
+    }
+
+    #[test]
+    fn blank_checklist_notes_do_not_invalidate_an_exact_verdict() {
+        let must_haves = vec!["curved lid".to_string()];
+        let blank_note = r#"{"checklist":[{"mustHave":"curved lid","status":"met","note":""}],"discrepancies":[],"score":88}"#;
+        let review = parse_review(blank_note, &must_haves).expect("blank note parses");
+        assert!(review.is_exact());
+        assert_eq!(review.checklist[0].note, "");
+        // A blank discrepancy entry stays malformed (unchanged).
+        let blank_discrepancy = r#"{"checklist":[{"mustHave":"curved lid","status":"met","note":"ok"}],"discrepancies":[""],"score":88}"#;
+        assert!(parse_review(blank_discrepancy, &must_haves).is_err());
     }
 
     #[test]
@@ -1328,6 +1563,190 @@ mod tests {
             self.stream_reply(messages, tx).await?;
             Ok(Vec::new())
         }
+    }
+
+    /// A provider that never replies: cancellation must not wait.
+    struct HangingChat;
+
+    #[async_trait]
+    impl ChatStreamProvider for HangingChat {
+        async fn stream_reply(
+            &self,
+            _messages: &[ChatMessage],
+            _tx: mpsc::Sender<String>,
+        ) -> Result<(), String> {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn creator_reviewer_cancel_releases_its_ticket_while_queued_and_running() {
+        let root = std::env::temp_dir().join(format!("molly-review-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(root.clone()).expect("store");
+        let workspace = store.create_workspace("R").expect("workspace");
+        let brief = brief_with(&["curved lid"]);
+        let views: Vec<(ReviewView, Vec<u8>)> =
+            ReviewView::ALL.iter().map(|v| (*v, vec![9u8; 8])).collect();
+        let scheduler = Arc::new(LlmScheduler::with_default_budget());
+        let reviewer = CreatorReviewer {
+            provider: Arc::new(HangingChat),
+            scheduler: scheduler.clone(),
+            store: store.clone(),
+        };
+
+        // Queued: another request holds the model; cancelling the
+        // review removes its ticket from the queue.
+        let occupant = scheduler
+            .enqueue(
+                RolePriority::MainChat,
+                "occupant",
+                TokenScope {
+                    conversation_id: Some(workspace.id.clone()),
+                    job_id: None,
+                },
+                1,
+            )
+            .expect("occupant");
+        assert_eq!(scheduler.next_runnable().expect("picked").seq, occupant.seq);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let queued_review = {
+            let reviewer = CreatorReviewer {
+                provider: reviewer.provider.clone(),
+                scheduler: reviewer.scheduler.clone(),
+                store: reviewer.store.clone(),
+            };
+            let brief = brief.clone();
+            let views = views.clone();
+            let cancelled = cancelled.clone();
+            let workspace_id = workspace.id.clone();
+            tokio::spawn(async move {
+                reviewer
+                    .review_candidate_cancellable(
+                        &workspace_id,
+                        "job-queued",
+                        &brief,
+                        &views,
+                        None,
+                        &cancelled,
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            scheduler.queued_count(),
+            1,
+            "review waits behind the occupant"
+        );
+        cancelled.store(true, Ordering::SeqCst);
+        let queued_outcome = tokio::time::timeout(std::time::Duration::from_secs(5), queued_review)
+            .await
+            .expect("queued review returns promptly on cancel")
+            .expect("review task");
+        assert_eq!(queued_outcome, Err(REVIEW_CANCELLED.to_string()));
+        assert_eq!(
+            scheduler.queued_count(),
+            0,
+            "cancelled ticket leaves the queue"
+        );
+        scheduler.finish(&occupant, 1);
+        assert!(
+            scheduler.next_runnable().is_none(),
+            "cancelled review never runs"
+        );
+
+        // Running: the provider hangs mid-review; cancelling aborts
+        // the provider work and releases the running ticket.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let running_review = {
+            let reviewer = CreatorReviewer {
+                provider: reviewer.provider.clone(),
+                scheduler: reviewer.scheduler.clone(),
+                store: reviewer.store.clone(),
+            };
+            let brief = brief.clone();
+            let views = views.clone();
+            let cancelled = cancelled.clone();
+            let workspace_id = workspace.id.clone();
+            tokio::spawn(async move {
+                reviewer
+                    .review_candidate_cancellable(
+                        &workspace_id,
+                        "job-running",
+                        &brief,
+                        &views,
+                        None,
+                        &cancelled,
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(scheduler.is_running(), "review holds the model");
+        cancelled.store(true, Ordering::SeqCst);
+        let running_outcome =
+            tokio::time::timeout(std::time::Duration::from_secs(5), running_review)
+                .await
+                .expect("running review returns promptly on cancel")
+                .expect("review task");
+        assert_eq!(running_outcome, Err(REVIEW_CANCELLED.to_string()));
+        assert!(
+            !scheduler.is_running(),
+            "the scheduler ticket is released on cancel"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn creator_reviewer_repair_is_refused_when_budget_cannot_cover_it() {
+        let root = std::env::temp_dir().join(format!("molly-review-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(root.clone()).expect("store");
+        let workspace = store.create_workspace("R").expect("workspace");
+        let brief = brief_with(&["curved lid"]);
+        let views: Vec<(ReviewView, Vec<u8>)> =
+            ReviewView::ALL.iter().map(|v| (*v, vec![9u8; 8])).collect();
+        // Covers the initial review (prompt + image allowance)
+        // but not a second full request on top of it.
+        let scheduler = Arc::new(LlmScheduler::new(crate::agents::scheduler::TokenBudget {
+            per_conversation: Some(6_000),
+            per_job: None,
+        }));
+        let chat = ScriptedChat {
+            replies: Arc::new(StdMutex::new(
+                vec!["not json", "{}"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            )),
+            calls: Arc::new(StdMutex::new(0)),
+        };
+        let calls = chat.calls.clone();
+        let reviewer = CreatorReviewer {
+            provider: Arc::new(chat),
+            scheduler: scheduler.clone(),
+            store: store.clone(),
+        };
+        let cancelled = AtomicBool::new(false);
+        let outcome = reviewer
+            .review_candidate_cancellable(&workspace.id, "job-1", &brief, &views, None, &cancelled)
+            .await;
+        let error = outcome.expect_err("an unaffordable repair is unreviewable");
+        assert!(error.contains("could not be read"), "error: {error}");
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            1,
+            "the repair is never sent when the budget cannot cover it"
+        );
+        // The recorded total includes the initial prompt tokens on
+        // top of the 6 x 768 image allowance.
+        let recorded = scheduler.conversation_tokens(&workspace.id);
+        assert!(
+            recorded > REVIEW_IMAGE_TOKEN_ALLOWANCE * 6,
+            "prompt tokens are recorded too: {recorded}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

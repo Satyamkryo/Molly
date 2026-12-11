@@ -36,6 +36,23 @@ pub const PROTOCOL_VERSION: &str = "molly/v1";
 /// (Product Spec section 8). Reconnects are not new attempts.
 pub const MAX_RECONNECTS: u32 = 5;
 
+/// Lease watchdog for polling: called each poll round; renews the
+/// caller's job lease and returns false once this worker no longer
+/// owns the job. Polling stops (and the remote job is cancelled)
+/// then — a worker whose lease lapsed must not wait for a result it
+/// can no longer commit.
+pub type LeaseCheck<'a> = &'a (dyn Fn() -> bool + Send + Sync);
+
+fn lease_lost_message() -> String {
+    "Molly stopped waiting for that service because this device no \
+     longer owns the job. Nothing was saved over your earlier work."
+        .to_string()
+}
+
+fn lease_lost(check: Option<LeaseCheck<'_>>) -> bool {
+    matches!(check, Some(check) if !check())
+}
+
 /// What a generation service says it can do.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -52,6 +69,9 @@ pub struct ServiceCapabilities {
     /// True when the service reports real progress percentages.
     pub reports_progress: bool,
     pub max_images: Option<u32>,
+    /// Model ids the service advertises, when it lists any
+    /// (optional protocol extension; empty when it does not).
+    pub models: Vec<String>,
 }
 
 impl Default for ServiceCapabilities {
@@ -66,6 +86,7 @@ impl Default for ServiceCapabilities {
             supports_texturing: false,
             reports_progress: false,
             max_images: None,
+            models: Vec::new(),
         }
     }
 }
@@ -95,6 +116,22 @@ pub enum RemoteJobStatus {
 }
 
 impl RemoteJobStatus {
+    /// Strict parse: `None` for anything unrecognized (callers route
+    /// that through their bounded retry path instead of treating an
+    /// unreadable status as a healthy running job).
+    pub fn parse_strict(text: &str) -> Option<Self> {
+        match text.trim().to_lowercase().as_str() {
+            "queued" | "pending" => Some(RemoteJobStatus::Queued),
+            "running" => Some(RemoteJobStatus::Running),
+            "succeeded" | "success" | "completed" | "done" | "finished" => {
+                Some(RemoteJobStatus::Succeeded)
+            }
+            "failed" | "error" => Some(RemoteJobStatus::Failed),
+            "cancelled" | "canceled" => Some(RemoteJobStatus::Cancelled),
+            _ => None,
+        }
+    }
+
     pub fn parse(text: &str) -> Self {
         match text.trim().to_lowercase().as_str() {
             "queued" | "pending" => RemoteJobStatus::Queued,
@@ -214,6 +251,9 @@ pub fn route_for(
 pub struct MollyServiceClient {
     base_url: String,
     http: reqwest::Client,
+    /// Submission-only client that never follows redirects, so a
+    /// redirecting endpoint can never replay the buffered job body.
+    http_submit: reqwest::Client,
     api_key: Option<String>,
     poll_interval: Duration,
 }
@@ -233,11 +273,23 @@ impl fmt::Debug for MollyServiceClient {
 
 impl MollyServiceClient {
     pub fn new(base_url: &str, api_key: Option<String>) -> Result<Self, String> {
+        let base_url = base_url.trim().trim_end_matches('/').to_string();
+        let api_key = api_key.filter(|k| !k.trim().is_empty());
+        // A key only ever goes to HTTPS (or loopback HTTP).
+        if api_key.is_some() {
+            net::validate_credential_destination(&base_url)?;
+        }
         let http = net::build_client(Duration::from_secs(10), Duration::from_secs(120))?;
+        let http_submit = net::build_client_with_policy(
+            Duration::from_secs(10),
+            Duration::from_secs(120),
+            reqwest::redirect::Policy::none(),
+        )?;
         Ok(Self {
-            base_url: base_url.trim().trim_end_matches('/').to_string(),
+            base_url,
             http,
-            api_key: api_key.filter(|k| !k.trim().is_empty()),
+            http_submit,
+            api_key,
             poll_interval: Duration::from_millis(500),
         })
     }
@@ -296,7 +348,13 @@ impl MollyServiceClient {
             "images": request.images,
             "params": request.params,
         });
-        let sent = self.authed(self.http.post(&url).json(&body)).send().await;
+        // No-redirect client: a 3xx answer is a definite response
+        // from this endpoint (handled below), never a replay of the
+        // buffered body to another target.
+        let sent = self
+            .authed(self.http_submit.post(&url).json(&body))
+            .send()
+            .await;
         let response = match sent {
             Ok(response) => response,
             Err(_) => {
@@ -318,9 +376,17 @@ impl MollyServiceClient {
                         .to_string(),
                 )
             })?;
-            Ok(parse_remote_job(&value, &request.id))
+            parse_remote_job_strict(&value, &request.id).map_err(|_| {
+                ProtocolError::SubmissionUnknown(
+                    "That service answered in a way Molly couldn't read, so it \
+                     will check on the job by identity rather than sending \
+                     it again."
+                        .to_string(),
+                )
+            })
         } else if status.is_server_error() {
-            let _ = response.bytes().await;
+            // Status-determined: drop the response unread so the
+            // resolve-by-id lookup proceeds immediately.
             Err(ProtocolError::SubmissionUnknown(
                 "That service had trouble just now, so Molly couldn't confirm \
                  the job landed. It will check on the job by identity \
@@ -328,8 +394,6 @@ impl MollyServiceClient {
                     .to_string(),
             ))
         } else {
-            let detail = response.text().await.unwrap_or_default();
-            let _ = detail;
             Err(ProtocolError::Message(net::plain_status_error(status)))
         }
     }
@@ -349,13 +413,12 @@ impl MollyServiceClient {
         }
         if !response.status().is_success() {
             let status = response.status();
-            let _ = response.bytes().await;
             return Err(ProtocolError::Transport(net::plain_status_error(status)));
         }
         let value: Value = response.json().await.map_err(|_| {
             ProtocolError::Transport("That service's reply couldn't be read.".to_string())
         })?;
-        Ok(parse_remote_job(&value, id))
+        parse_remote_job_strict(&value, id)
     }
 
     /// `DELETE /molly/v1/jobs/{id}`. A 404 (already gone) is success.
@@ -398,7 +461,6 @@ impl MollyServiceClient {
             ))
         } else {
             let status = response.status();
-            let _ = response.bytes().await;
             Err(ProtocolError::Transport(net::plain_status_error(status)))
         }
     }
@@ -414,12 +476,16 @@ impl MollyServiceClient {
         cancelled: &AtomicBool,
         progress: &Arc<dyn Fn(GenerationProgress) + Send + Sync>,
         on_submission_unknown: Option<&(dyn Fn() + Send + Sync)>,
+        lease_check: Option<LeaseCheck<'_>>,
     ) -> Result<Vec<u8>, ProtocolError> {
         if cancelled.load(Ordering::SeqCst) {
             return Err(ProtocolError::Cancelled);
         }
         match self.submit_job(request).await {
-            Ok(_) => self.wait_for_result(&request.id, cancelled, progress).await,
+            Ok(_) => {
+                self.wait_for_result(&request.id, cancelled, progress, lease_check)
+                    .await
+            }
             Err(ProtocolError::SubmissionUnknown(_)) => {
                 if let Some(hook) = on_submission_unknown {
                     hook();
@@ -428,14 +494,39 @@ impl MollyServiceClient {
                     stage: "Checking the service received your model request…".to_string(),
                     percent: None,
                 });
-                match self.get_job(&request.id).await {
-                    Ok(_) => self.wait_for_result(&request.id, cancelled, progress).await,
-                    Err(_) => Err(ProtocolError::SubmissionUnknown(
-                        "Molly couldn't confirm that the service received this \
-                         model request, and it won't send it again in case it \
-                         did. Check the service, then try once more when ready."
-                            .to_string(),
-                    )),
+                // Bounded same-id lookup retries ([`MAX_RECONNECTS`]
+                // failures, like the poll loop): a transient first
+                // failure never settles the outcome, and the POST is
+                // never reissued — only GETs by the original id.
+                let mut attempts: u32 = 0;
+                loop {
+                    match self.get_job(&request.id).await {
+                        Ok(_) => {
+                            return self
+                                .wait_for_result(&request.id, cancelled, progress, lease_check)
+                                .await;
+                        }
+                        Err(_) => {
+                            if cancelled.load(Ordering::SeqCst) {
+                                // Cancelled while the outcome was being
+                                // resolved: one bounded DELETE (the
+                                // client's own timeouts bound it), then
+                                // the cancellation outcome.
+                                let _ = self.cancel_job(&request.id).await;
+                                return Err(ProtocolError::Cancelled);
+                            }
+                            attempts += 1;
+                            if attempts > MAX_RECONNECTS {
+                                return Err(ProtocolError::SubmissionUnknown(
+                                    "Molly couldn't confirm that the service received this \
+                                     model request, and it won't send it again in case it \
+                                     did. Check the service, then try once more when ready."
+                                        .to_string(),
+                                ));
+                            }
+                            tokio::time::sleep(self.poll_interval).await;
+                        }
+                    }
                 }
             }
             Err(other) => Err(other),
@@ -452,6 +543,7 @@ impl MollyServiceClient {
         id: &str,
         cancelled: &AtomicBool,
         progress: &Arc<dyn Fn(GenerationProgress) + Send + Sync>,
+        lease_check: Option<LeaseCheck<'_>>,
     ) -> Result<Vec<u8>, ProtocolError> {
         let mut consecutive_failures: u32 = 0;
         loop {
@@ -459,12 +551,18 @@ impl MollyServiceClient {
                 let _ = self.cancel_job(id).await;
                 return Err(ProtocolError::Cancelled);
             }
+            if lease_lost(lease_check) {
+                let _ = self.cancel_job(id).await;
+                return Err(ProtocolError::Message(lease_lost_message()));
+            }
             match self.get_job(id).await {
                 Ok(job) => {
                     consecutive_failures = 0;
                     match job.status {
                         RemoteJobStatus::Succeeded => {
-                            return self.fetch_result_reconnecting(id, cancelled).await;
+                            return self
+                                .fetch_result_reconnecting(id, cancelled, lease_check)
+                                .await;
                         }
                         RemoteJobStatus::Failed => {
                             let detail = job
@@ -519,14 +617,29 @@ impl MollyServiceClient {
         &self,
         id: &str,
         cancelled: &AtomicBool,
+        lease_check: Option<LeaseCheck<'_>>,
     ) -> Result<Vec<u8>, ProtocolError> {
         let mut failures: u32 = 0;
         loop {
             if cancelled.load(Ordering::SeqCst) {
                 return Err(ProtocolError::Cancelled);
             }
+            if lease_lost(lease_check) {
+                let _ = self.cancel_job(id).await;
+                return Err(ProtocolError::Message(lease_lost_message()));
+            }
             match self.fetch_result(id).await {
-                Ok(bytes) => return Ok(bytes),
+                Ok(bytes) => {
+                    // The flag may have flipped during the download:
+                    // a cancelled run never returns success bytes.
+                    if cancelled.load(Ordering::SeqCst) {
+                        return Err(ProtocolError::Cancelled);
+                    }
+                    if lease_lost(lease_check) {
+                        return Err(ProtocolError::Message(lease_lost_message()));
+                    }
+                    return Ok(bytes);
+                }
                 Err(ProtocolError::Transport(_)) | Err(ProtocolError::NotFound(_)) => {
                     failures += 1;
                     if failures > MAX_RECONNECTS {
@@ -545,6 +658,26 @@ fn reconnect_exhausted() -> String {
      safely could. Your prompt and earlier models are saved here — check \
      the service is running, then try again."
         .to_string()
+}
+
+/// Strict job-status parse: a missing, non-string, or unrecognized
+/// `status` is an error the caller routes through its bounded
+/// retry path — never a silent "running" that resets failure counts.
+pub fn parse_remote_job_strict(
+    value: &Value,
+    fallback_id: &str,
+) -> Result<RemoteJob, ProtocolError> {
+    let status_text = value.get("status").and_then(Value::as_str).ok_or_else(|| {
+        ProtocolError::Transport("That service's reply had no readable job status.".to_string())
+    })?;
+    let status = RemoteJobStatus::parse_strict(status_text).ok_or_else(|| {
+        ProtocolError::Transport(
+            "That service's reply had a job status Molly couldn't read.".to_string(),
+        )
+    })?;
+    let mut job = parse_remote_job(value, fallback_id);
+    job.status = status;
+    Ok(job)
 }
 
 /// Parses one job-status payload, tolerating the `id` it was asked
@@ -621,7 +754,7 @@ mod tests {
         let (progress, seen) = progress_sink();
         let cancelled = AtomicBool::new(false);
         let bytes = client
-            .submit_and_wait(&request("job-1"), &cancelled, &progress, None)
+            .submit_and_wait(&request("job-1"), &cancelled, &progress, None, None)
             .await
             .expect("result bytes");
         assert!(bytes.starts_with(b"glTF"), "expected GLB bytes");
@@ -652,6 +785,7 @@ mod tests {
                 &cancelled,
                 &progress,
                 Some(hook.as_ref()),
+                None,
             )
             .await
             .expect("resolved by id");
@@ -671,7 +805,7 @@ mod tests {
         let (progress, _seen) = progress_sink();
         let cancelled = AtomicBool::new(false);
         let error = client
-            .submit_and_wait(&request("job-3"), &cancelled, &progress, None)
+            .submit_and_wait(&request("job-3"), &cancelled, &progress, None, None)
             .await
             .expect_err("must exhaust reconnects");
         assert!(
@@ -698,7 +832,7 @@ mod tests {
             let c = MollyServiceClient::new(&task_client_base, None)
                 .expect("client")
                 .with_poll_interval(Duration::from_millis(10));
-            c.submit_and_wait(&req, &flag, &progress, None).await
+            c.submit_and_wait(&req, &flag, &progress, None, None).await
         });
         // Wait until the server has the job, then cancel locally.
         for _ in 0..100 {
@@ -718,6 +852,188 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancel_during_result_download_returns_cancelled_not_bytes() {
+        let server = MockMollyServer::start(MollyMode::SlowResult).await;
+        let client = MollyServiceClient::new(&server.base_url(), None)
+            .expect("client")
+            .with_poll_interval(Duration::from_millis(10));
+        let (progress, _seen) = progress_sink();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let req = request("job-slow-result");
+        let handle = tokio::spawn(async move {
+            client
+                .submit_and_wait(&req, &flag, &progress, None, None)
+                .await
+        });
+        // Wait until submitted, then cancel while the (300 ms) result
+        // download is in flight.
+        for _ in 0..100 {
+            if server.submission_count().await >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        cancelled.store(true, Ordering::SeqCst);
+        let error = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("download path must answer")
+            .expect("task")
+            .expect_err("cancelled during download must not succeed");
+        assert!(matches!(error, ProtocolError::Cancelled), "error: {error}");
+    }
+
+    #[tokio::test]
+    async fn cancel_during_unknown_submission_lookup_cancels_and_reports_cancelled() {
+        let server = MockMollyServer::start(MollyMode::UnknownSubmissionUnreachableGet).await;
+        let client = MollyServiceClient::new(&server.base_url(), None)
+            .expect("client")
+            .with_poll_interval(Duration::from_millis(10));
+        let (progress, _seen) = progress_sink();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            flag.store(true, Ordering::SeqCst);
+        });
+        let error = client
+            .submit_and_wait(
+                &request("job-unknown-cancel"),
+                &cancelled,
+                &progress,
+                Some(hook.as_ref()),
+                None,
+            )
+            .await
+            .expect_err("cancelled lookup must not report unknown");
+        assert!(matches!(error, ProtocolError::Cancelled), "error: {error}");
+        assert_eq!(server.delete_count().await, 1, "one bounded DELETE sent");
+    }
+
+    #[tokio::test]
+    async fn lost_lease_stops_polling_and_cancels_remote_job() {
+        let server = MockMollyServer::start(MollyMode::SlowRunning).await;
+        let client = MollyServiceClient::new(&server.base_url(), None)
+            .expect("client")
+            .with_poll_interval(Duration::from_millis(10));
+        let (progress, _seen) = progress_sink();
+        let cancelled = AtomicBool::new(false);
+        let lease_check: &(dyn Fn() -> bool + Send + Sync) = &|| false;
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.submit_and_wait(
+                &request("job-lease-lost"),
+                &cancelled,
+                &progress,
+                None,
+                Some(lease_check),
+            ),
+        )
+        .await
+        .expect("lease loss must stop polling")
+        .expect_err("lease loss is an error");
+        let message = error.to_string();
+        assert!(
+            message.contains("no longer owns the job"),
+            "error: {message}"
+        );
+        assert_eq!(
+            server.delete_count().await,
+            1,
+            "remote job cancelled on lease loss"
+        );
+    }
+
+    #[tokio::test]
+    async fn garbage_status_exhausts_reconnects_without_resubmitting() {
+        let server = MockMollyServer::start(MollyMode::GarbageStatus).await;
+        let client = MollyServiceClient::new(&server.base_url(), None)
+            .expect("client")
+            .with_poll_interval(Duration::from_millis(10));
+        let (progress, _seen) = progress_sink();
+        let cancelled = AtomicBool::new(false);
+        let error = client
+            .submit_and_wait(&request("job-garbage"), &cancelled, &progress, None, None)
+            .await
+            .expect_err("garbage status must exhaust the reconnect budget");
+        assert!(
+            error.to_string().contains("reconnected as many times"),
+            "error: {error}"
+        );
+        assert_eq!(server.submission_count().await, 1, "never resubmitted");
+    }
+
+    #[tokio::test]
+    async fn submission_redirect_is_not_followed_or_replayed() {
+        let server = MockMollyServer::start(MollyMode::RedirectSubmit).await;
+        let client = MollyServiceClient::new(&server.base_url(), None)
+            .expect("client")
+            .with_poll_interval(Duration::from_millis(10));
+        let outcome = client.submit_job(&request("job-redirect")).await;
+        assert!(outcome.is_err(), "a redirect answer is a definite refusal");
+        assert_eq!(
+            server.submission_count().await,
+            1,
+            "the buffered body must never be replayed to the redirect target"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_lookup_retries_same_id_before_giving_up() {
+        let server = MockMollyServer::start(MollyMode::UnknownSubmissionUnreachableGet).await;
+        let client = MollyServiceClient::new(&server.base_url(), None)
+            .expect("client")
+            .with_poll_interval(Duration::from_millis(10));
+        let (progress, _seen) = progress_sink();
+        let cancelled = AtomicBool::new(false);
+        let error = client
+            .submit_and_wait(
+                &request("job-unknown-retry"),
+                &cancelled,
+                &progress,
+                None,
+                None,
+            )
+            .await
+            .expect_err("unreachable lookup stays unknown after retries");
+        assert!(
+            matches!(error, ProtocolError::SubmissionUnknown(_)),
+            "error: {error}"
+        );
+        assert_eq!(server.submission_count().await, 1, "no second POST");
+        assert!(
+            server.get_job_count().await > MAX_RECONNECTS as usize,
+            "lookup used the reconnect budget: {}",
+            server.get_job_count().await
+        );
+    }
+
+    #[test]
+    fn strict_status_parse_keeps_documented_aliases() {
+        for (text, expected) in [
+            ("queued", RemoteJobStatus::Queued),
+            ("pending", RemoteJobStatus::Queued),
+            ("running", RemoteJobStatus::Running),
+            ("success", RemoteJobStatus::Succeeded),
+            ("completed", RemoteJobStatus::Succeeded),
+            ("done", RemoteJobStatus::Succeeded),
+            ("error", RemoteJobStatus::Failed),
+            ("canceled", RemoteJobStatus::Cancelled),
+        ] {
+            assert_eq!(
+                RemoteJobStatus::parse_strict(text),
+                Some(expected),
+                "{text}"
+            );
+        }
+        assert_eq!(RemoteJobStatus::parse_strict("banana"), None);
+        let missing = serde_json::json!({"id": "j"});
+        assert!(parse_remote_job_strict(&missing, "j").is_err());
+        let non_string = serde_json::json!({"id": "j", "status": 42});
+        assert!(parse_remote_job_strict(&non_string, "j").is_err());
+    }
+
+    #[tokio::test]
     async fn failed_remote_job_maps_to_plain_message_without_key() {
         let server = MockMollyServer::start(MollyMode::JobFails).await;
         let client = MollyServiceClient::new(&server.base_url(), Some("sekrit".to_string()))
@@ -726,7 +1042,7 @@ mod tests {
         let (progress, _seen) = progress_sink();
         let cancelled = AtomicBool::new(false);
         let error = client
-            .submit_and_wait(&request("job-5"), &cancelled, &progress, None)
+            .submit_and_wait(&request("job-5"), &cancelled, &progress, None, None)
             .await
             .expect_err("job failure expected");
         assert!(!error.to_string().contains("sekrit"), "key leaked: {error}");
@@ -760,6 +1076,22 @@ mod tests {
         let unknown = ServiceCapabilities::default();
         let err = route_for(&unknown, true, true).expect_err("unknown capabilities");
         assert!(err.to_string().contains("doesn't say whether"));
+    }
+
+    #[test]
+    fn capabilities_parse_optional_advertised_models() {
+        let caps: ServiceCapabilities = serde_json::from_str(
+            r#"{"protocol":"molly/v1","inputs":["text"],"outputs":["glb"],"models":["demo-a","demo-b"]}"#,
+        )
+        .expect("caps with models");
+        assert_eq!(
+            caps.models,
+            vec!["demo-a".to_string(), "demo-b".to_string()]
+        );
+        let bare: ServiceCapabilities =
+            serde_json::from_str(r#"{"protocol":"molly/v1","inputs":["text"]}"#)
+                .expect("caps without models");
+        assert!(bare.models.is_empty());
     }
 
     #[tokio::test]

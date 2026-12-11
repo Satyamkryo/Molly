@@ -138,17 +138,30 @@ pub fn sanitize_stem(name: &str) -> String {
     }
 }
 
+/// Final export file name for one collision attempt, truncated so
+/// the component stays within the 255-character limit after the
+/// extension and any `-{attempt}` collision suffix. The stem here
+/// already carries any `-v{n}` version suffix, so it is reserved
+/// first-class rather than appended after truncation.
+pub fn export_file_name(stem: &str, ext: &str, attempt: u32) -> String {
+    let suffix = if attempt == 0 {
+        String::new()
+    } else {
+        format!("-{attempt}")
+    };
+    let reserved = suffix.chars().count() + 1 + ext.chars().count();
+    let budget = 255usize.saturating_sub(reserved);
+    let truncated: String = stem.chars().take(budget).collect();
+    format!("{truncated}{suffix}.{ext}")
+}
+
 fn choose_and_create(
     dest_dir: &Path,
     stem: &str,
     ext: &str,
 ) -> std::result::Result<(PathBuf, std::fs::File), String> {
     for attempt in 0..10_000u32 {
-        let file_name = if attempt == 0 {
-            format!("{stem}.{ext}")
-        } else {
-            format!("{stem}-{attempt}.{ext}")
-        };
+        let file_name = export_file_name(stem, ext, attempt);
         let candidate = dest_dir.join(&file_name);
         match OpenOptions::new()
             .write(true)
@@ -217,7 +230,18 @@ pub fn export_version(
     // Validate the file that actually landed on disk, not the source.
     let written = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) => return Err(format!("could not re-read the exported file: {e}")),
+        Err(e) => {
+            // Same cleanup as a validation failure: this attempt's
+            // file must not linger unrecorded.
+            return Err(match std::fs::remove_file(&path) {
+                Ok(()) => format!("could not re-read the exported file: {e}"),
+                Err(cleanup) => format!(
+                    "could not re-read the exported file: {e}; \
+                     the copy at {} could not be removed: {cleanup}",
+                    path.display()
+                ),
+            });
+        }
     };
     if let Err(error) = validate_exported_bytes(
         &written,
@@ -229,9 +253,23 @@ pub fn export_version(
         return Err(error);
     }
 
-    let record = store
-        .record_export(version_id, &path, written.len() as i64)
-        .map_err(|e| e.to_string())?;
+    // Recording is atomic (row + change-log in one transaction), so
+    // a failure means no row was committed and this attempt's file
+    // can be removed safely. If removal fails, report the saved
+    // path so the file is never silently orphaned.
+    let record = match store.record_export(version_id, &path, written.len() as i64) {
+        Ok(record) => record,
+        Err(e) => {
+            return Err(match std::fs::remove_file(&path) {
+                Ok(()) => e.to_string(),
+                Err(cleanup) => format!(
+                    "{e}; the exported file was saved at {} but could not \
+                     be removed after the recording failure: {cleanup}",
+                    path.display()
+                ),
+            });
+        }
+    };
     let _ = store.record_usage(
         Some(&version.workspace_id),
         None,
@@ -319,6 +357,27 @@ mod tests {
 
     fn temp_downloads(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("molly-downloads-{tag}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn export_file_names_stay_within_255_chars() {
+        let long_stem = "x".repeat(400);
+        for attempt in [0u32, 1, 9, 99, 9999] {
+            let name = export_file_name(&long_stem, "glb", attempt);
+            assert!(
+                name.chars().count() <= 255,
+                "attempt {attempt}: {} chars",
+                name.chars().count()
+            );
+            assert!(name.ends_with(".glb"), "name: {name}");
+        }
+        // Short names are untouched, collision suffix appended.
+        assert_eq!(export_file_name("boat", "glb", 0), "boat.glb");
+        assert_eq!(export_file_name("boat", "glb", 3), "boat-3.glb");
+        // A version-suffixed stem keeps its suffix within budget.
+        let versioned = format!("{}-v12", "y".repeat(300));
+        let name = export_file_name(&versioned, "glb", 0);
+        assert_eq!(name.chars().count(), 255);
     }
 
     #[test]

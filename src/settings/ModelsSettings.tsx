@@ -12,6 +12,7 @@ export interface ProfileDto {
   adapter: string;
   optionsJson: string;
   hasKey: boolean;
+  activeChat?: boolean;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -335,6 +336,26 @@ function SlotCard(props: SlotCardProps) {
               Only models that accept image input are listed.
             </span>
           </div>
+        ) : catalog.length > 0 ? (
+          <div className="model-field">
+            <label htmlFor={`${slot}-model`}>Model</label>
+            <select
+              id={`${slot}-model`}
+              value={modelId}
+              onChange={(e) => setModelId(e.target.value)}
+              aria-label={`${info.title} model`}
+            >
+              <option value="">Choose a model…</option>
+              {modelOptions.map((m) => (
+                <option key={m.modelId} value={m.modelId}>
+                  {m.modelId}
+                </option>
+              ))}
+            </select>
+            <span className="model-field-hint">
+              Fetched from your service when you saved its key.
+            </span>
+          </div>
         ) : (
           <div className="model-field">
             <label htmlFor={`${slot}-model`}>Model name</label>
@@ -361,7 +382,7 @@ function SlotCard(props: SlotCardProps) {
           </div>
         ) : null}
       </div>
-      {slot === "chat" && profile ? (
+      {profile ? (
         <div className="model-card-tools">
           <button
             type="button"
@@ -503,9 +524,7 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
         return next;
       });
       const entries = await Promise.all(
-        list
-          .filter((p) => p.kind === "chat")
-          .map(async (p) => {
+        list.map(async (p) => {
             try {
               const models = await invoke<CatalogModel[]>("list_model_catalog", {
                 profileId: p.id,
@@ -566,6 +585,10 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
           kind: slot === "chat" ? "chat" : "generation",
           baseUrl: form.baseUrl,
           modelId: form.modelId || null,
+          // An emptied model dropdown is an explicit clear, distinct
+          // from an update that leaves the model untouched (the form
+          // state carries the existing model in that case).
+          clearModel: !form.modelId.trim(),
           adapter,
           optionsJson: JSON.stringify(options),
           apiKey: form.apiKey,
@@ -578,23 +601,51 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
       setStatus(
         saved.id,
         slot === "chat"
-          ? "Saved. Fetch its models, pick one above, then Save again."
+          ? form.modelId.trim()
+            ? `Saved. Molly will chat with ${form.modelId.trim()} on ${saved.label} now.`
+            : "Saved. Fetch its models, pick one above, then Save again."
           : "Saved. Use “Test connection” to check that service answers.",
       );
+      // Setting an API key (or saving with one already stored)
+      // auto-fetches the service's models into the picker above.
+      const keySet = Boolean(form.apiKey.trim()) || saved.hasKey;
       if (slot === "chat") {
         try {
           const models = await invoke<CatalogModel[]>("fetch_model_catalog", {
             profileId: saved.id,
           });
           setCatalogs((prev) => ({ ...prev, [saved.id]: models }));
-          if (models.length > 0) {
+          if (models.length > 0 && !form.modelId.trim()) {
             setStatus(
               saved.id,
               `Saved. Molly found ${models.length} model(s) that can see pictures — pick one above, then Save.`,
             );
+          } else if (models.length === 0 && !form.modelId.trim()) {
+            setStatus(
+              saved.id,
+              "Saved. That service listed no picture-capable models Molly can use — add one by hand below, or fetch again.",
+            );
           }
-        } catch {
-          // The save itself succeeded; listing models is best-effort here.
+        } catch (error) {
+          setStatus(
+            saved.id,
+            `Saved, but Molly couldn't fetch its model list: ${String(error)}`,
+          );
+        }
+      } else if (keySet) {
+        try {
+          const models = await invoke<CatalogModel[]>("fetch_generation_models", {
+            profileId: saved.id,
+          });
+          setCatalogs((prev) => ({ ...prev, [saved.id]: models }));
+          if (models.length > 0) {
+            setStatus(
+              saved.id,
+              `Saved. Molly found ${models.length} model(s) from that service — pick one above, then Save again.`,
+            );
+          }
+        } catch (error) {
+          setStatus(saved.id, `Saved. ${String(error)}`);
         }
       }
     } catch (error) {
@@ -658,16 +709,26 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
   };
 
   const fetchModels = async (profile: ProfileDto) => {
+    const slot =
+      (Object.keys(selected) as Slot[]).find((s) => selected[s] === profile.id) ??
+      (profile.kind === "chat" ? "chat" : "model");
     try {
-      const models = await invoke<CatalogModel[]>("fetch_model_catalog", {
-        profileId: profile.id,
-      });
+      const models = await invoke<CatalogModel[]>(
+        slot === "chat" ? "fetch_model_catalog" : "fetch_generation_models",
+        {
+          profileId: profile.id,
+        },
+      );
       setCatalogs((prev) => ({ ...prev, [profile.id]: models }));
       setStatus(
         profile.id,
         models.length > 0
-          ? `Found ${models.length} picture-capable model(s). Pick one above, then Save.`
-          : "That service listed no picture-capable models Molly can use. Add one by hand below.",
+          ? slot === "chat"
+            ? `Found ${models.length} picture-capable model(s). Pick one above, then Save.`
+            : `Found ${models.length} model(s) from that service. Pick one above, then Save.`
+          : slot === "chat"
+            ? "That service listed no picture-capable models Molly can use. Add one by hand below."
+            : "That service listed no models. Add one by hand below.",
       );
     } catch (error) {
       setStatus(profile.id, String(error));

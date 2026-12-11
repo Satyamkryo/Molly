@@ -25,9 +25,15 @@ class your model needs:
    - `GET /molly/v1/jobs/{id}` — status/stage/progress/error
    - `DELETE /molly/v1/jobs/{id}` — cancel
    - `GET /molly/v1/jobs/{id}/result` — GLB bytes
-2. Store jobs/results in memory for a single run (or your choice
-   of store); keep `generate` returning real GLB bytes, with
-   errors as plain sentences.
+2. Store jobs and results in a store every container can reach —
+   a shared database (or equivalent shared storage), not
+   process-local memory. Modal may route follow-up requests
+   (polls, result fetches, reconnects by job id) to a different
+   container than the one that accepted the job; an in-memory
+   store is valid only when the function is pinned to a single
+   container for the job's whole life, which you must guarantee
+   explicitly if you rely on it. Keep `generate` returning real
+   GLB bytes, with errors as plain sentences.
 3. Put a token in a Modal secret (`MOLLY_SERVICE_TOKEN`) and
    require `Authorization: Bearer <token>`; save the same value
    as the profile API key in Molly. Without a token anyone who

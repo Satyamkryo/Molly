@@ -58,6 +58,7 @@ impl GenerationProvider for ProtocolGenerationProvider {
         cancelled: &AtomicBool,
         progress: &Arc<dyn Fn(GenerationProgress) + Send + Sync>,
         on_submission_unknown: &Arc<dyn Fn() + Send + Sync>,
+        lease_check: &Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Vec<u8>, GenerationError> {
         // Residency seam (section 7.3): asked before the step; the
         // version 1 planner always answers "do nothing".
@@ -77,6 +78,24 @@ impl GenerationProvider for ProtocolGenerationProvider {
             .capabilities()
             .await
             .map_err(|e| GenerationError::Message(e.to_string()))?;
+
+        // An explicit output list that cannot produce GLB is a
+        // definite no — reject before submitting. A service that
+        // omits the list entirely is handled by the compatibility
+        // policy the other way: omission is not an explicit
+        // inability, so the job proceeds.
+        if !capabilities.outputs.is_empty()
+            && !capabilities.outputs.iter().any(|o| {
+                o.trim().eq_ignore_ascii_case("glb")
+                    || o.trim().eq_ignore_ascii_case("model/gltf-binary")
+            })
+        {
+            return Err(GenerationError::Message(
+                "That service doesn't make 3D models Molly can use. \
+                 Connect a service that makes GLB models in Settings → Models."
+                    .to_string(),
+            ));
+        }
 
         let has_text = request
             .prompt
@@ -114,6 +133,7 @@ impl GenerationProvider for ProtocolGenerationProvider {
                 cancelled,
                 progress,
                 Some(on_submission_unknown.as_ref()),
+                Some(lease_check.as_ref()),
             )
             .await
             .map_err(|error| match error {
@@ -147,8 +167,9 @@ mod tests {
         };
         let cancelled = AtomicBool::new(false);
         let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let lease: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
         let bytes = provider
-            .generate_glb(&request, &cancelled, &noop_progress(), &hook)
+            .generate_glb(&request, &cancelled, &noop_progress(), &hook, &lease)
             .await
             .expect("image route generates");
         assert!(bytes.starts_with(b"glTF"));
@@ -173,11 +194,62 @@ mod tests {
         };
         let cancelled = AtomicBool::new(false);
         let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let lease: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
         let error = provider
-            .generate_glb(&request, &cancelled, &noop_progress(), &hook)
+            .generate_glb(&request, &cancelled, &noop_progress(), &hook, &lease)
             .await
             .expect_err("must refuse before submitting");
         assert!(error.to_string().contains("reference picture"));
         assert_eq!(server.submission_count().await, 0, "nothing was submitted");
+    }
+
+    #[tokio::test]
+    async fn provider_rejects_explicit_non_glb_outputs_before_submitting() {
+        let server = MockMollyServer::start(MollyMode::NoGlbOutput).await;
+        let client = MollyServiceClient::new(&server.base_url(), None)
+            .expect("client")
+            .with_poll_interval(std::time::Duration::from_millis(10));
+        let provider = ProtocolGenerationProvider::new(client);
+        let request = GenerationRequest {
+            prompt: Some("a red wagon".to_string()),
+            image_base64: vec![],
+            external_job_id: "job-noglb".to_string(),
+            params: serde_json::json!({}),
+        };
+        let cancelled = AtomicBool::new(false);
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let lease: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
+        let error = provider
+            .generate_glb(&request, &cancelled, &noop_progress(), &hook, &lease)
+            .await
+            .expect_err("explicit non-GLB outputs must be refused");
+        assert!(
+            error.to_string().contains("doesn't make 3D models"),
+            "error: {error}"
+        );
+        assert_eq!(server.submission_count().await, 0, "nothing was submitted");
+    }
+
+    #[tokio::test]
+    async fn provider_allows_omitted_output_list() {
+        let server = MockMollyServer::start(MollyMode::OmittedOutputs).await;
+        let client = MollyServiceClient::new(&server.base_url(), None)
+            .expect("client")
+            .with_poll_interval(std::time::Duration::from_millis(10));
+        let provider = ProtocolGenerationProvider::new(client);
+        let request = GenerationRequest {
+            prompt: Some("a red wagon".to_string()),
+            image_base64: vec![],
+            external_job_id: "job-no-outputs".to_string(),
+            params: serde_json::json!({}),
+        };
+        let cancelled = AtomicBool::new(false);
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let lease: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
+        let bytes = provider
+            .generate_glb(&request, &cancelled, &noop_progress(), &hook, &lease)
+            .await
+            .expect("omitted outputs are not an explicit inability");
+        assert!(bytes.starts_with(b"glTF"));
     }
 }

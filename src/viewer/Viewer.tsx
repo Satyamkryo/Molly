@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useMemo, useRef } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import {
   Center,
@@ -55,11 +55,13 @@ function Model({
   url,
   fpsCap,
   onTriangles,
+  onRadius,
   radiusRef,
 }: {
   url: string;
   fpsCap: number;
   onTriangles: (n: number) => void;
+  onRadius: (radius: number) => void;
   radiusRef: { current: number };
 }) {
   const gltf = useGLTF(url);
@@ -79,13 +81,16 @@ function Model({
   useEffect(() => {
     radiusRef.current = radius;
     onTriangles(triangles);
-  }, [radius, triangles, onTriangles, radiusRef]);
+    onRadius(radius);
+  }, [radius, triangles, onTriangles, onRadius, radiusRef]);
 
   // Skinned-animation preview through the standard mixer: wired
   // here, but only plays when the asset actually carries clips.
   return (
     <>
-      <Center>
+      {/* cacheKey = the loaded scene's url: switching assets
+          remeasures instead of reusing the previous center. */}
+      <Center cacheKey={url}>
         <primitive object={scene} />
       </Center>
       <AnimationPlayer scene={scene} animations={animations} fpsCap={fpsCap} />
@@ -170,16 +175,22 @@ function Controls() {
   );
 }
 
-/** Applies preset-view, axis-snap and fit requests to the camera. */
+/** Applies preset-view, axis-snap and fit requests to the camera.
+ * Distance and clipping planes derive from the loaded scene's
+ * bounding radius (`radius`, reported by Model once its bounds are
+ * measured) — not from the fixed initial camera — so models of any
+ * size are framed and neither plane clips them. */
 function CameraRig({
   url,
   viewRequest,
   fitNonce,
+  radius,
   radiusRef,
 }: {
   url: string | null;
   viewRequest: ViewRequest | null;
   fitNonce: number;
+  radius: number;
   radiusRef: { current: number };
 }) {
   const camera = useThree((state) => state.camera);
@@ -196,7 +207,13 @@ function CameraRig({
     const perspective = camera as THREE.PerspectiveCamera;
     const fov = perspective.fov ?? 45;
     const aspect = size.width > 0 ? size.width / size.height : 1;
-    const distance = fitDistance(radiusRef.current, fov, aspect);
+    const effectiveRadius = radius > 0 ? radius : radiusRef.current;
+    const distance = fitDistance(effectiveRadius, fov, aspect);
+    // Clipping planes from the same bounds: near inside the fit,
+    // far beyond the model at that distance.
+    perspective.near = Math.max(distance - effectiveRadius * 1.5, effectiveRadius * 0.05);
+    perspective.far = distance + effectiveRadius * 4;
+    perspective.updateProjectionMatrix();
     const position = cameraPositionForView(view, [0, 0, 0], distance);
     camera.position.set(position[0], position[1], position[2]);
     camera.lookAt(0, 0, 0);
@@ -205,9 +222,9 @@ function CameraRig({
       controls.update();
     }
     invalidate();
-    // fitNonce/viewNonce/url stand in for the request identity.
+    // fitNonce/viewNonce/url/radius stand in for the request identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, viewNonce, fitNonce]);
+  }, [url, viewNonce, fitNonce, radius]);
 
   return null;
 }
@@ -229,6 +246,8 @@ export default function Viewer({
   onFps,
 }: ViewerProps) {
   const radiusRef = useRef(1.6);
+  const [modelRadius, setModelRadius] = useState(0);
+  const handleRadius = useCallback((radius: number) => setModelRadius(radius), []);
 
   // Scene background and gizmo axis colours come from the design
   // tokens at runtime, not literals. Gizmo details follow the
@@ -273,6 +292,7 @@ export default function Viewer({
             url={url}
             fpsCap={fpsCap}
             onTriangles={onTriangles}
+            onRadius={handleRadius}
             radiusRef={radiusRef}
           />
         ) : null}
@@ -281,6 +301,7 @@ export default function Viewer({
         url={url}
         viewRequest={viewRequest}
         fitNonce={fitNonce}
+        radius={modelRadius}
         radiusRef={radiusRef}
       />
       <Controls />

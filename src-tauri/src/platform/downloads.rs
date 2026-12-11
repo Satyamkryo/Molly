@@ -62,11 +62,8 @@ mod tests {
         {
             let folder = downloads_folder().expect("resolve Downloads");
             assert!(folder.is_absolute(), "not absolute: {}", folder.display());
-            assert!(
-                folder.ends_with("Downloads"),
-                "unexpected folder: {}",
-                folder.display()
-            );
+            // No fixed final-component check: users can relocate
+            // (and rename) their Downloads folder.
         }
         #[cfg(not(windows))]
         {

@@ -28,11 +28,6 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 
 ## Licence notes
 
-- Bundled fonts (Milestone 5b, under `src/assets/fonts/`, loaded by
-  `src/design-system/fonts.css`): Instrument Sans 400/500/600 and
-  JetBrains Mono 400/500/600, both published under the SIL Open
-  Font License 1.1 (OFL), a permissive licence that allows bundling
-  with the app. No remote font loading.
 - `r-efi` is published as `MIT OR Apache-2.0 OR LGPL-2.1-or-later`. This
   project elects the MIT / Apache-2.0 terms only; the LGPL alternative is
   not taken. It arrives transitively through the Rust standard library's
@@ -40,11 +35,11 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 - `webpki-roots` (a `reqwest` rustls dependency) is published under
   CDLA-Permissive-2.0, a permissive data licence for the root
   certificate bundle. It contains data only, no code.
-- `webgl-constants` (a transitive `wgpu` crate for the WebGL backend only)
-  publishes no licence field in its crate metadata, so it shows as
-  UNKNOWN above. It is not compiled into the Windows build (the WebGL
-  backend is wasm-only); do not enable that backend without verifying
-  its licence first.
+- `webgl-constants` is an npm package (a dependency of `detect-gpu`,
+  which arrives via `@react-three/drei`), not a Rust crate. It
+  publishes no licence field in its package metadata, so it shows as
+  UNKNOWN in the npm table above; verify its licence before relying
+  on it beyond the current transitive use.
 - Packages with no licence metadata at all:
   - webgl-constants 1.1.1
 

@@ -87,6 +87,10 @@ export interface ChatState {
   podiumOpen: boolean;
   brief: Brief | null;
   approvedImageVersionId: string | null;
+  /** Id of the assistant item the current reply is appending to:
+   * tokens always land there until `reply_ended`, even when other
+   * items (cards, notices) were inserted after it meanwhile. */
+  activeReplyId: string | null;
 }
 
 export const initialChatState: ChatState = {
@@ -96,6 +100,7 @@ export const initialChatState: ChatState = {
   podiumOpen: false,
   brief: null,
   approvedImageVersionId: null,
+  activeReplyId: null,
 };
 
 export type ChatAction =
@@ -115,6 +120,7 @@ export type ChatAction =
         stage: string;
         percent: number | null;
         versions?: string[];
+        approvedVersionId?: string | null;
       }[];
     }
   | { type: "history_loaded"; messages: { id: string; role: string; content: string }[] }
@@ -332,14 +338,22 @@ function applyDelivery(
         : kind.versionId
           ? [kind.versionId]
           : [];
+      const nextVersionId = kind.versionId ?? card?.versionId ?? null;
       const next: ImageCardData = {
         id: event.cardId,
         cardId: event.cardId,
         state: "ready",
         stage: "Reference image ready",
         percent: card?.percent ?? null,
-        versionId: kind.versionId ?? card?.versionId ?? null,
-        imageDataUrl: imageDataUrl ?? card?.imageDataUrl ?? null,
+        versionId: nextVersionId,
+        // Displayed pixels must belong to the card's current
+        // version: keep the prior data URL only when the version
+        // is unchanged (or a fresh one arrived with the move).
+        imageDataUrl:
+          imageDataUrl ??
+          (nextVersionId !== null && nextVersionId === card?.versionId
+            ? (card?.imageDataUrl ?? null)
+            : null),
         // A fresh delivery is never the approved version: approval
         // is a separate, explicit user action.
         approvedVersionId:
@@ -382,20 +396,31 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         ...state,
         draft: "",
         replyStreaming: true,
+        activeReplyId: null,
         items: [...state.items, { type: "user", id: action.id, text: action.text }],
       };
     case "token": {
       const items = [...state.items];
-      const last = items[items.length - 1];
-      if (last && last.type === "assistant") {
-        items[items.length - 1] = { ...last, text: last.text + action.text };
-        return { ...state, items };
+      if (state.activeReplyId) {
+        const index = items.findIndex(
+          (item) => item.type === "assistant" && item.id === state.activeReplyId,
+        );
+        if (index !== -1) {
+          const current = items[index];
+          if (current && current.type === "assistant") {
+            items[index] = { ...current, text: current.text + action.text };
+            return { ...state, items };
+          }
+        }
       }
-      items.push({ type: "assistant", id: `a-${items.length}`, text: action.text });
-      return { ...state, items };
+      // No live reply yet (or it vanished): start one and track it.
+      // Items inserted meanwhile stay visible after it.
+      const id = `a-${items.length}`;
+      items.push({ type: "assistant", id, text: action.text });
+      return { ...state, items, activeReplyId: id };
     }
     case "reply_ended":
-      return { ...state, replyStreaming: false };
+      return { ...state, replyStreaming: false, activeReplyId: null };
     case "brief_proposed": {
       const index = state.items.findIndex((item) => item.type === "brief");
       if (index === -1) {
@@ -438,7 +463,10 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
           percent: c.percent,
           versionId: c.versionId,
           imageDataUrl: null,
-          approvedVersionId: null,
+          // Restore the saved approval (may be an earlier version
+          // than the card's current one: a fresh unapproved
+          // revision does not erase it).
+          approvedVersionId: c.approvedVersionId ?? null,
           versions:
             c.versions && c.versions.length > 0
               ? c.versionId && !c.versions.includes(c.versionId)
@@ -451,7 +479,13 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         };
         items = upsertCard(items, card, false);
       }
-      return { ...state, items };
+      const restoredApproved =
+        action.cards.find((c) => c.approvedVersionId)?.approvedVersionId ?? null;
+      return {
+        ...state,
+        items,
+        approvedImageVersionId: restoredApproved ?? state.approvedImageVersionId,
+      };
     }
     case "delivery":
       return applyDelivery(state, action.event, action.imageDataUrl);
@@ -463,6 +497,10 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       const items = [...state.items];
       const current = items[index];
       if (current.type !== "imageCard") return state;
+      // A fetch that resolves after the card moved to a newer
+      // version must not overwrite the display (or the approved
+      // marker) with the older version's pixels.
+      if (action.versionId !== current.card.versionId) return state;
       const versions = current.card.versions.includes(action.versionId)
         ? current.card.versions
         : [...current.card.versions, action.versionId];

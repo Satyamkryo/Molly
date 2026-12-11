@@ -12,7 +12,9 @@
 //! not silently overrun.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use tokio::sync::Notify;
 
@@ -72,6 +74,12 @@ struct State {
     next_seq: u64,
     conversation_tokens: HashMap<String, i64>,
     job_tokens: HashMap<String, i64>,
+    /// Estimated tokens reserved by queued/running tickets, keyed
+    /// by ticket seq: admission counts recorded use PLUS live
+    /// reservations, so overlapping same-scope tickets can't each
+    /// pass the budget check against the same recorded total.
+    /// Reconciled (removed, actual recorded) at finish/cancel.
+    reserved: HashMap<u64, (TokenScope, i64)>,
     budget: TokenBudget,
 }
 
@@ -103,6 +111,7 @@ impl LlmScheduler {
                 next_seq: 1,
                 conversation_tokens: HashMap::new(),
                 job_tokens: HashMap::new(),
+                reserved: HashMap::new(),
                 budget,
             }),
             notify: Notify::new(),
@@ -135,6 +144,8 @@ impl LlmScheduler {
         state: &State,
         scope: &TokenScope,
         estimated: i64,
+        extra_committed: i64,
+        exclude_seq: Option<u64>,
     ) -> Result<(), String> {
         if let (Some(limit), Some(conversation_id)) =
             (state.budget.per_conversation, &scope.conversation_id)
@@ -144,13 +155,32 @@ impl LlmScheduler {
                 .get(conversation_id)
                 .copied()
                 .unwrap_or(0);
-            if used + estimated > limit {
+            let reserved: i64 = state
+                .reserved
+                .iter()
+                .filter(|(seq, (reserved_scope, _))| {
+                    Some(**seq) != exclude_seq
+                        && reserved_scope.conversation_id.as_deref()
+                            == Some(conversation_id.as_str())
+                })
+                .map(|(_, (_, tokens))| *tokens)
+                .sum();
+            if used + reserved + extra_committed + estimated > limit {
                 return Err(Self::budget_explanation("this conversation", limit));
             }
         }
         if let (Some(limit), Some(job_id)) = (state.budget.per_job, &scope.job_id) {
             let used = state.job_tokens.get(job_id).copied().unwrap_or(0);
-            if used + estimated > limit {
+            let reserved: i64 = state
+                .reserved
+                .iter()
+                .filter(|(seq, (reserved_scope, _))| {
+                    Some(**seq) != exclude_seq
+                        && reserved_scope.job_id.as_deref() == Some(job_id.as_str())
+                })
+                .map(|(_, (_, tokens))| *tokens)
+                .sum();
+            if used + reserved + extra_committed + estimated > limit {
                 return Err(Self::budget_explanation("this job", limit));
             }
         }
@@ -168,20 +198,47 @@ impl LlmScheduler {
         estimated_tokens: i64,
     ) -> Result<Ticket, String> {
         let mut state = self.state.lock().expect("scheduler poisoned");
-        Self::check_budget_locked(&state, &scope, estimated_tokens.max(0))?;
+        Self::check_budget_locked(&state, &scope, estimated_tokens.max(0), 0, None)?;
         let ticket = Ticket {
             seq: state.next_seq,
             priority,
             label: label.to_string(),
-            scope,
+            scope: scope.clone(),
             estimated_tokens: estimated_tokens.max(0),
         };
         state.next_seq += 1;
+        state
+            .reserved
+            .insert(ticket.seq, (scope, ticket.estimated_tokens));
         state.queue.push_back(ticket.clone());
         // Wake any waiter so it can re-evaluate priority order.
         drop(state);
         self.notify.notify_waiters();
         Ok(ticket)
+    }
+
+    /// Whether a follow-up request (for example a repair under a
+    /// ticket that is still running) fits the budget, counting
+    /// `extra_committed` — tokens the running request has already
+    /// incurred but not yet recorded via [`Self::finish`] — on top
+    /// of what is already recorded for the scopes. Pure admission
+    /// check: nothing is queued or charged.
+    pub fn can_admit(
+        &self,
+        scope: &TokenScope,
+        estimated: i64,
+        extra_committed: i64,
+        exclude_seq: Option<u64>,
+    ) -> bool {
+        let state = self.state.lock().expect("scheduler poisoned");
+        Self::check_budget_locked(
+            &state,
+            scope,
+            estimated.max(0),
+            extra_committed.max(0),
+            exclude_seq,
+        )
+        .is_ok()
     }
 
     /// Picks the next ticket to run when the model is free: highest
@@ -209,6 +266,41 @@ impl LlmScheduler {
         Some(ticket)
     }
 
+    /// Atomically claims this ticket iff it is the best queued one,
+    /// under the same lock hold as the selection check — a caller
+    /// can never claim (or lose) another caller's ticket between
+    /// checking and picking. Returns true when this ticket is now
+    /// the running one.
+    fn claim_own_ticket(&self, ticket: &Ticket) -> bool {
+        let mut state = self.state.lock().expect("scheduler poisoned");
+        if state.running == Some(ticket.seq) {
+            return true;
+        }
+        if state.running.is_some() {
+            return false;
+        }
+        let is_best = state
+            .queue
+            .iter()
+            .filter(|t| {
+                t.priority.rank() < ticket.priority.rank()
+                    || (t.priority.rank() == ticket.priority.rank() && t.seq < ticket.seq)
+            })
+            .count()
+            == 0;
+        if !is_best {
+            return false;
+        }
+        match state.queue.iter().position(|t| t.seq == ticket.seq) {
+            Some(index) => {
+                state.queue.remove(index);
+                state.running = Some(ticket.seq);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Waits until this ticket is the one allowed to run. The ticket
     /// must currently be queued; if it was already picked (single
     /// caller fast path) this returns immediately.
@@ -219,36 +311,68 @@ impl LlmScheduler {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             let _ = notified.as_mut().enable();
-            {
-                let state = self.state.lock().expect("scheduler poisoned");
-                if state.running == Some(ticket.seq) {
-                    return;
-                }
-                // Fast path when free and we are the best queued ticket
-                // (checked without holding the async runtime hostage).
-                let is_best = state.running.is_none()
-                    && state
-                        .queue
-                        .iter()
-                        .filter(|t| {
-                            t.priority.rank() < ticket.priority.rank()
-                                || (t.priority.rank() == ticket.priority.rank()
-                                    && t.seq < ticket.seq)
-                        })
-                        .count()
-                        == 0
-                    && state.queue.iter().any(|t| t.seq == ticket.seq);
-                drop(state);
-                if is_best {
-                    if let Some(picked) = self.next_runnable() {
-                        if picked.seq == ticket.seq {
-                            return;
-                        }
-                    }
-                }
+            if self.claim_own_ticket(ticket) {
+                return;
             }
             notified.await;
         }
+    }
+
+    /// Releases a ticket without recording tokens: removes it from
+    /// the queue when it was still waiting, clears it as the running
+    /// ticket when it held the model, and wakes the queue. Safe to
+    /// call twice and on a ticket that already finished.
+    pub fn cancel_ticket(&self, ticket: &Ticket) {
+        let mut state = self.state.lock().expect("scheduler poisoned");
+        state.queue.retain(|queued| queued.seq != ticket.seq);
+        state.reserved.remove(&ticket.seq);
+        if state.running == Some(ticket.seq) {
+            state.running = None;
+        }
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    /// Like [`Self::wait_turn`], but abandons the ticket as soon as
+    /// `cancelled` flips — whether it is still queued behind another
+    /// request or already running. Returns `false` when cancelled
+    /// (the ticket has been released); the caller must not run its
+    /// provider work in that case.
+    pub async fn wait_turn_cancellable(&self, ticket: &Ticket, cancelled: &AtomicBool) -> bool {
+        if cancelled.load(Ordering::SeqCst) {
+            self.cancel_ticket(ticket);
+            return false;
+        }
+        loop {
+            // Register for notification before checking, so a finish
+            // racing the check can never be missed.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if self.claim_own_ticket(ticket) {
+                return true;
+            }
+            tokio::select! {
+                biased;
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                    if cancelled.load(Ordering::SeqCst) {
+                        self.cancel_ticket(ticket);
+                        return false;
+                    }
+                }
+            }
+            if cancelled.load(Ordering::SeqCst) && !self.is_running_ticket(ticket.seq) {
+                // Cancelled while queued (a running ticket is handed
+                // back to the caller, which releases it explicitly).
+                self.cancel_ticket(ticket);
+                return false;
+            }
+        }
+    }
+
+    fn is_running_ticket(&self, seq: u64) -> bool {
+        self.state.lock().expect("scheduler poisoned").running == Some(seq)
     }
 
     /// Finishes a running ticket: records its actual token use in
@@ -258,6 +382,8 @@ impl LlmScheduler {
         if state.running == Some(ticket.seq) {
             state.running = None;
         }
+        // Reconcile the reservation with actual use (recorded below).
+        state.reserved.remove(&ticket.seq);
         if let Some(conversation_id) = &ticket.scope.conversation_id {
             *state
                 .conversation_tokens
@@ -530,5 +656,127 @@ mod tests {
             ["main", "artist", "creator"],
             "priority applies between requests"
         );
+    }
+
+    #[tokio::test]
+    async fn cancellable_wait_releases_a_queued_ticket_on_cancel() {
+        let scheduler = std::sync::Arc::new(LlmScheduler::with_default_budget());
+        // Occupy the model so the cancellable ticket stays queued.
+        let occupant = scheduler
+            .enqueue(RolePriority::Creator, "occupant", scope("ws"), 1)
+            .expect("occupant");
+        assert_eq!(scheduler.next_runnable().expect("picked").seq, occupant.seq);
+        let queued = scheduler
+            .enqueue(RolePriority::MainChat, "queued", scope("ws"), 1)
+            .expect("queued");
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let waiting = {
+            let scheduler = scheduler.clone();
+            let cancelled = cancelled.clone();
+            tokio::spawn(async move { scheduler.wait_turn_cancellable(&queued, &cancelled).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(scheduler.queued_count(), 1);
+        cancelled.store(true, Ordering::SeqCst);
+        let proceeded = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("cancellable wait returns promptly")
+            .expect("wait task");
+        assert!(!proceeded, "a cancelled wait must not proceed");
+        assert_eq!(
+            scheduler.queued_count(),
+            0,
+            "cancelled ticket leaves the queue"
+        );
+        scheduler.finish(&occupant, 1);
+        assert!(
+            scheduler.next_runnable().is_none(),
+            "the cancelled ticket never runs later"
+        );
+    }
+
+    #[test]
+    fn queued_tickets_reserve_their_estimates() {
+        let scheduler = LlmScheduler::new(TokenBudget {
+            per_conversation: None,
+            per_job: Some(100),
+        });
+        let job_scope = TokenScope {
+            conversation_id: None,
+            job_id: Some("job-1".to_string()),
+        };
+        let first = scheduler
+            .enqueue(RolePriority::Creator, "first", job_scope.clone(), 60)
+            .expect("first fits");
+        // Second admission sees the first ticket's reservation even
+        // though nothing is recorded yet.
+        assert!(
+            scheduler
+                .enqueue(RolePriority::Creator, "second", job_scope.clone(), 60)
+                .is_err(),
+            "60 reserved + 60 estimated exceeds 100"
+        );
+        // Finishing reconciles: actual 10 recorded, reservation gone.
+        assert_eq!(scheduler.next_runnable().expect("picked").seq, first.seq);
+        scheduler.finish(&first, 10);
+        assert!(
+            scheduler
+                .enqueue(RolePriority::Creator, "second", job_scope.clone(), 60)
+                .is_ok(),
+            "10 recorded + 60 fits after reconciliation"
+        );
+        // Cancelling releases the reservation again.
+        let third_scope = TokenScope {
+            conversation_id: None,
+            job_id: Some("job-2".to_string()),
+        };
+        let a = scheduler
+            .enqueue(RolePriority::Creator, "a", third_scope.clone(), 90)
+            .expect("a fits");
+        scheduler.cancel_ticket(&a);
+        assert!(
+            scheduler
+                .enqueue(RolePriority::Creator, "b", third_scope, 90)
+                .is_ok(),
+            "cancelled ticket's reservation is released"
+        );
+    }
+
+    #[test]
+    fn can_admit_counts_extra_committed_tokens() {
+        let scheduler = LlmScheduler::new(TokenBudget {
+            per_conversation: None,
+            per_job: Some(100),
+        });
+        let job_scope = TokenScope {
+            conversation_id: None,
+            job_id: Some("job-1".to_string()),
+        };
+        let ticket = scheduler
+            .enqueue(RolePriority::Creator, "first", job_scope.clone(), 50)
+            .expect("first fits");
+        assert_eq!(scheduler.next_runnable().expect("picked").seq, ticket.seq);
+        scheduler.finish(&ticket, 60);
+        assert!(scheduler.can_admit(&job_scope, 30, 0, None), "60 + 30 fits");
+        assert!(
+            !scheduler.can_admit(&job_scope, 30, 20, None),
+            "60 recorded + 20 already incurred + 30 exceeds 100"
+        );
+        assert!(scheduler.can_admit(&job_scope, 0, 0, None));
+    }
+
+    #[tokio::test]
+    async fn cancel_ticket_releases_a_running_ticket() {
+        let scheduler = LlmScheduler::with_default_budget();
+        let ticket = scheduler
+            .enqueue(RolePriority::Creator, "run", scope("ws"), 1)
+            .expect("ticket");
+        assert_eq!(scheduler.next_runnable().expect("picked").seq, ticket.seq);
+        assert!(scheduler.is_running());
+        scheduler.cancel_ticket(&ticket);
+        assert!(!scheduler.is_running(), "running ticket released");
+        // Releasing again is a harmless no-op.
+        scheduler.cancel_ticket(&ticket);
+        assert!(!scheduler.is_running());
     }
 }

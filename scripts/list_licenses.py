@@ -126,11 +126,11 @@ Flagged with GPL/AGPL/LGPL in the licence string:
 - `webpki-roots` (a `reqwest` rustls dependency) is published under
   CDLA-Permissive-2.0, a permissive data licence for the root
   certificate bundle. It contains data only, no code.
-- `webgl-constants` (a transitive `wgpu` crate for the WebGL backend only)
-  publishes no licence field in its crate metadata, so it shows as
-  UNKNOWN above. It is not compiled into the Windows build (the WebGL
-  backend is wasm-only); do not enable that backend without verifying
-  its licence first.
+- `webgl-constants` is an npm package (a dependency of `detect-gpu`,
+  which arrives via `@react-three/drei`), not a Rust crate. It
+  publishes no licence field in its package metadata, so it shows as
+  UNKNOWN in the npm table above; verify its licence before relying
+  on it beyond the current transitive use.
 """
     if unknown:
         text += "- Packages with no licence metadata at all:\n"

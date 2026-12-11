@@ -54,6 +54,8 @@ pub enum OpenAiMode {
     DripSlowLong,
     /// First chunk is delayed far beyond test idle timeouts.
     HangFirst,
+    /// Streams tokens then ends HTTP without the [DONE] terminator.
+    EofWithoutDone,
     /// Streams a function call instead of content.
     ToolCall,
 }
@@ -216,6 +218,22 @@ async fn openai_chat(
             )
                 .into_response()
         }
+        OpenAiMode::EofWithoutDone => {
+            let events: Vec<Result<Bytes, std::convert::Infallible>> =
+                ["Hello ", "from ", "Molly. "]
+                    .iter()
+                    .map(|token| {
+                        let payload = json!({"choices": [{"delta": {"content": token}}]});
+                        Ok(Bytes::from(format!("data: {payload}\n\n")))
+                    })
+                    .collect();
+            let stream = futures_util::stream::iter(events);
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(stream),
+            )
+                .into_response()
+        }
         OpenAiMode::HangFirst => {
             // One chunk, delayed far beyond any test idle timeout.
             let stream = futures_util::stream::once(async {
@@ -312,6 +330,18 @@ pub enum MollyMode {
     /// An image service: text in, image out, real progress, no
     /// region edits. Results are PNG bytes.
     ImageService,
+    /// Capabilities explicitly list only non-GLB outputs.
+    NoGlbOutput,
+    /// Capabilities omit the output list entirely (empty).
+    OmittedOutputs,
+    /// POST answers 500 after recording; GET job also fails.
+    UnknownSubmissionUnreachableGet,
+    /// Result download is delayed (post-download cancellation tests).
+    SlowResult,
+    /// GET job answers an unrecognized status string.
+    GarbageStatus,
+    /// First POST answers a 307 redirect to the same endpoint.
+    RedirectSubmit,
 }
 
 #[derive(Debug, Clone)]
@@ -385,6 +415,8 @@ async fn molly_capabilities(State(state): State<Arc<MollyState>>) -> Response {
         MollyMode::ImageOnly => (&["image"], &["glb"]),
         MollyMode::UnknownCapabilities => (&[], &["glb"]),
         MollyMode::ImageService => (&["text"], &["image"]),
+        MollyMode::NoGlbOutput => (&["text", "image"], &["image"]),
+        MollyMode::OmittedOutputs => (&["text", "image"], &[]),
         _ => (&["text", "image"], &["glb", "image"]),
     };
     Json(json!({
@@ -414,7 +446,17 @@ async fn molly_submit(State(state): State<Arc<MollyState>>, Json(body): Json<Val
         cancelled: false,
     };
     state.jobs.lock().await.insert(id.clone(), job);
-    if state.mode == MollyMode::UnknownSubmission && count == 1 {
+    if state.mode == MollyMode::RedirectSubmit && count == 1 {
+        return (
+            StatusCode::TEMPORARY_REDIRECT,
+            [(header::LOCATION, "/molly/v1/jobs")],
+        )
+            .into_response();
+    }
+    if (state.mode == MollyMode::UnknownSubmission
+        || state.mode == MollyMode::UnknownSubmissionUnreachableGet)
+        && count == 1
+    {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": "response lost"})),
@@ -426,7 +468,9 @@ async fn molly_submit(State(state): State<Arc<MollyState>>, Json(body): Json<Val
 
 async fn molly_get_job(State(state): State<Arc<MollyState>>, Path(id): Path<String>) -> Response {
     state.get_jobs.fetch_add(1, Ordering::SeqCst);
-    if state.mode == MollyMode::AlwaysFailGet {
+    if state.mode == MollyMode::AlwaysFailGet
+        || state.mode == MollyMode::UnknownSubmissionUnreachableGet
+    {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": "down"})),
@@ -437,6 +481,9 @@ async fn molly_get_job(State(state): State<Arc<MollyState>>, Path(id): Path<Stri
     let Some(job) = jobs.get_mut(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "no such job"}))).into_response();
     };
+    if state.mode == MollyMode::GarbageStatus {
+        return Json(json!({"id": id, "status": "banana"})).into_response();
+    }
     if job.cancelled {
         return Json(json!({"id": id, "status": "cancelled"})).into_response();
     }
@@ -471,9 +518,42 @@ async fn molly_delete_job(
     Json(json!({"id": id, "status": "cancelled"})).into_response()
 }
 
+/// Encoder-produced 1x1 RGBA PNG fixture (a hand-typed base64 blob
+/// previously shipped here did not decode).
+pub fn fixture_png_1x1() -> Vec<u8> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().expect("png fixture header");
+    writer
+        .write_image_data(&[200u8, 30, 30, 255])
+        .expect("png fixture data");
+    drop(writer);
+    bytes
+}
+
+#[cfg(test)]
+mod fixture_tests {
+    use super::fixture_png_1x1;
+    use std::io::Cursor;
+
+    #[test]
+    fn image_service_png_fixture_decodes() {
+        let bytes = fixture_png_1x1();
+        let decoder = png::Decoder::new(Cursor::new(&bytes));
+        let mut reader = decoder.read_info().expect("png header parses");
+        let mut out = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut out).expect("png frame decodes");
+        assert_eq!((info.width, info.height), (1, 1));
+        assert_eq!(&out[..4], &[200, 30, 30, 255]);
+    }
+}
+
 async fn molly_result(State(state): State<Arc<MollyState>>, Path(id): Path<String>) -> Response {
-    // Result bytes are rebuilt here so the handler needs no extra state.
-    let _ = &state;
+    if state.mode == MollyMode::SlowResult {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
     let jobs = state.jobs.lock().await;
     let Some(job) = jobs.get(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "no such job"}))).into_response();
@@ -483,13 +563,11 @@ async fn molly_result(State(state): State<Arc<MollyState>>, Path(id): Path<Strin
     }
     if state.mode == MollyMode::ImageService {
         // A real 1x1 PNG so image-version handling sees image bytes.
-        use base64::Engine as _;
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(
-                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
-            )
-            .expect("png fixture");
-        return ([(header::CONTENT_TYPE, "image/png")], Bytes::from(png)).into_response();
+        return (
+            [(header::CONTENT_TYPE, "image/png")],
+            Bytes::from(fixture_png_1x1()),
+        )
+            .into_response();
     }
     let bytes = build_cube_glb(1.0);
     (
@@ -507,6 +585,10 @@ pub enum ComfyMode {
     Normal,
     /// History never contains output (cancellation tests).
     NeverFinishes,
+    /// POST /prompt answers 200 with an unreadable body.
+    GarbagePromptReply,
+    /// History succeeds terminally with only a PNG output (no GLB).
+    SuccessWithoutGlb,
 }
 
 struct ComfyState {
@@ -563,6 +645,13 @@ impl MockComfyServer {
 
 async fn comfy_prompt(State(state): State<Arc<ComfyState>>, Json(body): Json<Value>) -> Response {
     *state.last_prompt_body.lock().await = Some(body);
+    if state.mode == ComfyMode::GarbagePromptReply {
+        return (
+            [(header::CONTENT_TYPE, "text/plain")],
+            Bytes::from_static(b"not json at all"),
+        )
+            .into_response();
+    }
     Json(json!({"prompt_id": "comfy-1", "number": 1, "node_errors": {}})).into_response()
 }
 
@@ -573,6 +662,19 @@ async fn comfy_history(
     let poll = state.history_polls.fetch_add(1, Ordering::SeqCst) + 1;
     if state.mode == ComfyMode::NeverFinishes || poll <= 1 {
         return Json(json!({})).into_response();
+    }
+    if state.mode == ComfyMode::SuccessWithoutGlb {
+        return Json(json!({
+            prompt_id: {
+                "outputs": {
+                    "3": {"files": [
+                        {"filename": "preview.png", "subfolder": "", "type": "output"}
+                    ]}
+                },
+                "status": {"status_str": "success", "completed": true}
+            }
+        }))
+        .into_response();
     }
     Json(json!({
         prompt_id: {

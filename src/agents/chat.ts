@@ -107,6 +107,7 @@ export interface ImageCardRecord {
   workspaceId: string;
   assetId: string | null;
   versionId: string | null;
+  approvedVersionId: string | null;
   state: string;
   stage: string;
   progressPercent: number | null;

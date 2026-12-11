@@ -38,14 +38,41 @@ const MAX_POLL_FAILURES: u32 = 5;
 
 /// Renders `{{prompt}}` (JSON-escaped for a string context) and
 /// `{{seed}}` (a bare number) placeholders in a workflow template.
+/// Substitution is a single pass over the template itself: text
+/// inserted from the prompt is never rescanned, so placeholder-like
+/// text in the description (a literal `{{seed}}`, say) survives
+/// untouched instead of being replaced.
 pub fn render_workflow_template(template: &str, prompt: &str, seed: u64) -> String {
     let escaped = serde_json::to_string(prompt).unwrap_or_else(|_| "\"\"".to_string());
     let inner = &escaped[1..escaped.len().saturating_sub(1)];
-    template
-        .replace("{{prompt}}", inner)
-        .replace("{{ prompt }}", inner)
-        .replace("{{seed}}", &seed.to_string())
-        .replace("{{ seed }}", &seed.to_string())
+    let seed_text = seed.to_string();
+    let tokens: [(&str, &str); 4] = [
+        ("{{prompt}}", inner),
+        ("{{ prompt }}", inner),
+        ("{{seed}}", &seed_text),
+        ("{{ seed }}", &seed_text),
+    ];
+    let mut out = String::with_capacity(template.len() + inner.len());
+    let mut rest = template;
+    loop {
+        // Earliest token occurrence in the remaining template.
+        let mut earliest: Option<(usize, &str, &str)> = None;
+        for (token, replacement) in tokens {
+            if let Some(pos) = rest.find(token) {
+                if earliest.is_none_or(|(at, _, _)| pos < at) {
+                    earliest = Some((pos, token, replacement));
+                }
+            }
+        }
+        let Some((pos, token, replacement)) = earliest else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        out.push_str(replacement);
+        rest = &rest[pos + token.len()..];
+    }
+    out
 }
 
 /// Deterministic seed from the client-chosen job id, so a retried
@@ -89,6 +116,17 @@ pub fn extract_glb_file(history: &Value, prompt_id: &str) -> Option<(String, Str
         }
     }
     None
+}
+
+/// True when a history entry is terminal and successful. An absent
+/// or unfinished entry is neither success nor error: keep polling.
+pub fn history_succeeded(history: &Value, prompt_id: &str) -> bool {
+    history
+        .get(prompt_id)
+        .and_then(|entry| entry.get("status"))
+        .and_then(|status| status.get("status_str"))
+        .and_then(Value::as_str)
+        == Some("success")
 }
 
 /// True when a history entry reports a failed execution.
@@ -170,6 +208,7 @@ impl ComfyUiGenerationProvider {
         prompt: &str,
         seed: u64,
         client_id: &str,
+        on_submission_unknown: &Arc<dyn Fn() + Send + Sync>,
     ) -> Result<String, GenerationError> {
         let rendered = render_workflow_template(&self.template, prompt, seed);
         let workflow: Value = serde_json::from_str(&rendered).map_err(|_| {
@@ -184,28 +223,42 @@ impl ComfyUiGenerationProvider {
             "prompt": workflow,
             "client_id": client_id,
         });
-        let response = self.http.post(&url).json(&body).send().await.map_err(|_| {
-            GenerationError::Message(
-                "Molly couldn't reach that service. Check the address in \
+        let response = match self.http.post(&url).json(&body).send().await {
+            Ok(response) => response,
+            Err(_) => {
+                // The prompt may have been accepted before the
+                // connection failed: record the outcome as unknown
+                // (never an automatic resubmission).
+                on_submission_unknown();
+                return Err(GenerationError::Message(
+                    "Molly couldn't reach that service. Check the address in \
                      Settings → Models and that the service is running."
-                    .to_string(),
-            )
-        })?;
+                        .to_string(),
+                ));
+            }
+        };
         if !response.status().is_success() {
+            // A definite answer: the service rejected the prompt.
+            // Confirmed rejections are not unknown submissions.
             let status = response.status();
             let _ = response.bytes().await;
             return Err(GenerationError::Message(net::plain_status_error(status)));
         }
-        let value: Value = response.json().await.map_err(|_| {
-            GenerationError::Message(
-                "That service answered in a way Molly couldn't read.".to_string(),
-            )
-        })?;
+        let value: Value = match response.json().await {
+            Ok(value) => value,
+            Err(_) => {
+                on_submission_unknown();
+                return Err(GenerationError::Message(
+                    "That service answered in a way Molly couldn't read.".to_string(),
+                ));
+            }
+        };
         value
             .get("prompt_id")
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| {
+                on_submission_unknown();
                 GenerationError::Message(
                     "That service didn't confirm the job. Please try again.".to_string(),
                 )
@@ -242,6 +295,15 @@ impl ComfyUiGenerationProvider {
                     }
                     if let Some(file) = extract_glb_file(&history, prompt_id) {
                         return Ok(file);
+                    }
+                    if history_succeeded(&history, prompt_id) {
+                        // Terminal and successful, yet no GLB output:
+                        // waiting longer cannot produce one.
+                        return Err(GenerationError::Message(
+                            "That service finished without making a model Molly \
+                             could use. Nothing was saved over your earlier work."
+                                .to_string(),
+                        ));
                     }
                     progress(GenerationProgress {
                         stage: "Creating your model…".to_string(),
@@ -318,7 +380,8 @@ impl GenerationProvider for ComfyUiGenerationProvider {
         request: &GenerationRequest,
         cancelled: &AtomicBool,
         progress: &ProgressCallback,
-        _on_submission_unknown: &Arc<dyn Fn() + Send + Sync>,
+        on_submission_unknown: &Arc<dyn Fn() + Send + Sync>,
+        _lease_check: &Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Vec<u8>, GenerationError> {
         if cancelled.load(Ordering::SeqCst) {
             return Err(GenerationError::Cancelled);
@@ -344,7 +407,12 @@ impl GenerationProvider for ComfyUiGenerationProvider {
             percent: None,
         });
         let prompt_id = self
-            .submit_prompt(&prompt, seed, &request.external_job_id)
+            .submit_prompt(
+                &prompt,
+                seed,
+                &request.external_job_id,
+                on_submission_unknown,
+            )
             .await?;
         let (filename, subfolder, file_type) =
             self.poll_history(&prompt_id, cancelled, progress).await?;
@@ -423,8 +491,9 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let progress: ProgressCallback = Arc::new(|_| {});
         let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let lease: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
         let bytes = provider
-            .generate_glb(&request, &cancelled, &progress, &hook)
+            .generate_glb(&request, &cancelled, &progress, &hook, &lease)
             .await
             .expect("glb bytes");
         assert!(bytes.starts_with(b"glTF"));
@@ -444,9 +513,10 @@ mod tests {
         let request = GenerationRequest::text("a slow house", "job-comfy-2");
         let progress: ProgressCallback = Arc::new(|_| {});
         let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let lease: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
         let handle = tokio::spawn(async move {
             provider
-                .generate_glb(&request, &flag, &progress, &hook)
+                .generate_glb(&request, &flag, &progress, &hook, &lease)
                 .await
         });
         for _ in 0..100 {
@@ -463,5 +533,95 @@ mod tests {
             .expect_err("cancelled expected");
         assert!(matches!(error, GenerationError::Cancelled));
         assert!(server.interrupt_count().await >= 1, "POST /interrupt sent");
+    }
+
+    #[test]
+    fn template_substitution_never_rewrites_inserted_prompt_text() {
+        let rendered =
+            render_workflow_template(&test_template(), "a {{seed}} and {{ prompt }} in words", 42);
+        let parsed: Value = serde_json::from_str(&rendered).expect("valid json");
+        assert_eq!(
+            parsed["1"]["inputs"]["text"], "a {{seed}} and {{ prompt }} in words",
+            "placeholder-like description text is preserved verbatim"
+        );
+        assert_eq!(parsed["2"]["inputs"]["seed"], "42");
+    }
+
+    #[tokio::test]
+    async fn terminal_success_without_glb_is_a_plain_error_not_endless_polling() {
+        let server = MockComfyServer::start(ComfyMode::SuccessWithoutGlb).await;
+        let provider = ComfyUiGenerationProvider::new(&server.base_url(), test_template())
+            .expect("provider")
+            .with_poll_interval(Duration::from_millis(10));
+        let request = GenerationRequest::text("a house", "job-comfy-noglb");
+        let cancelled = AtomicBool::new(false);
+        let progress: ProgressCallback = Arc::new(|_| {});
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let lease: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            provider.generate_glb(&request, &cancelled, &progress, &hook, &lease),
+        )
+        .await
+        .expect("must not poll forever")
+        .expect_err("no GLB in a finished entry");
+        let message = error.to_string();
+        assert!(
+            message.contains("without making a model"),
+            "message: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_prompt_reply_records_submission_unknown() {
+        let server = MockComfyServer::start(ComfyMode::GarbagePromptReply).await;
+        let provider = ComfyUiGenerationProvider::new(&server.base_url(), test_template())
+            .expect("provider")
+            .with_poll_interval(Duration::from_millis(10));
+        let unknown = Arc::new(AtomicBool::new(false));
+        let hook = {
+            let unknown = unknown.clone();
+            Arc::new(move || unknown.store(true, Ordering::SeqCst)) as Arc<dyn Fn() + Send + Sync>
+        };
+        let lease: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
+        let request = GenerationRequest::text("a house", "job-comfy-garbage");
+        let cancelled = AtomicBool::new(false);
+        let progress: ProgressCallback = Arc::new(|_| {});
+        let error = provider
+            .generate_glb(&request, &cancelled, &progress, &hook, &lease)
+            .await
+            .expect_err("garbage reply fails");
+        assert!(
+            error.to_string().contains("couldn't read"),
+            "error: {error}"
+        );
+        assert!(
+            unknown.load(Ordering::SeqCst),
+            "an unreadable accepted reply is recorded unknown"
+        );
+    }
+
+    #[tokio::test]
+    async fn unreachable_prompt_send_records_submission_unknown() {
+        let provider = ComfyUiGenerationProvider::new("http://127.0.0.1:1", test_template())
+            .expect("provider")
+            .with_poll_interval(Duration::from_millis(10));
+        let unknown = Arc::new(AtomicBool::new(false));
+        let hook = {
+            let unknown = unknown.clone();
+            Arc::new(move || unknown.store(true, Ordering::SeqCst)) as Arc<dyn Fn() + Send + Sync>
+        };
+        let lease: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
+        let request = GenerationRequest::text("a house", "job-comfy-dead");
+        let cancelled = AtomicBool::new(false);
+        let progress: ProgressCallback = Arc::new(|_| {});
+        let _ = provider
+            .generate_glb(&request, &cancelled, &progress, &hook, &lease)
+            .await
+            .expect_err("dead service fails");
+        assert!(
+            unknown.load(Ordering::SeqCst),
+            "a failed send may have been accepted: recorded unknown"
+        );
     }
 }
