@@ -31,6 +31,15 @@ export interface ConnectionTestResult {
   ok: boolean;
   message: string;
   models: CatalogModel[];
+  allModels: CatalogModel[];
+  listedCount: number;
+  unfiltered: boolean;
+}
+
+/** Result of a fetch: picker models plus every listed model. */
+export interface CatalogFetchResult {
+  models: CatalogModel[];
+  allModels: CatalogModel[];
   listedCount: number;
   unfiltered: boolean;
 }
@@ -53,17 +62,39 @@ export function roleOf(profile: ProfileDto): string | null {
   return typeof role === "string" ? role : null;
 }
 
+/**
+ * Whether a profile belongs on a card: chat profiles only on the
+ * chat card; generation profiles only on the card matching their
+ * saved role. Legacy profiles with no role show on the picture
+ * card only (the first card they fit); a not-yet-split “both”
+ * profile shows on both generation cards until the backend
+ * migration splits it — it is never silently shared after that.
+ */
+export function profileBelongsToSlot(profile: ProfileDto, slot: Slot): boolean {
+  if (slot === "chat") return profile.kind === "chat";
+  if (profile.kind !== "generation") return false;
+  const role = roleOf(profile);
+  if (role === "both") return true;
+  if (slot === "image") return role === "image" || role === null;
+  return role === "model";
+}
+
+/** The profiles a card's Connection dropdown may list. */
+export function candidatesForSlot(profiles: ProfileDto[], slot: Slot): ProfileDto[] {
+  return profiles.filter((p) => profileBelongsToSlot(p, slot));
+}
+
 export function defaultSlotIds(profiles: ProfileDto[]): SlotIds {
-  const chats = profiles.filter((p) => p.kind === "chat");
   const generation = profiles.filter((p) => p.kind === "generation");
   const image =
-    generation.find((p) => ["image", "both"].includes(roleOf(p) ?? "")) ??
-    generation.find((p) => p.adapter !== "workflow") ??
-    generation[0];
+    generation.find((p) => roleOf(p) === "image") ??
+    generation.find((p) => roleOf(p) === null) ??
+    generation.find((p) => roleOf(p) === "both");
   const model =
-    generation.find((p) => ["model", "both"].includes(roleOf(p) ?? "")) ?? generation[0];
+    generation.find((p) => roleOf(p) === "model") ??
+    generation.find((p) => roleOf(p) === "both");
   return {
-    chat: chats[0]?.id ?? "",
+    chat: candidatesForSlot(profiles, "chat")[0]?.id ?? "",
     image: image?.id ?? "",
     model: model?.id ?? "",
   };
@@ -111,7 +142,12 @@ export function initialConnectionType(
       ? "local"
       : "openai-compatible";
   }
-  if (slot === "image") return "protocol";
+  if (slot === "image") {
+    if (typeof options.connectionType === "string" && options.connectionType) {
+      return options.connectionType;
+    }
+    return profile?.adapter === "openai" ? "openai" : "protocol";
+  }
   return profile?.adapter === "workflow" ? "workflow" : "protocol";
 }
 
@@ -157,6 +193,16 @@ export const UNREPORTED_VISION_NOTE =
 
 export function catalogHasUnreported(models: CatalogModel[]): boolean {
   return models.some((m) => m.source === UNREPORTED_SOURCE);
+}
+
+/** The plain note under an unfiltered picker, per card kind. */
+export function catalogNoteFor(slot: Slot, models: CatalogModel[]): string | null {
+  if (!catalogHasUnreported(models)) return null;
+  if (slot === "chat") return UNREPORTED_VISION_NOTE;
+  if (slot === "image") {
+    return "This service doesn't say which models make pictures. Pick one you know can.";
+  }
+  return "This service doesn't say which models make 3D models. Pick one you know can.";
 }
 
 export interface ModelOption {
@@ -222,54 +268,60 @@ export function chatCatalogMessage(args: {
 }): string {
   const unfiltered = args.unfiltered ?? catalogHasUnreported(args.models);
   const count = args.models.length;
-  if (args.listedCount !== null) {
-    const listed = args.listedCount;
-    if (listed === 0) {
-      return "That service listed no models Molly can use yet — add one by hand below, then Save.";
-    }
-    if (unfiltered) {
-      return listed === count
-        ? `That service listed ${listed} model(s). ${UNREPORTED_VISION_NOTE}`
-        : `That service listed ${listed} model(s), ${count} of them look like chat models. ${UNREPORTED_VISION_NOTE}`;
-    }
-    return `That service listed ${listed} model(s), ${count} can see pictures — pick one above, then Save.`;
-  }
-  if (count === 0) {
-    return "That service listed no picture-capable models Molly can use — add one by hand below, then Save.";
-  }
+  const listed = args.listedCount ?? count;
+  if (listed === 0) return "That service listed no models.";
   if (unfiltered) {
-    return `Molly found ${count} model(s) there. ${UNREPORTED_VISION_NOTE}`;
+    return listed === count
+      ? `${count} models listed.`
+      : `Listed ${listed}; ${count} look like chat models.`;
   }
-  return `Molly found ${count} model(s) that can see pictures — pick one above, then Save.`;
+  return listed === count
+    ? `${count} can see pictures.`
+    : `Listed ${listed}; ${count} can see pictures.`;
 }
 
-/** The generation status sentence for one fetched list. */
-export function generationCatalogMessage(models: CatalogModel[]): string {
-  if (models.length === 0) {
-    return "That service listed no models. Add one by hand below.";
+/** Short generation status line for one fetched/tested list. */
+export function generationCatalogMessage(args: {
+  kind: "image" | "model";
+  models: CatalogModel[];
+  listedCount?: number | null;
+  unfiltered?: boolean;
+}): string {
+  const count = args.models.length;
+  const listed = args.listedCount ?? count;
+  if (listed === 0) return "That service listed no models.";
+  const unfiltered = args.unfiltered ?? catalogHasUnreported(args.models);
+  if (unfiltered) {
+    return listed === count
+      ? `${count} models listed.`
+      : `Listed ${listed}; ${count} models.`;
   }
-  return `Molly found ${models.length} model(s) from that service — pick one above, then Save.`;
+  const label = args.kind === "image" ? "image models" : "3D models";
+  return listed === count
+    ? `${count} ${label}.`
+    : `Listed ${listed}; ${count} ${label}.`;
 }
 
-/** Status after an explicit Fetch (not a test, not a save). */
+/** Status after an explicit Fetch or a Save-triggered fetch. */
 export function fetchedCatalogStatus(
-  kind: "chat" | "generation",
+  kind: "chat" | "image" | "model",
   models: CatalogModel[],
+  listedCount: number | null = null,
+  unfiltered?: boolean,
 ): string {
   return kind === "chat"
-    ? chatCatalogMessage({ listedCount: null, models })
-    : generationCatalogMessage(models);
+    ? chatCatalogMessage({ listedCount, models, unfiltered })
+    : generationCatalogMessage({ kind, models, listedCount, unfiltered });
 }
 
 /**
- * Status after Test connection. Chat counts come from the same
- * structured result that filled the picker; generation keeps the
- * service's own sentence but rebuilds its model count from the
- * returned list, so the words and the picker cannot disagree.
+ * Status after Test connection: one short line built from the
+ * same structured counts that filled the picker. Workflow and
+ * no-list results keep the backend's own sentence.
  */
 export function connectionTestStatus(
   result: ConnectionTestResult,
-  kind: "chat" | "generation",
+  kind: "chat" | "image" | "model",
   adapter?: string,
 ): string {
   if (!result.ok) return result.message;
@@ -280,7 +332,12 @@ export function connectionTestStatus(
       unfiltered: result.unfiltered,
     })}`;
   }
-  if (adapter === "workflow" || result.models.length === 0) return result.message;
-  const head = result.message.split(" Molly found")[0];
-  return `${head} Molly found ${result.models.length} model(s) there — pick one above, then Save.`;
+  if (adapter === "workflow") return result.message;
+  if (result.listedCount === 0 && result.models.length === 0) return result.message;
+  return `Connected. ${generationCatalogMessage({
+    kind,
+    models: result.models,
+    listedCount: result.listedCount,
+    unfiltered: result.unfiltered,
+  })}`;
 }

@@ -1,13 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
   buildModelOptions,
+  candidatesForSlot,
   cardStateFromProfile,
   catalogHasUnreported,
   catalogKeyFor,
+  catalogNoteFor,
   chatCatalogMessage,
   connectionTestStatus,
+  defaultSlotIds,
   fetchedCatalogStatus,
+  generationCatalogMessage,
   hydrateCardState,
+  profileBelongsToSlot,
   profileIdForForm,
   resolvePickerValue,
   transientCatalogKey,
@@ -99,21 +104,21 @@ describe("Bug 2: unfiltered fallback counts and note agree with the picker", () 
       models: unfiltered,
       unfiltered: true,
     });
-    expect(message).toContain("listed 11 model(s), 3 of them look like chat models");
-    expect(message).toContain(UNREPORTED_VISION_NOTE);
-    expect(message).not.toContain("can see pictures — pick");
+    expect(message).toBe("Listed 11; 3 look like chat models.");
+    // The plain note lives under the picker, not in the status line.
+    expect(catalogNoteFor("chat", unfiltered)).toBe(UNREPORTED_VISION_NOTE);
     const testStatus = connectionTestStatus(
       {
         ok: true,
         message: "Connected. Molly can see 11 model(s) there.",
         models: unfiltered,
+        allModels: unfiltered,
         listedCount: 11,
         unfiltered: true,
       },
       "chat",
     );
-    expect(testStatus).not.toContain("Molly can see 11");
-    expect(testStatus).toContain(UNREPORTED_VISION_NOTE);
+    expect(testStatus).toBe("Connected. Listed 11; 3 look like chat models.");
   });
 
   it("filtered lists report listed vs picture-capable from the same result", () => {
@@ -123,19 +128,17 @@ describe("Bug 2: unfiltered fallback counts and note agree with the picker", () 
         ok: true,
         message: "Connected. Molly can see 3 model(s) there.",
         models: filtered,
+        allModels: filtered,
         listedCount: 3,
         unfiltered: false,
       },
       "chat",
     );
-    expect(status).toContain("listed 3 model(s), 2 can see pictures");
-    expect(status).not.toContain("Molly can see 3");
+    expect(status).toBe("Connected. Listed 3; 2 can see pictures.");
     expect(catalogHasUnreported(filtered)).toBe(false);
-    expect(fetchedCatalogStatus("chat", filtered)).toBe(
-      "Molly found 2 model(s) that can see pictures — pick one above, then Save.",
-    );
-    expect(fetchedCatalogStatus("chat", unfiltered)).toContain(UNREPORTED_VISION_NOTE);
-    expect(fetchedCatalogStatus("chat", [])).toContain("no picture-capable models");
+    expect(fetchedCatalogStatus("chat", filtered)).toBe("2 can see pictures.");
+    expect(fetchedCatalogStatus("chat", unfiltered)).toBe("3 models listed.");
+    expect(fetchedCatalogStatus("chat", [])).toBe("That service listed no models.");
   });
 });
 
@@ -148,6 +151,7 @@ describe("Bug 3: picker contents after Test connection", () => {
         model("muse-ember-1.1", "unreported"),
         model("muse-spark-1.3", "unreported"),
       ],
+      allModels: [],
       listedCount: 2,
       unfiltered: true,
     };
@@ -175,13 +179,14 @@ describe("Bug 3: picker contents after Test connection", () => {
         ok: true,
         message: "Connected. That service takes a written description. Molly found 99 model(s) there — pick one above, then Save.",
         models: [model("picture-model-a", "provider"), model("picture-model-b", "provider")],
+        allModels: [],
         listedCount: 2,
         unfiltered: false,
       },
-      "generation",
+      "image",
       "protocol",
     );
-    expect(status).toContain("found 2 model(s)");
+    expect(status).toBe("Connected. 2 image models.");
     expect(status).not.toContain("99");
   });
 
@@ -200,18 +205,68 @@ describe("Bug 3: picker contents after Test connection", () => {
       const options = buildModelOptions("", shape.models);
       expect(options.length).toBeGreaterThan(0);
       const status = connectionTestStatus(
-        { ok: true, message: "Connected.", models: shape.models, listedCount: shape.listedCount, unfiltered: shape.unfiltered },
+        { ok: true, message: "Connected.", models: shape.models, allModels: [], listedCount: shape.listedCount, unfiltered: shape.unfiltered },
         "chat",
       );
       // The count the status claims for the picker is the picker size.
       if (shape.unfiltered) {
-        expect(status).toContain(`listed ${shape.listedCount} model(s)`);
-        expect(status).toContain(UNREPORTED_VISION_NOTE);
+        expect(status).toBe(`Connected. ${shape.listedCount} models listed.`);
+        expect(catalogNoteFor("chat", shape.models)).toBe(UNREPORTED_VISION_NOTE);
       } else {
         expect(status).toContain(`${shape.models.length} can see pictures`);
       }
       expect(options.map((o) => o.modelId)).toEqual(shape.models.map((m) => m.modelId));
     }
+  });
+
+  it("per-card isolation: each card lists and defaults only its own profiles", () => {
+    const gen = (id: string, role?: string): ProfileDto =>
+      profile({
+        id,
+        kind: "generation",
+        optionsJson: role ? JSON.stringify({ role }) : "{}",
+      });
+    const chatP = profile({ id: "chat-1" });
+    const imageP = gen("img-1", "image");
+    const modelP = gen("mod-1", "model");
+    const legacy = gen("legacy-1");
+    const all = [chatP, imageP, modelP, legacy];
+    expect(candidatesForSlot(all, "chat").map((p) => p.id)).toEqual(["chat-1"]);
+    expect(candidatesForSlot(all, "image").map((p) => p.id)).toEqual(["img-1", "legacy-1"]);
+    expect(candidatesForSlot(all, "model").map((p) => p.id)).toEqual(["mod-1"]);
+    expect(profileBelongsToSlot(imageP, "model")).toBe(false);
+    expect(profileBelongsToSlot(modelP, "image")).toBe(false);
+    // Legacy no-role shows on the picture card only.
+    expect(profileBelongsToSlot(legacy, "image")).toBe(true);
+    expect(profileBelongsToSlot(legacy, "model")).toBe(false);
+    const defaults = defaultSlotIds(all);
+    expect(defaults).toEqual({ chat: "chat-1", image: "img-1", model: "mod-1" });
+    // And with only a legacy profile, the 3D card starts empty.
+    expect(defaultSlotIds([legacy]).model).toBe("");
+    expect(defaultSlotIds([legacy]).image).toBe("legacy-1");
+  });
+
+  it("per-card filtered pickers and short status lines (image/3D)", () => {
+    const images = [model("muse-image-1.0", "provider")];
+    expect(buildModelOptions("", images).map((m) => m.modelId)).toEqual(["muse-image-1.0"]);
+    expect(generationCatalogMessage({ kind: "image", models: images, listedCount: 11 })).toBe(
+      "Listed 11; 1 image models.",
+    );
+    const models3d = [model("trellis-3d", "id-type"), model("mesh-gen", "id-type")];
+    expect(generationCatalogMessage({ kind: "model", models: models3d, listedCount: 5 })).toBe(
+      "Listed 5; 2 3D models.",
+    );
+    expect(catalogNoteFor("image", models3d)).toBeNull();
+    const full = [model("chat-a", "unreported"), model("chat-b", "unreported")];
+    expect(catalogNoteFor("image", full)).toContain("which models make pictures");
+    expect(catalogNoteFor("model", full)).toContain("which models make 3D models");
+    expect(
+      connectionTestStatus(
+        { ok: true, message: "Connected.", models: images, allModels: [], listedCount: 11, unfiltered: false },
+        "image",
+        "openai",
+      ),
+    ).toBe("Connected. Listed 11; 1 image models.");
   });
 
   it("unsaved forms use a per-slot transient catalog key", () => {

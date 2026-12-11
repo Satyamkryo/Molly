@@ -4,18 +4,20 @@ import SettingsHeader from "./SettingsHeader";
 import { getTokenBudget, setTokenBudget } from "../agents/chat";
 import {
   buildModelOptions,
+  candidatesForSlot,
   cardStateFromProfile,
-  catalogHasUnreported,
   catalogKeyFor,
+  catalogNoteFor,
   connectionTestStatus,
   defaultSlotIds,
   fetchedCatalogStatus,
   hydrateCardState,
+  profileBelongsToSlot,
   profileIdForForm,
   resolvePickerValue,
   transientCatalogKey,
-  UNREPORTED_VISION_NOTE,
   upsertProfile,
+  type CatalogFetchResult,
   type CatalogModel,
   type ConnectionTestResult,
   type ProfileDto,
@@ -83,8 +85,8 @@ interface SlotCardProps {
   candidates: ProfileDto[];
   selectedId: string;
   catalog: CatalogModel[];
+  allCatalog: CatalogModel[];
   busy: boolean;
-  sharedNote: string | null;
   statusText: string | null;
   testOk: boolean | null;
   nonce: number;
@@ -104,8 +106,8 @@ function SlotCard(props: SlotCardProps) {
     candidates,
     selectedId,
     catalog,
+    allCatalog,
     busy,
-    sharedNote,
     statusText,
     testOk,
     onSelectConnection,
@@ -126,6 +128,7 @@ function SlotCard(props: SlotCardProps) {
   const [workflowPath, setWorkflowPath] = useState<string>(initial.workflowPath);
   const [manualModel, setManualModel] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [showAll, setShowAll] = useState(false);
 
   // Hydrate when the profile this card shows changes identity.
   // Saving remounts the card before the refreshed profile list
@@ -141,7 +144,9 @@ function SlotCard(props: SlotCardProps) {
       connectionType,
       workflowPath,
     });
+    const identityChanged = hydratedIdRef.current !== hydratedId;
     hydratedIdRef.current = hydratedId;
+    if (identityChanged) setShowAll(false);
     if (state.label !== label) setLabel(state.label);
     if (state.baseUrl !== baseUrl) setBaseUrl(state.baseUrl);
     if (state.modelId !== modelId) setModelId(state.modelId);
@@ -171,8 +176,9 @@ function SlotCard(props: SlotCardProps) {
           ? { text: "Not connected", tone: "muted" }
           : { text: "Saved", tone: "success" };
 
-  const modelOptions = buildModelOptions(modelId, catalog);
-  const unreported = catalogHasUnreported(catalog);
+  const pickerCatalog = showAll && allCatalog.length > 0 ? allCatalog : catalog;
+  const modelOptions = buildModelOptions(modelId, pickerCatalog);
+  const catalogNote = catalogNoteFor(slot, catalog);
 
   return (
     <section className="model-card" aria-label={info.title}>
@@ -184,7 +190,6 @@ function SlotCard(props: SlotCardProps) {
         <span className={`badge badge-${badge.tone}`}>{badge.text}</span>
       </div>
       <p className="model-card-intro">{info.intro}</p>
-      {sharedNote ? <p className="model-card-note">{sharedNote}</p> : null}
       {candidates.length > 0 || profile ? (
         <div className="model-field">
           <label htmlFor={`${slot}-connection`}>Connection</label>
@@ -229,14 +234,12 @@ function SlotCard(props: SlotCardProps) {
           ) : slot === "image" ? (
             <select
               id={`${slot}-connection-type`}
-              value="protocol"
+              value={connectionType}
+              onChange={(e) => setConnectionType(e.target.value)}
               aria-label="Image connection type"
-              disabled
             >
+              <option value="openai">OpenAI-compatible endpoint</option>
               <option value="protocol">Molly service protocol</option>
-              <option value="workflow" disabled>
-                Workflow server adapter (makes 3D models, not pictures)
-              </option>
             </select>
           ) : (
             <select
@@ -263,7 +266,9 @@ function SlotCard(props: SlotCardProps) {
                   ? "http://localhost:1234/v1"
                   : "https://your-endpoint.example/v1"
                 : slot === "image"
-                  ? "http://localhost:8000"
+                  ? connectionType === "openai"
+                    ? "https://your-endpoint.example/v1"
+                    : "http://localhost:8000"
                   : "Paste the endpoint your service shows after it starts"
             }
             aria-label={`${info.title} ${info.urlLabel}`}
@@ -303,9 +308,7 @@ function SlotCard(props: SlotCardProps) {
               ))}
             </select>
             <span className="model-field-hint">
-              {unreported
-                ? UNREPORTED_VISION_NOTE
-                : "Only models that accept image input are listed."}
+              {catalogNote ?? "Only models that accept image input are listed."}
             </span>
           </div>
         ) : catalog.length > 0 ? (
@@ -324,9 +327,20 @@ function SlotCard(props: SlotCardProps) {
                 </option>
               ))}
             </select>
-            <span className="model-field-hint">
-              Fetched from your service when you saved its key.
-            </span>
+            {catalogNote ? (
+              <span className="model-field-hint">{catalogNote}</span>
+            ) : null}
+            {allCatalog.length > catalog.length ? (
+              <label className="model-field-hint">
+                <input
+                  type="checkbox"
+                  checked={showAll}
+                  onChange={(e) => setShowAll(e.target.checked)}
+                  aria-label="Show all models"
+                />{" "}
+                Show all models
+              </label>
+            ) : null}
           </div>
         ) : (
           <div className="model-field">
@@ -463,13 +477,13 @@ function SlotCard(props: SlotCardProps) {
 /**
  * Settings → Models: the three connection cards (vision chat model,
  * image generation, 3D asset generation) over the Milestone 2
- * backend. The two generation cards share the generation profiles,
- * told apart by the role saved on the profile; a single saved
- * service can answer for both cards.
+ * backend. Each card owns its profiles: a connection saved on one
+ * card never appears in, or is reused by, another card.
  */
 export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
   const [profiles, setProfiles] = useState<ProfileDto[]>([]);
   const [catalogs, setCatalogs] = useState<Record<string, CatalogModel[]>>({});
+  const [allCatalogs, setAllCatalogs] = useState<Record<string, CatalogModel[]>>({});
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [selected, setSelected] = useState<SlotIds>({ chat: "", image: "", model: "" });
@@ -491,7 +505,8 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
         const defaults = defaultSlotIds(list);
         (Object.keys(next) as Slot[]).forEach((slot) => {
           const exists =
-            next[slot] !== "" && list.some((p) => p.id === next[slot]);
+            next[slot] !== "" &&
+            list.some((p) => p.id === next[slot] && profileBelongsToSlot(p, slot));
           if (!exists) next[slot] = defaults[slot];
           if (next[slot] === "" && defaults[slot]) next[slot] = defaults[slot];
         });
@@ -510,6 +525,7 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
           }),
       );
       setCatalogs(Object.fromEntries(entries));
+      setAllCatalogs({});
       setLoaded(true);
     } catch {
       setLoaded(true);
@@ -535,15 +551,12 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
     if (busy) return;
     setBusy(true);
     try {
-      const otherSlot: Slot | null =
-        slot === "image" ? "model" : slot === "model" ? "image" : null;
-      const shared = otherSlot !== null && form.id !== "" && form.id === selected[otherSlot];
       const options: Record<string, unknown> =
         slot === "chat"
           ? { connectionType: form.connectionType }
           : {
-              role: shared ? "both" : slot,
-              connectionType: slot === "image" ? "protocol" : form.connectionType,
+              role: slot,
+              connectionType: form.connectionType,
               ...(slot === "model" &&
               form.connectionType === "workflow" &&
               form.workflowPath
@@ -551,7 +564,11 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
                 : {}),
             };
       const adapter =
-        slot === "model" && form.connectionType === "workflow" ? "workflow" : "protocol";
+        slot === "model" && form.connectionType === "workflow"
+          ? "workflow"
+          : slot === "image" && form.connectionType === "openai"
+            ? "openai"
+            : "protocol";
       const saved = await invoke<ProfileDto>("save_profile", {
         input: {
           id: form.id || null,
@@ -577,25 +594,27 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
       await load();
       setNonce((n) => n + 1);
       onChanged();
-      setStatus(
-        saved.id,
-        slot === "chat"
-          ? form.modelId.trim()
-            ? `Saved. Molly will chat with ${form.modelId.trim()} on ${saved.label} now.`
-            : "Saved. Fetch its models, pick one above, then Save again."
-          : "Saved. Use “Test connection” to check that service answers.",
-      );
+      if (slot === "chat" && form.modelId.trim()) {
+        setStatus(
+          saved.id,
+          `Molly will chat with ${form.modelId.trim()} on ${saved.label} now.`,
+        );
+      }
       // Setting an API key (or saving with one already stored)
       // auto-fetches the service's models into the picker above.
       const keySet = Boolean(form.apiKey.trim()) || saved.hasKey;
       if (slot === "chat") {
         try {
-          const models = await invoke<CatalogModel[]>("fetch_model_catalog", {
+          const result = await invoke<CatalogFetchResult>("fetch_model_catalog", {
             profileId: saved.id,
           });
-          setCatalogs((prev) => ({ ...prev, [saved.id]: models }));
+          setCatalogs((prev) => ({ ...prev, [saved.id]: result.models }));
+          setAllCatalogs((prev) => ({ ...prev, [saved.id]: result.allModels }));
           if (!form.modelId.trim()) {
-            setStatus(saved.id, `Saved. ${fetchedCatalogStatus("chat", models)}`);
+            setStatus(
+              saved.id,
+              fetchedCatalogStatus("chat", result.models, result.listedCount, result.unfiltered),
+            );
           }
         } catch (error) {
           setStatus(
@@ -605,13 +624,15 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
         }
       } else if (keySet) {
         try {
-          const models = await invoke<CatalogModel[]>("fetch_generation_models", {
+          const result = await invoke<CatalogFetchResult>("fetch_generation_models", {
             profileId: saved.id,
           });
-          setCatalogs((prev) => ({ ...prev, [saved.id]: models }));
-          if (models.length > 0) {
-            setStatus(saved.id, `Saved. ${fetchedCatalogStatus("generation", models)}`);
-          }
+          setCatalogs((prev) => ({ ...prev, [saved.id]: result.models }));
+          setAllCatalogs((prev) => ({ ...prev, [saved.id]: result.allModels }));
+          setStatus(
+            saved.id,
+            fetchedCatalogStatus(slot, result.models, result.listedCount, result.unfiltered),
+          );
         } catch (error) {
           setStatus(saved.id, `Saved. ${String(error)}`);
         }
@@ -649,9 +670,17 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
   // the status line counts from.
   const test = async (slot: Slot, form: CardForm) => {
     const statusKey = form.id || slot;
-    const kind = slot === "chat" ? "chat" : "generation";
+    const kind = slot === "chat" ? "chat" : slot === "image" ? "image" : "model3d";
     const adapter =
-      slot === "model" && form.connectionType === "workflow" ? "workflow" : "protocol";
+      slot === "chat"
+        ? "protocol"
+        : slot === "image"
+          ? form.connectionType === "openai"
+            ? "openai"
+            : "protocol"
+          : form.connectionType === "workflow"
+            ? "workflow"
+            : "protocol";
     setStatus(statusKey, "Checking…");
     try {
       const result = await invoke<ConnectionTestResult>("test_profile", {
@@ -668,7 +697,13 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
           [catalogKeyFor(form.id || null, slot)]: result.models,
         }));
       }
-      setStatus(statusKey, connectionTestStatus(result, kind, adapter));
+      if (result.ok && result.allModels.length > 0) {
+        setAllCatalogs((prev) => ({
+          ...prev,
+          [catalogKeyFor(form.id || null, slot)]: result.allModels,
+        }));
+      }
+      setStatus(statusKey, connectionTestStatus(result, slot, adapter));
     } catch (error) {
       setTestOk((prev) => ({ ...prev, [statusKey]: false }));
       setStatus(statusKey, String(error));
@@ -699,16 +734,17 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
       (Object.keys(selected) as Slot[]).find((s) => selected[s] === profile.id) ??
       (profile.kind === "chat" ? "chat" : "model");
     try {
-      const models = await invoke<CatalogModel[]>(
+      const result = await invoke<CatalogFetchResult>(
         slot === "chat" ? "fetch_model_catalog" : "fetch_generation_models",
         {
           profileId: profile.id,
         },
       );
-      setCatalogs((prev) => ({ ...prev, [profile.id]: models }));
+      setCatalogs((prev) => ({ ...prev, [profile.id]: result.models }));
+      setAllCatalogs((prev) => ({ ...prev, [profile.id]: result.allModels }));
       setStatus(
         profile.id,
-        fetchedCatalogStatus(slot === "chat" ? "chat" : "generation", models),
+        fetchedCatalogStatus(slot, result.models, result.listedCount, result.unfiltered),
       );
     } catch (error) {
       setStatus(profile.id, String(error));
@@ -724,7 +760,7 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
         profileId: profile.id,
       });
       setCatalogs((prev) => ({ ...prev, [profile.id]: models }));
-      setStatus(profile.id, `Added “${modelId}”. Pick it above, then Save.`);
+      setStatus(profile.id, `Added “${modelId}”.`);
     } catch (error) {
       setStatus(profile.id, String(error));
     } finally {
@@ -759,27 +795,12 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
 
   const profileFor = (slot: Slot): ProfileDto | null => {
     const id = selected[slot];
-    return profiles.find((p) => p.id === id) ?? null;
+    const found = profiles.find((p) => p.id === id) ?? null;
+    // A profile saved on another card is never shown here.
+    return found && profileBelongsToSlot(found, slot) ? found : null;
   };
 
-  const candidatesFor = (slot: Slot): ProfileDto[] => {
-    if (slot === "chat") return profiles.filter((p) => p.kind === "chat");
-    if (slot === "image")
-      return profiles.filter((p) => p.kind === "generation" && p.adapter !== "workflow");
-    return profiles.filter((p) => p.kind === "generation");
-  };
-
-  const sharedNote = (slot: Slot): string | null => {
-    if (slot === "chat") return null;
-    const mine = profileFor(slot);
-    const other = profileFor(slot === "image" ? "model" : "image");
-    if (mine && other && mine.id === other.id) {
-      return slot === "image"
-        ? "This same connection also makes 3D models."
-        : "This same connection also makes reference pictures.";
-    }
-    return null;
-  };
+  const candidatesFor = (slot: Slot): ProfileDto[] => candidatesForSlot(profiles, slot);
 
   const renderCard = (slot: Slot) => {
     const profile = profileFor(slot);
@@ -795,8 +816,12 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
             ? catalogs[profile.id] ?? []
             : catalogs[transientCatalogKey(slot)] ?? []
         }
+        allCatalog={
+          profile
+            ? allCatalogs[profile.id] ?? []
+            : allCatalogs[transientCatalogKey(slot)] ?? []
+        }
         busy={busy}
-        sharedNote={sharedNote(slot)}
         statusText={profile ? statusByProfile[profile.id] ?? null : statusByProfile[slot] ?? null}
         testOk={profile ? testOk[profile.id] ?? null : testOk[slot] ?? null}
         nonce={nonce}
@@ -804,6 +829,11 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
           setSelected((prev) => ({ ...prev, [slot]: id }));
           if (id === "") {
             setCatalogs((prev) => {
+              const next = { ...prev };
+              delete next[transientCatalogKey(slot)];
+              return next;
+            });
+            setAllCatalogs((prev) => {
               const next = { ...prev };
               delete next[transientCatalogKey(slot)];
               return next;

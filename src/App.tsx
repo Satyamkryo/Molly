@@ -220,15 +220,20 @@ export default function App() {
   );
   const generation3dProfileId = useMemo(() => {
     const gen = profiles.filter((p) => p.kind === "generation");
-    const roled = gen.find((p) => {
+    const roleOf = (p: ProfileSummary): unknown => {
       try {
-        const opts = JSON.parse(p_options(p)) as Record<string, unknown>;
-        return opts.role === "model" || opts.role === "both";
+        return (JSON.parse(p_options(p)) as Record<string, unknown>).role;
       } catch {
-        return false;
+        return undefined;
       }
-    });
-    return (roled ?? gen[0])?.id ?? null;
+    };
+    // This card's own profiles only: a picture-card profile is
+    // never silently used for 3D models. Legacy no-role profiles
+    // still count (they answer for both until split by role).
+    const own =
+      gen.find((p) => roleOf(p) === "model" || roleOf(p) === "both") ??
+      gen.find((p) => roleOf(p) === undefined || roleOf(p) === null);
+    return own?.id ?? null;
   }, [profiles]);
   function p_options(p: ProfileSummary): string {
     return (p as ProfileSummary & { optionsJson?: string }).optionsJson ?? "{}";
