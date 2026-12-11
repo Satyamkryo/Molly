@@ -752,6 +752,103 @@ mod tests {
         assert!(!rendered.contains("do-not-print"), "leaked: {rendered}");
     }
 
+    /// Follow-up A: five differently shaped `/models` lists (plus
+    /// a boolean-switch shape) must all end with a picker list
+    /// that agrees with the listed count — never empty while
+    /// models were found, whatever spelling the provider uses.
+    #[test]
+    fn five_model_list_shapes_never_empty_the_picker_when_models_exist() {
+        use crate::models::catalog_from_raw;
+
+        fn run(body: serde_json::Value) -> crate::models::CatalogSelection {
+            let raw = parse_model_list(&body);
+            catalog_from_raw(raw.iter().map(|m| (m.id.as_str(), m.vision)))
+        }
+        fn ids(selection: &crate::models::CatalogSelection) -> Vec<&str> {
+            selection
+                .candidates
+                .iter()
+                .map(|c| c.model_id.as_str())
+                .collect()
+        }
+
+        // 1. Modalities as string arrays.
+        let s1 = run(serde_json::json!({"data": [
+            {"id": "vision-a", "input_modalities": ["text", "image"]},
+            {"id": "text-only-b", "input_modalities": ["text"]},
+            {"id": "gpt-4o", "input_modalities": ["text", "image"]},
+        ]}));
+        assert!(!s1.unfiltered);
+        assert_eq!(s1.listed_count, 3);
+        assert_eq!(ids(&s1), vec!["vision-a", "gpt-4o"]);
+        assert!(!s1.candidates.is_empty());
+
+        // 2. Modalities as objects.
+        let s2 = run(serde_json::json!({"data": [
+            {"id": "vision-a", "modalities": [{"type": "image"}, {"type": "text"}]},
+            {"id": "text-only-b", "modalities": [{"modality": "text"}]},
+            {"id": "vision-c", "input": [{"name": "image"}]},
+        ]}));
+        assert!(!s2.unfiltered);
+        assert_eq!(s2.listed_count, 3);
+        assert_eq!(ids(&s2), vec!["vision-a", "vision-c"]);
+
+        // 3. A capabilities object (booleans + nested input list).
+        let s3 = run(serde_json::json!({"data": [
+            {"id": "vision-a", "capabilities": {"vision": true}},
+            {"id": "text-only-b", "capabilities": {"vision": false}},
+            {"id": "vision-c", "capabilities": {"input": ["text", "image"]}},
+        ]}));
+        assert!(!s3.unfiltered);
+        assert_eq!(s3.listed_count, 3);
+        assert_eq!(ids(&s3), vec!["vision-a", "vision-c"]);
+
+        // 4. No modality info at all, with non-chat ids mixed in:
+        // the unfiltered fallback offers the chat-like ones.
+        let s4 = run(serde_json::json!({"data": [
+            {"id": "chat-a"},
+            {"id": "someone/chat-b"},
+            {"id": "example-embedding-model"},
+            {"id": "example-tts-voice"},
+            {"id": "example-text-to-image"},
+            {"id": "example-moderation"},
+            {"id": "example-reranker"},
+        ]}));
+        assert!(s4.unfiltered);
+        assert_eq!(s4.listed_count, 7);
+        assert_eq!(ids(&s4), vec!["chat-a", "someone/chat-b"]);
+        assert!(s4.candidates.iter().all(|c| c.source == "unreported"));
+
+        // 5. Explicit text-only mixed with unknowns: filtered
+        // rule — known-list unknowns in, mystery unknowns out.
+        let s5 = run(serde_json::json!({"data": [
+            {"id": "text-only-b", "input_modalities": ["text"]},
+            {"id": "muse-ember-1.1"},
+            {"id": "mystery-model"},
+            {"id": "vision-a", "supported_input_types": ["image", "text"]},
+        ]}));
+        assert!(!s5.unfiltered);
+        assert_eq!(s5.listed_count, 4);
+        assert_eq!(ids(&s5), vec!["muse-ember-1.1", "vision-a"]);
+
+        // 6. Boolean switches and an architecture string modality.
+        let s6 = run(serde_json::json!({"data": [
+            {"id": "vision-a", "supports_vision": true},
+            {"id": "vision-b", "image_input": true},
+            {"id": "text-only-b", "supports_vision": false},
+            {"id": "vision-c", "architecture": {"modality": "text+image"}},
+        ]}));
+        assert!(!s6.unfiltered);
+        assert_eq!(s6.listed_count, 4);
+        assert_eq!(ids(&s6), vec!["vision-a", "vision-b", "vision-c"]);
+
+        // Known-vision ids are a bonus, never the only path: the
+        // no-info shape above filled the picker with ids that are
+        // in no built-in list at all.
+        assert!(!crate::models::is_known_vision_model("chat-a"));
+        assert!(!s4.candidates.is_empty());
+    }
+
     #[tokio::test]
     async fn model_list_reports_input_types() {
         let server = MockOpenAiServer::start(OpenAiMode::Normal).await;

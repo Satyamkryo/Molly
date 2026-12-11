@@ -185,6 +185,35 @@ describe("Bug 3: picker contents after Test connection", () => {
     expect(status).not.toContain("99");
   });
 
+  it("every provider shape leaves options whose count matches the status", () => {
+    const shapes: { models: CatalogModel[]; listedCount: number; unfiltered: boolean }[] = [
+      // String-array modalities, filtered.
+      { models: [model("vision-a", "provider", true)], listedCount: 2, unfiltered: false },
+      // Object modalities / capabilities, filtered.
+      { models: [model("vision-a", "provider", true), model("gpt-4o", "builtin", true)], listedCount: 3, unfiltered: false },
+      // No modality info at all: unfiltered fallback.
+      { models: [model("chat-a", "unreported"), model("chat-b", "unreported")], listedCount: 2, unfiltered: true },
+      // Mixed explicit text-only + unknown known-list hit.
+      { models: [model("muse-ember-1.1", "builtin", true)], listedCount: 3, unfiltered: false },
+    ];
+    for (const shape of shapes) {
+      const options = buildModelOptions("", shape.models);
+      expect(options.length).toBeGreaterThan(0);
+      const status = connectionTestStatus(
+        { ok: true, message: "Connected.", models: shape.models, listedCount: shape.listedCount, unfiltered: shape.unfiltered },
+        "chat",
+      );
+      // The count the status claims for the picker is the picker size.
+      if (shape.unfiltered) {
+        expect(status).toContain(`listed ${shape.listedCount} model(s)`);
+        expect(status).toContain(UNREPORTED_VISION_NOTE);
+      } else {
+        expect(status).toContain(`${shape.models.length} can see pictures`);
+      }
+      expect(options.map((o) => o.modelId)).toEqual(shape.models.map((m) => m.modelId));
+    }
+  });
+
   it("unsaved forms use a per-slot transient catalog key", () => {
     expect(transientCatalogKey("chat")).toBe("new:chat");
     expect(catalogKeyFor(null, "chat")).toBe("new:chat");
