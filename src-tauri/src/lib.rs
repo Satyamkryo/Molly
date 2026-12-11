@@ -317,7 +317,8 @@ async fn generation_backend(
         let caps = provider.capabilities();
         return Ok((Arc::new(WorkflowModelBackend { provider }), caps));
     }
-    let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?;
+    let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?
+        .with_model(profile.model_id.clone());
     let caps = client.capabilities().await.map_err(|e| e.to_string())?;
     Ok((Arc::new(ProtocolModelBackend { client }), caps))
 }
@@ -946,7 +947,8 @@ fn generation_provider_for(
             Ok(Arc::new(provider))
         }
         _ => {
-            let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?;
+            let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?
+                .with_model(profile.model_id.clone());
             Ok(Arc::new(
                 service_protocol::provider::ProtocolGenerationProvider::with_planner(
                     client,
@@ -1630,7 +1632,8 @@ async fn start_reference_image(
         );
     }
     let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
-    let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?;
+    let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?
+        .with_model(profile.model_id.clone());
     let brief_text = agents::brief::load_brief(&state.store, &workspace_id)?
         .map(|b| agents::roles::prompt_from_brief(&b))
         .unwrap_or_else(|| "a reference picture for this workspace".to_string());
@@ -1702,7 +1705,8 @@ async fn comment_on_image(
         );
     }
     let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
-    let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?;
+    let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?
+        .with_model(profile.model_id.clone());
     let sink = delivery_sink(app);
     state.core.deliver_event(
         DeliveryEvent::for_card(

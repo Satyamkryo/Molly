@@ -208,6 +208,9 @@ impl ModelBackend for ProtocolModelBackend {
             prompt,
             images: image_base64.map(|i| vec![i]).unwrap_or_default(),
             params,
+            // The client's configured model (from the profile)
+            // rides along in submit_job when set.
+            model: None,
         };
         self.client
             .submit_and_wait(
@@ -799,6 +802,7 @@ impl ConversationCore {
             prompt: Some(artist_prompt.clone()),
             images: source_image.map(|i| vec![i]).unwrap_or_default(),
             params,
+            model: None,
         };
 
         let seen_percent: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));

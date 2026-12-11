@@ -151,8 +151,14 @@ def run_job(job):
         if DEMO_CUBE:
             result = demo_cube_glb()
         else:
+            # Hand the selected model to the backend inside params
+            # (only when Molly sent one) so generate_glb can pick
+            # its model without a signature change.
+            params = dict(job["params"])
+            if job.get("model"):
+                params["model"] = job["model"]
             result = generate_glb(
-                job["prompt"], job["images"], job["params"], cancelled
+                job["prompt"], job["images"], params, cancelled
             )
         if cancelled.is_set():
             return  # cancelled mid-flight: discard the result
@@ -211,6 +217,9 @@ class Handler(BaseHTTPRequestHandler):
             # percentage (the client reports stage names only).
             "progress": None,
             "error": job["error"],
+            # Echo the model Molly selected on the profile, when
+            # the submission carried one (older clients omit it).
+            "model": job.get("model"),
         }
         return view
 
@@ -264,6 +273,10 @@ class Handler(BaseHTTPRequestHandler):
                     "prompt": body.get("prompt"),
                     "images": body.get("images") or [],
                     "params": body.get("params") or {},
+                    # Optional selected model (omitted by older
+                    # clients); a real backend picks its model
+                    # from this when present.
+                    "model": body.get("model"),
                     "polls": 0,
                     "cancelled": False,
                     "cancel_event": threading.Event(),
@@ -272,7 +285,9 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 jobs[job_id] = job
             threading.Thread(target=run_job, args=(job,), daemon=True).start()
-            return self._send_json(202, {"id": job_id, "status": "queued"})
+            return self._send_json(
+                202, {"id": job_id, "status": "queued", "model": job["model"]}
+            )
         return self._send_json(404, {"error": "not found"})
 
     def do_DELETE(self):

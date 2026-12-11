@@ -164,6 +164,11 @@ pub struct SubmitJobRequest {
     /// Base64-encoded reference images.
     pub images: Vec<String>,
     pub params: Value,
+    /// The model selected on the generation profile, when one is
+    /// set. Sent as the optional top-level `model` field; falls
+    /// back to the client's configured model, and omitted entirely
+    /// when neither is set so older services keep working.
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -255,6 +260,9 @@ pub struct MollyServiceClient {
     /// redirecting endpoint can never replay the buffered job body.
     http_submit: reqwest::Client,
     api_key: Option<String>,
+    /// Model selected on the profile this client was built for;
+    /// sent on submissions when set (see `SubmitJobRequest.model`).
+    model: Option<String>,
     poll_interval: Duration,
 }
 
@@ -266,6 +274,7 @@ impl fmt::Debug for MollyServiceClient {
                 "api_key",
                 &self.api_key.as_ref().map(|_| crate::secrets::masked("key")),
             )
+            .field("model", &self.model)
             .field("poll_interval", &self.poll_interval)
             .finish()
     }
@@ -290,8 +299,22 @@ impl MollyServiceClient {
             http,
             http_submit,
             api_key,
+            model: None,
             poll_interval: Duration::from_millis(500),
         })
+    }
+
+    /// Sets the model selected on the profile this client serves.
+    /// Blank counts as unset. Submissions carry it as the optional
+    /// top-level `model` field.
+    pub fn with_model(mut self, model: Option<String>) -> Self {
+        self.model = model.filter(|m| !m.trim().is_empty());
+        self
+    }
+
+    /// The configured model, if any.
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
     }
 
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
@@ -342,12 +365,24 @@ impl MollyServiceClient {
     /// resubmitting.
     pub async fn submit_job(&self, request: &SubmitJobRequest) -> Result<RemoteJob, ProtocolError> {
         let url = net::join_url(&self.base_url, "/molly/v1/jobs");
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "id": request.id,
             "prompt": request.prompt,
             "images": request.images,
             "params": request.params,
         });
+        // Optional top-level model: the request's own selection
+        // wins, then the client's configured model. Omitted when
+        // neither is set so older services see the original body.
+        let model = request
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .or(self.model.as_deref());
+        if let Some(model) = model {
+            body["model"] = Value::String(model.to_string());
+        }
         // No-redirect client: a 3xx answer is a definite response
         // from this endpoint (handled below), never a replay of the
         // buffered body to another target.
@@ -744,6 +779,7 @@ mod tests {
             prompt: Some("a wooden cup".to_string()),
             images: Vec::new(),
             params: serde_json::json!({}),
+            model: None,
         }
     }
 
@@ -766,6 +802,65 @@ mod tests {
                 .any(|p| p.percent == Some(50)),
             "progress stages reported: {:?}",
             seen.lock().expect("lock")
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_body_includes_the_selected_model_when_set() {
+        let server = MockMollyServer::start(MollyMode::Normal).await;
+        let client = client(&server.base_url()).with_model(Some("chosen-3d".to_string()));
+        let (progress, _seen) = progress_sink();
+        let cancelled = AtomicBool::new(false);
+        client
+            .submit_and_wait(&request("job-model"), &cancelled, &progress, None, None)
+            .await
+            .expect("result bytes");
+        let submitted = server.last_submission().await.expect("submission");
+        assert_eq!(
+            submitted["model"].as_str(),
+            Some("chosen-3d"),
+            "client model sent to the service: {submitted}"
+        );
+
+        // A per-request model wins over the client's configured one.
+        let mut override_request = request("job-model-override");
+        override_request.model = Some("request-model".to_string());
+        client
+            .submit_and_wait(&override_request, &cancelled, &progress, None, None)
+            .await
+            .expect("result bytes");
+        let submitted = server.last_submission().await.expect("submission");
+        assert_eq!(submitted["model"].as_str(), Some("request-model"));
+    }
+
+    #[tokio::test]
+    async fn submit_body_omits_model_when_none_is_selected() {
+        let server = MockMollyServer::start(MollyMode::Normal).await;
+        let (progress, _seen) = progress_sink();
+        let cancelled = AtomicBool::new(false);
+
+        // No client model: the field is absent entirely, so older
+        // services see the original submission body.
+        client(&server.base_url())
+            .submit_and_wait(&request("job-nomodel"), &cancelled, &progress, None, None)
+            .await
+            .expect("result bytes");
+        let submitted = server.last_submission().await.expect("submission");
+        assert!(
+            submitted.get("model").is_none(),
+            "no model key when none selected: {submitted}"
+        );
+
+        // A blank client model counts as unset too.
+        client(&server.base_url())
+            .with_model(Some("   ".to_string()))
+            .submit_and_wait(&request("job-blank"), &cancelled, &progress, None, None)
+            .await
+            .expect("result bytes");
+        let submitted = server.last_submission().await.expect("submission");
+        assert!(
+            submitted.get("model").is_none(),
+            "blank model omitted: {submitted}"
         );
     }
 

@@ -65,7 +65,7 @@ impl GenerationProvider for ProtocolGenerationProvider {
         let _action: ResidencyAction = self.planner.plan(&GenerationStep {
             profile_id: self.profile_id.clone(),
             adapter: "protocol".to_string(),
-            model_id: None,
+            model_id: self.client.model().map(str::to_string),
             local: false,
         });
 
@@ -125,6 +125,9 @@ impl GenerationProvider for ProtocolGenerationProvider {
                 Route::Text => Vec::new(),
             },
             params: request.params.clone(),
+            // The client's configured model (from the profile)
+            // rides along in submit_job when set.
+            model: None,
         };
 
         self.client
@@ -251,5 +254,56 @@ mod tests {
             .await
             .expect("omitted outputs are not an explicit inability");
         assert!(bytes.starts_with(b"glTF"));
+    }
+
+    /// Records the model_id of every step it is asked to plan.
+    struct RecordingPlanner(Arc<std::sync::Mutex<Vec<Option<String>>>>);
+
+    impl ResidencyPlanner for RecordingPlanner {
+        fn plan(&self, step: &GenerationStep) -> ResidencyAction {
+            self.0.lock().expect("lock").push(step.model_id.clone());
+            ResidencyAction::None
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_passes_the_selected_model_to_planner_and_service() {
+        let server = MockMollyServer::start(MollyMode::Normal).await;
+        let client = MollyServiceClient::new(&server.base_url(), None)
+            .expect("client")
+            .with_model(Some("chosen-3d".to_string()))
+            .with_poll_interval(std::time::Duration::from_millis(10));
+        let planned: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = ProtocolGenerationProvider::with_planner(
+            client,
+            Arc::new(RecordingPlanner(planned.clone())),
+            "profile-1".to_string(),
+        );
+        let request = GenerationRequest {
+            prompt: Some("a red wagon".to_string()),
+            image_base64: vec![],
+            external_job_id: "job-model".to_string(),
+            params: serde_json::json!({}),
+        };
+        let cancelled = AtomicBool::new(false);
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let lease: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
+        let bytes = provider
+            .generate_glb(&request, &cancelled, &noop_progress(), &hook, &lease)
+            .await
+            .expect("generates");
+        assert!(bytes.starts_with(b"glTF"));
+        assert_eq!(
+            planned.lock().expect("lock").clone(),
+            vec![Some("chosen-3d".to_string())],
+            "residency planner sees the selected model"
+        );
+        let submitted = server.last_submission().await.expect("submission");
+        assert_eq!(
+            submitted["model"].as_str(),
+            Some("chosen-3d"),
+            "service receives the selected model: {submitted}"
+        );
     }
 }

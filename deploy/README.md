@@ -31,7 +31,12 @@ only to that address (no hosted fallback).
 | `GET /molly/v1/jobs/{id}/result` | The finished GLB bytes |
 
 Submission body: `{"id": "...", "prompt": "..." | null,
-"images": ["<base64>", ...], "params": {...}}`. Submissions are
+"images": ["<base64>", ...], "params": {...}}`, plus an optional
+top-level `"model": "..."` when the user picked a model on the
+connection profile in Settings → Models — sent only when a model
+is selected, omitted otherwise so older services keep working.
+Use it to select which of your models handles the job, and echo
+it back as `"model"` in the job status replies. Submissions are
 idempotent by `id`: if the same id arrives again, return the
 existing job instead of running twice.
 
