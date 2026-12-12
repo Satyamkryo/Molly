@@ -230,7 +230,7 @@ pub fn save_profile(
         Ok(saved) => saved,
         Err(error) => {
             if new_key.is_some() {
-                restore_key(&profile_id, previous_key.as_deref(), secrets);
+                let _ = restore_key(&profile_id, previous_key.as_deref(), secrets);
             }
             return Err(error.to_string());
         }
@@ -246,9 +246,21 @@ pub fn save_profile(
     if let Some(previous) = previous_profile {
         if previous.base_url != saved.base_url || previous.adapter != saved.adapter {
             if let Err(error) = store.replace_catalog(&saved.id, Vec::new()) {
+                // Profile rollback stays best-effort (the store write
+                // just succeeded once, so a retry usually lands); the
+                // credential restore result is reported, without
+                // exposing either key value.
                 let _ = store.upsert_profile(previous);
                 if new_key.is_some() {
-                    restore_key(&profile_id, previous_key.as_deref(), secrets);
+                    if let Err(key_error) =
+                        restore_key(&profile_id, previous_key.as_deref(), secrets)
+                    {
+                        return Err(format!(
+                            "Molly couldn't finish saving that connection just now ({error}). \
+                             The connection itself was restored, but its saved key needs \
+                             checking in Settings → Models ({key_error})."
+                        ));
+                    }
                 }
                 return Err(format!(
                     "Molly couldn't finish saving that connection just now ({error}). \
@@ -276,17 +288,22 @@ fn saved_key_before(profile_id: &str, secrets: &dyn SecretStore) -> Result<Optio
     }
 }
 
-/// Best-effort key restore after a failed profile write: put the
-/// previous key back, or remove the just-written one if there was
-/// none before.
-fn restore_key(profile_id: &str, previous: Option<&str>, secrets: &dyn SecretStore) {
+/// Key restore after a failed profile write: put the previous key
+/// back, or remove the just-written one if there was none before.
+/// The result is returned so callers can report incomplete
+/// credential recovery; key values never appear in errors.
+fn restore_key(
+    profile_id: &str,
+    previous: Option<&str>,
+    secrets: &dyn SecretStore,
+) -> Result<(), String> {
     match previous {
-        Some(key) => {
-            let _ = secrets.set_secret(&secret_name(profile_id), key);
-        }
-        None => {
-            let _ = secrets.delete_secret(&secret_name(profile_id));
-        }
+        Some(key) => secrets
+            .set_secret(&secret_name(profile_id), key)
+            .map_err(|e| e.to_string()),
+        None => secrets
+            .delete_secret(&secret_name(profile_id))
+            .map_err(|e| e.to_string()),
     }
 }
 

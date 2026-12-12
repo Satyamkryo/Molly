@@ -262,7 +262,14 @@ fn name_and_address_together(haystack: &str, name: &str, address: &str) -> bool 
     }
     const WINDOW: usize = 500;
     let name_positions = find_substring_positions(haystack, name);
-    let addr_positions = find_substring_positions(haystack, address);
+    // The address counts only as whole URL tokens (trailing-slash
+    // normalized), so a longer URL merely containing the proposed
+    // address as a prefix contributes no position here.
+    let wanted = crate::net::normalize_base_url(address);
+    let addr_positions: Vec<usize> = whole_url_spans(haystack, &wanted)
+        .iter()
+        .map(|(s, _)| *s)
+        .collect();
     // Both lists ascend, so a linear two-pointer scan preserves the
     // 500-byte acceptance rule without the quadratic pairing.
     let (mut i, mut j) = (0usize, 0usize);
@@ -282,42 +289,80 @@ fn name_and_address_together(haystack: &str, name: &str, address: &str) -> bool 
     false
 }
 
+/// Strips one layer of surrounding wrappers (quotes/brackets) and
+/// trailing sentence punctuation from a whitespace-delimited token.
+/// Only paired outer wrappers are removed, so brackets inside an
+/// IPv6 host (`http://[::1]:8000`) are never touched. Shared by the
+/// exact-address check and the distinct-address count so both paths
+/// preserve and compare the same tokens.
+fn clean_url_token(raw: &str) -> &str {
+    let mut t = raw;
+    loop {
+        let stripped = t.trim_end_matches(['.', ',', ';', '!', ':']);
+        let b = stripped.as_bytes();
+        if stripped.len() >= 2
+            && matches!(b[0], b'"' | b'\'' | b'<' | b'(' | b'[' | b'{')
+            && matches!(
+                b[stripped.len() - 1],
+                b'"' | b'\'' | b'>' | b')' | b']' | b'}'
+            )
+        {
+            t = &stripped[1..stripped.len() - 1];
+        } else {
+            t = stripped;
+            break;
+        }
+    }
+    t
+}
+
+/// Byte spans of whole-URL tokens in `haystack` that normalize to
+/// `wanted_normalized`, using the shared cleaner plus base-URL
+/// normalization (so a trailing slash is insignificant). Proximity
+/// is measured from these matched spans, while authorization still
+/// compares the exact normalized host and path, so different URLs
+/// stay rejected.
+fn whole_url_spans(haystack: &str, wanted_normalized: &str) -> Vec<(usize, usize)> {
+    if wanted_normalized.is_empty() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    for token in haystack.split_whitespace() {
+        let Some(rel) = haystack[offset..].find(token) else {
+            break;
+        };
+        let start = offset + rel;
+        let cleaned = clean_url_token(token);
+        if !cleaned.is_empty() && crate::net::normalize_base_url(cleaned) == wanted_normalized {
+            let inner = token.find(cleaned).unwrap_or(0);
+            spans.push((start + inner, start + inner + cleaned.len()));
+        }
+        offset = start + token.len();
+    }
+    spans
+}
+
 /// True when `address` appears in `user_text` as a whole URL token,
-/// not as a substring or prefix of a longer URL. Whitespace delimits
-/// tokens; surrounding quotes/brackets and trailing sentence
-/// punctuation are ignored, and a trailing slash is insignificant
-/// (both sides go through base-URL normalization). Comparison stays
+/// not as a substring or prefix of a longer URL. Comparison stays
 /// case-sensitive: a differently cased path or query is a different
 /// endpoint, and scheme/host case differences are not accepted
 /// either.
 fn address_mentioned_exact(user_text: &str, address: &str) -> bool {
     let wanted = crate::net::normalize_base_url(address.trim());
-    if wanted.is_empty() {
-        return false;
-    }
-    for raw in user_text.split_whitespace() {
-        let token = raw.trim_matches(['"', '\'', '<', '>', '(', ')', '[', ']', '{', '}']);
-        let token = token.trim_end_matches(['.', ',', ';', '!', ':']);
-        if token.is_empty() {
-            continue;
-        }
-        if crate::net::normalize_base_url(token) == wanted {
-            return true;
-        }
-    }
-    false
+    !whole_url_spans(user_text, &wanted).is_empty()
 }
 
 /// How many distinct service addresses the turn names (normalized
-/// URL tokens starting with http(s)://). More than one means the
-/// turn discusses multiple connections, so no single proposed
-/// combination auto-authorizes.
+/// whole-URL tokens starting with http(s)://, same tokenization as
+/// the exact-address check). More than one means the turn discusses
+/// multiple connections, so no single proposed combination
+/// auto-authorizes.
 fn distinct_url_tokens(user_text: &str) -> usize {
     use std::collections::HashSet;
     let mut set = HashSet::new();
     for raw in user_text.split_whitespace() {
-        let token = raw.trim_matches(['"', '\'', '<', '>', '(', ')', '[', ']', '{', '}']);
-        let token = token.trim_end_matches(['.', ',', ';', '!', ':']);
+        let token = clean_url_token(raw);
         if token.is_empty() {
             continue;
         }
@@ -395,14 +440,14 @@ fn connection_parts_clustered(
 ) -> bool {
     const WINDOW: usize = 500;
     let name_positions = find_substring_positions(haystack, name);
-    let addr_positions = find_substring_positions(haystack, address_lower);
-    if name_positions.is_empty() || addr_positions.is_empty() {
+    // Whole-URL spans (trailing-slash normalized) locate the matched
+    // address; a longer URL containing it as a prefix yields no span.
+    let wanted = crate::net::normalize_base_url(address_lower);
+    let addr_spans = whole_url_spans(haystack, &wanted);
+    if name_positions.is_empty() || addr_spans.is_empty() {
         return false;
     }
-    let addr_spans: Vec<(usize, usize)> = addr_positions
-        .iter()
-        .map(|&p| (p, p + address_lower.len()))
-        .collect();
+    let addr_positions: Vec<usize> = addr_spans.iter().map(|(s, _)| *s).collect();
     let mut card_positions = Vec::new();
     for key in card_keywords(card) {
         for pos in find_substring_positions(haystack, key) {
@@ -3145,6 +3190,36 @@ mod tests {
             &add,
             "add a picture connection called Drawings at https://images.example/v1 and \
              another picture connection called Sketches at https://other.example/v1"
+        ));
+        // Wrapper punctuation around the URL still names it, without
+        // stripping brackets that belong to an IPv6 host.
+        assert!(app_action_consented(
+            &add,
+            "add a picture connection called Drawings at (https://images.example/v1)"
+        ));
+        let v6 = crate::agents::roles::AddConnectionRequest {
+            name: "Local".to_string(),
+            address: "http://[::1]:8000/v1".to_string(),
+            card: "chat".to_string(),
+            connection_type: None,
+        };
+        let add_v6 = AppAction::AddConnection(v6);
+        assert!(app_action_consented(
+            &add_v6,
+            "add a chat connection called Local at http://[::1]:8000/v1"
+        ));
+        // A bare IPv6 host keeps its closing bracket: it is the same
+        // endpoint, not a longer one.
+        let v6bare = crate::agents::roles::AddConnectionRequest {
+            name: "Local".to_string(),
+            address: "http://[::1]".to_string(),
+            card: "chat".to_string(),
+            connection_type: None,
+        };
+        let add_v6bare = AppAction::AddConnection(v6bare);
+        assert!(app_action_consented(
+            &add_v6bare,
+            "add a chat connection called Local at http://[::1]"
         ));
         // Card must belong to the same mention: a card word only
         // far past the 500-byte window does not consent, even though
