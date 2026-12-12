@@ -1067,17 +1067,20 @@ impl Reviewer for CreatorReviewer {
                                 .to_string())
                         } else {
                             // The repair estimate stays reserved for
-                            // admission (above) but is not yet incurred:
-                            // only add it once the repair collector
-                            // actually runs. If cancellation makes the
-                            // collector return before the provider
-                            // starts, the repair prompt/images are not
-                            // charged.
+                            // admission (above). Add it to both
+                            // accounting totals as soon as the repair
+                            // provider starts, so stream failures and
+                            // drops retain the usage charge; a cancel
+                            // before the provider starts stays uncharged.
+                            if cancelled.load(Ordering::SeqCst) {
+                                return Err(REVIEW_CANCELLED.to_string());
+                            }
+                            tokens_used += repair_estimate;
+                            release_tokens.store(tokens_used, Ordering::SeqCst);
                             match collect_reply_cancellable(&self.provider, &repair, cancelled)
                                 .await
                             {
                                 Ok(second_text) => {
-                                    tokens_used += repair_estimate;
                                     tokens_used += estimate_tokens(&second_text);
                                     release_tokens.store(tokens_used, Ordering::SeqCst);
                                     parse(&second_text)

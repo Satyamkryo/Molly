@@ -159,12 +159,19 @@ pub fn save_profile(
     let options_json = input.options_json.clone().unwrap_or_default();
 
     let now_ms = crate::clock::system_now_ms();
+    // Remember the previous endpoint to bind the catalog to this
+    // revision: a changed address/adapter starts with an empty
+    // catalog so a late fetch for the old endpoint (or the old
+    // entries themselves) can never authorize the successor's
+    // model choices.
+    let mut previous_endpoint: Option<(String, String)> = None;
     let profile = match &input.id {
         Some(existing_id) => {
             let existing = store
                 .get_profile(existing_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "That connection no longer exists. Add it again.".to_string())?;
+            previous_endpoint = Some((existing.base_url.clone(), existing.adapter.clone()));
             ConnectionProfile {
                 id: existing.id.clone(),
                 label,
@@ -228,6 +235,13 @@ pub fn save_profile(
             return Err(error.to_string());
         }
     };
+    // A new endpoint revision starts with no catalog entries: the
+    // previous endpoint's entries must not authorize the successor.
+    if let Some((old_base, old_adapter)) = previous_endpoint {
+        if old_base != saved.base_url || old_adapter != saved.adapter {
+            let _ = store.replace_catalog(&saved.id, Vec::new());
+        }
+    }
     Ok(saved)
 }
 
@@ -559,6 +573,12 @@ pub struct RedactedConnection {
     /// Plain kind: "chat", "reference pictures", "3D models", or
     /// "reference pictures and 3D models".
     pub kind: String,
+    /// Saved role ("image", "model", "both", or none for legacy).
+    /// Carried only to mirror the resolver's priority (an explicit
+    /// role="model" wins over a legacy no-role workflow for 3D);
+    /// never shown to the user.
+    #[serde(skip)]
+    pub role: Option<String>,
     /// A saved profile exists for this service.
     pub connected: bool,
     /// The model the user selected for this connection, if any.
@@ -575,6 +595,7 @@ impl RedactedConnection {
         RedactedConnection {
             name: profile.label.clone(),
             kind: connection_display_kind(profile).to_string(),
+            role: profile_role(profile),
             connected: true,
             model: profile
                 .model_id
@@ -627,11 +648,13 @@ pub fn redacted_connections(store: &Store, secrets: &dyn SecretStore) -> Vec<Red
 /// built only from [`RedactedConnection`] data.
 pub fn connection_status_lines(connections: &[RedactedConnection]) -> Vec<String> {
     // Role-aware selection mirroring `resolve_image_profile` /
-    // `resolve_model_profile`, as far as the redacted kinds carry
-    // it: a dedicated card profile (exact kind) wins over an older
-    // combined/no-role entry (the combined kind) for its slot, so
-    // a legacy entry saved first cannot override the dedicated 3D
-    // (or picture) profile the resolvers would actually use.
+    // `resolve_model_profile`: a dedicated card profile (exact kind)
+    // wins over an older combined/no-role entry (the combined kind)
+    // for its slot, so a legacy entry saved first cannot override
+    // the dedicated 3D (or picture) profile the resolvers would
+    // actually use. For 3D, an explicit role="model" profile wins
+    // over a legacy no-role workflow entry even though both display
+    // as 3D-only, matching `resolve_model_profile` priority.
     let pick = |slot: &str| -> Option<usize> {
         let exact = |c: &RedactedConnection| match slot {
             "chat" => c.kind == "chat",
@@ -643,6 +666,15 @@ pub fn connection_status_lines(connections: &[RedactedConnection]) -> Vec<String
             "image" => c.kind.contains("reference pictures"),
             _ => c.kind.contains("3D models"),
         };
+        if slot == "model" {
+            // Prefer an explicit model-role 3D profile over a legacy
+            // no-role workflow with the same 3D-only display wording.
+            if let Some(index) = connections.iter().position(|c| {
+                c.kind == "3D models" && matches!(c.role.as_deref(), Some("model") | Some("both"))
+            }) {
+                return Some(index);
+            }
+        }
         connections
             .iter()
             .position(exact)
@@ -1247,6 +1279,7 @@ mod tests {
         let chat = RedactedConnection {
             name: "Meta".to_string(),
             kind: "chat".to_string(),
+            role: None,
             connected: true,
             model: Some("muse-ember-1.1".to_string()),
             key_saved: true,
@@ -1278,6 +1311,7 @@ mod tests {
         let model3d = RedactedConnection {
             name: "DrawBot".to_string(),
             kind: "3D models".to_string(),
+            role: Some("model".to_string()),
             connected: true,
             model: Some("model-3d-x".to_string()),
             key_saved: false,
@@ -1297,6 +1331,7 @@ mod tests {
         let legacy = RedactedConnection {
             name: "Fast".to_string(),
             kind: "reference pictures and 3D models".to_string(),
+            role: None,
             connected: true,
             model: Some("legacy-model".to_string()),
             key_saved: true,
@@ -1305,6 +1340,7 @@ mod tests {
         let dedicated = RedactedConnection {
             name: "Fast".to_string(),
             kind: "3D models".to_string(),
+            role: Some("model".to_string()),
             connected: true,
             model: Some("shaper-3d".to_string()),
             key_saved: true,

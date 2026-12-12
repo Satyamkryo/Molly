@@ -55,8 +55,8 @@ use agents::scheduler::{LlmScheduler, TokenBudget};
 use jobs::JobEngine;
 use secrets::SecretStore;
 use store::{
-    Asset, AssetVersion, AssetWithVersions, CatalogModel, ConnectionProfile, ExportRecord,
-    ImageCard, Message, Store, Workspace,
+    AssetWithVersions, CatalogModel, ConnectionProfile, ExportRecord, ImageCard, Message, Store,
+    Workspace,
 };
 use tauri::Emitter;
 use tools::Registry;
@@ -121,14 +121,6 @@ impl From<&jobs::Job> for JobDto {
             last_error: job.last_error.clone(),
         }
     }
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GenerateOutcome {
-    pub job: JobDto,
-    pub asset: Asset,
-    pub version: AssetVersion,
 }
 
 #[derive(Clone, Serialize)]
@@ -1057,33 +1049,6 @@ async fn list_assets(
 
 /// Builds the `generate` provider for the selected generation
 /// profile: the protocol client for a direct service, the workflow
-/// adapter for that kind of address. No profile, no placeholder:
-/// the caller explains the missing connection instead.
-fn generation_provider_for(
-    profile: &ConnectionProfile,
-    key: Option<String>,
-) -> Result<Arc<dyn tools::GenerationProvider>, String> {
-    match profile.adapter.as_str() {
-        models::profiles::ADAPTER_WORKFLOW => {
-            let template = workflow_template_for(profile);
-            let provider =
-                adapters::comfyui::ComfyUiGenerationProvider::new(&profile.base_url, template)?;
-            Ok(Arc::new(provider))
-        }
-        _ => {
-            let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?
-                .with_model(profile.model_id.clone());
-            Ok(Arc::new(
-                service_protocol::provider::ProtocolGenerationProvider::with_planner(
-                    client,
-                    Arc::new(models::NoopResidencyPlanner),
-                    profile.id.clone(),
-                ),
-            ))
-        }
-    }
-}
-
 /// Workflow template for a profile: the file named by
 /// `options_json.workflowPath` when set and readable, otherwise the
 /// bundled example template.
@@ -1096,78 +1061,6 @@ fn workflow_template_for(profile: &ConnectionProfile) -> String {
         }
     }
     adapters::comfyui::EXAMPLE_WORKFLOW_TEMPLATE.to_string()
-}
-
-/// Runs the `generate` tool as a durable job through the selected
-/// generation service and returns the new asset and version with
-/// inspected traits.
-#[tauri::command]
-async fn run_generate(
-    state: tauri::State<'_, AppState>,
-    workspace_id: String,
-    prompt: String,
-    name: Option<String>,
-    profile_id: Option<String>,
-    image_base64: Option<String>,
-) -> Result<GenerateOutcome, String> {
-    let store = state.store.clone();
-    let engine = state.engine.clone();
-    let profile = models::profiles::resolve_generation_profile(&store, profile_id.as_deref())?
-        .ok_or_else(|| {
-            "Connect a generation service in Settings → Models first, and then \
-         Molly can make your model there."
-                .to_string()
-        })?;
-    let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
-    let provider = generation_provider_for(&profile, key)?;
-    let registry =
-        tools::registry_with_generate_provider(store.clone(), Some(engine.clone()), provider)
-            .map_err(|e| e.to_string())?;
-
-    let mut params = serde_json::json!({ "prompt": prompt });
-    if let Some(image) = image_base64.filter(|i| !i.trim().is_empty()) {
-        params["imageBase64"] = serde_json::Value::String(image);
-    }
-
-    // Register a cancellation flag the cancel command can flip.
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let outcome = tools::run_tool_job(
-        &store,
-        &engine,
-        &registry,
-        &tools::RunJobRequest {
-            workspace_id: workspace_id.clone(),
-            tool_id: "generate".to_string(),
-            params,
-            input_version_id: None,
-            asset_id: None,
-            asset_name: Some(
-                name.filter(|n| !n.trim().is_empty())
-                    .unwrap_or_else(|| "Model".to_string()),
-            ),
-            lease_ms: 1_800_000,
-            cancel_flag: Some(cancel_flag.clone()),
-            cancel_registry: Some(state.cancel_flags.clone()),
-        },
-    )
-    .await;
-    let _ = cancel_flag;
-    match outcome {
-        Ok(outcome) => {
-            let asset = outcome
-                .asset
-                .ok_or_else(|| "generate did not report its asset".to_string())?;
-            let version = outcome
-                .version
-                .ok_or_else(|| "generate did not produce a new version".to_string())?;
-            Ok(GenerateOutcome {
-                job: JobDto::from(&outcome.job),
-                asset,
-                version,
-            })
-        }
-        Err(error) => Err(error.to_string()),
-    }
 }
 
 /// Exports the chosen asset version. This command is the only export
@@ -1847,13 +1740,30 @@ async fn fetch_model_catalog(
     if profile.kind != models::profiles::KIND_CHAT {
         return Err("Model lists are for chat connections.".to_string());
     }
+    // Bind the write to this connection revision: an edit (address,
+    // adapter, or any save) during the network call must not let a
+    // late response replace the successor endpoint's catalog.
+    let revision_base = profile.base_url.clone();
+    let revision_adapter = profile.adapter.clone();
+    let revision_updated = profile.updated_at_ms;
     let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
     let selection = chat_catalog_for(&profile.base_url, key).await?;
     let (models, all_models) = catalog_models_from(&selection, &profile.id);
-    state
-        .store
-        .replace_catalog(&profile.id, models.clone())
-        .map_err(|e| e.to_string())?;
+    // Re-read after the network: only the same revision still
+    // pointing at the same endpoint may have its catalog replaced.
+    // A stale response still returns to the form, but never
+    // overwrites the successor's catalog (which authorizes the
+    // model-switch writer).
+    let current = load_profile(&state, &profile_id)?;
+    if current.base_url == revision_base
+        && current.adapter == revision_adapter
+        && current.updated_at_ms == revision_updated
+    {
+        state
+            .store
+            .replace_catalog(&profile.id, models.clone())
+            .map_err(|e| e.to_string())?;
+    }
     Ok(CatalogFetchResult {
         models,
         all_models,
@@ -1874,6 +1784,12 @@ async fn fetch_generation_models(
     if profile.kind != models::profiles::KIND_GENERATION {
         return Err("Model lists are for generation connections.".to_string());
     }
+    // Same revision binding as the chat fetch: a late response for
+    // a previous endpoint revision must not replace the successor's
+    // catalog.
+    let revision_base = profile.base_url.clone();
+    let revision_adapter = profile.adapter.clone();
+    let revision_updated = profile.updated_at_ms;
     let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
     let kind = kind_for_generation_profile(&profile);
     let raw = if profile.adapter == models::profiles::ADAPTER_OPENAI {
@@ -1898,10 +1814,16 @@ async fn fetch_generation_models(
     let entries = generation_entries(&raw, kind);
     let selection = models::catalog_from_raw_kind(kind, entries);
     let (models, all_models) = catalog_models_from(&selection, &profile.id);
-    state
-        .store
-        .replace_catalog(&profile.id, models.clone())
-        .map_err(|e| e.to_string())?;
+    let current = load_profile(&state, &profile_id)?;
+    if current.base_url == revision_base
+        && current.adapter == revision_adapter
+        && current.updated_at_ms == revision_updated
+    {
+        state
+            .store
+            .replace_catalog(&profile.id, models.clone())
+            .map_err(|e| e.to_string())?;
+    }
     Ok(CatalogFetchResult {
         models,
         all_models,
@@ -2596,7 +2518,6 @@ pub fn run() {
             set_theme,
             import_reference_image,
             list_assets,
-            run_generate,
             export_asset_version,
             get_export_dir,
             set_export_dir,

@@ -173,6 +173,127 @@ enum AppActionResolution {
     Notice(String),
 }
 
+/// True when `haystack` (already lowercased) names the complete
+/// `needle` model target, not just a substring of a longer id:
+/// the character after the match must not continue the id
+/// (`gpt-4` inside `gpt-4o-mini` is ambiguous and needs
+/// confirmation). Model ids use `[a-z0-9._-]` (and `/`); anything
+/// else terminates the token.
+fn contains_model_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let mut from = 0usize;
+    while from + nb.len() <= hb.len() {
+        if let Some(rel) = haystack[from..].find(needle) {
+            let pos = from + rel;
+            let before_ok = pos == 0 || !is_model_char(hb[pos - 1] as char);
+            let end = pos + nb.len();
+            let after_ok = end >= hb.len() || !is_model_char(hb[end] as char);
+            if before_ok && after_ok {
+                return true;
+            }
+            from = pos + 1;
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn is_model_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' || c == '/'
+}
+
+/// True when the lowercased name and address occur within a short
+/// window in the lowercased turn, so they were mentioned together
+/// as one connection rather than in unrelated sentences.
+fn name_and_address_together(haystack: &str, name: &str, address: &str) -> bool {
+    if name.is_empty() || address.is_empty() {
+        return false;
+    }
+    const WINDOW: usize = 500;
+    let mut name_positions = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = haystack[from..].find(name) {
+        name_positions.push(from + rel);
+        from += rel + 1;
+        if from >= haystack.len() {
+            break;
+        }
+    }
+    let mut addr_positions = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = haystack[from..].find(address) {
+        addr_positions.push(from + rel);
+        from += rel + 1;
+        if from >= haystack.len() {
+            break;
+        }
+    }
+    for n in &name_positions {
+        for a in &addr_positions {
+            let (lo, hi) = if n <= a { (*n, *a) } else { (*a, *n) };
+            if hi.saturating_sub(lo) <= WINDOW {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when the user named the proposed connection-type family.
+/// Defaults need no naming (None never reaches here); a proposed
+/// non-default family must appear in the user's own words.
+fn connection_type_named(user_lower: &str, card: &str, connection_type: &str) -> bool {
+    let ct = connection_type.trim().to_lowercase();
+    // Documented defaults per card: proposing the default is the
+    // same as proposing nothing.
+    let is_default = match card {
+        "chat" => ct.contains("openai"),
+        "image" => {
+            ct == "openai" || ct.contains("openai-compatible") || ct == "openai-compatible endpoint"
+        }
+        "model" => ct.contains("protocol") || ct.contains("molly service") || ct.contains("direct"),
+        _ => false,
+    };
+    // Normalize common phrasings to families.
+    let family = if ct.contains("workflow") {
+        "workflow"
+    } else if ct.contains("openai") {
+        "openai"
+    } else if ct.contains("protocol") || ct.contains("direct") || ct.contains("molly service") {
+        "protocol"
+    } else if ct.contains("local") {
+        "local"
+    } else {
+        // Unknown family: require the literal words.
+        return user_lower.contains(&ct);
+    };
+    if is_default {
+        // The default family may still be named explicitly, but it
+        // does not have to be: proposing the default is authorized
+        // by the card itself.
+        return true;
+    }
+    match family {
+        "workflow" => user_lower.contains("workflow"),
+        "openai" => user_lower.contains("openai") || user_lower.contains("compatible"),
+        "protocol" => {
+            user_lower.contains("protocol")
+                || user_lower.contains("direct")
+                || user_lower.contains("molly service")
+        }
+        "local" => user_lower.contains("local"),
+        _ => false,
+    }
+}
+
 /// Consent for an app-control action: the user's own message this
 /// turn must actually ask for something like it. Benign navigation
 /// and theme requests carry their consent in the asking; anything
@@ -194,13 +315,15 @@ pub fn app_action_consented(action: &AppAction, user_text: &str) -> bool {
             // Merely mentioning the model id is not consent, and a
             // generic "switch the picture model" is not consent to a
             // specific model either: the user must ask to switch/use
-            // that specific model, otherwise confirmation is required.
+            // that complete model target, otherwise confirmation is
+            // required. A substring of a longer model id is ambiguous
+            // (e.g. "gpt-4" inside "gpt-4o-mini") and does not consent.
             let wants_switch = t.contains("switch") || t.contains("change") || t.contains("use");
-            wants_switch && t.contains(&model.to_lowercase())
+            wants_switch && contains_model_token(&t, &model.to_lowercase())
         }
         AppAction::Switch3dModel(model) => {
             let wants_switch = t.contains("switch") || t.contains("change") || t.contains("use");
-            wants_switch && t.contains(&model.to_lowercase())
+            wants_switch && contains_model_token(&t, &model.to_lowercase())
         }
         AppAction::AddConnection(request) => {
             // The name, the address and the card must all be the
@@ -225,13 +348,35 @@ pub fn app_action_consented(action: &AppAction, user_text: &str) -> bool {
                 }
                 _ => false,
             };
-            (t.contains("add")
+            let action_word = t.contains("add")
                 || t.contains("create")
                 || t.contains("connect")
-                || t.contains("new"))
-                && t.contains(&request.name.to_lowercase())
-                && address_present
-                && card_named
+                || t.contains("new");
+            let name_present = t.contains(&request.name.to_lowercase());
+            if !(action_word && name_present && address_present && card_named) {
+                return false;
+            }
+            // Exact combination: the named label and address must
+            // appear near each other in the same turn, so a name
+            // from one mention and an address from another cannot
+            // be combined into an unauthorized connection.
+            if !name_and_address_together(
+                &t,
+                &request.name.to_lowercase(),
+                &request.address.to_lowercase(),
+            ) {
+                return false;
+            }
+            // Effective type: a provider-selected connection type
+            // counts only when the user named that family (or when
+            // it is the documented default, i.e. no type was
+            // proposed). Otherwise confirmation is required.
+            if let Some(ct) = request.connection_type.as_deref() {
+                if !connection_type_named(&t, &request.card, ct) {
+                    return false;
+                }
+            }
+            true
         }
         AppAction::ReportStatus => {
             t.contains("connect")
@@ -1914,12 +2059,32 @@ impl ConversationCore {
                         );
                         return Err(cancel_message);
                     }
-                    // Known outcome (the unknown hook never fired):
-                    // clear the pre-submission marker so recovery
-                    // may requeue. Unknown outcomes keep it.
-                    if !unknown_fired.load(Ordering::SeqCst) {
-                        let _ = engine.clear_submission_unknown(&job.id, &claim.lease_token);
+                    if unknown_fired.load(Ordering::SeqCst) {
+                        // Unresolved remote ownership after acceptance:
+                        // keep the submission marker and do NOT settle
+                        // the job terminally (no fail, no earlier-candidate
+                        // completion). Deliver the user-visible result and
+                        // leave the job Running: lease expiry moves it to
+                        // NeedsRecovery with the marker intact, so an
+                        // operator can reconcile the accepted attempt.
+                        // This separates remote ownership from the local
+                        // result until a terminal outcome or explicit
+                        // reconciliation.
+                        self.deliver_event(
+                            DeliveryEvent::for_job(
+                                &workspace_id,
+                                &job.id,
+                                DeliveryKind::Error {
+                                    message: message.clone(),
+                                },
+                            ),
+                            sink,
+                        );
+                        return Err(message);
                     }
+                    // Known outcome: clear the pre-submission marker so
+                    // recovery may requeue.
+                    let _ = engine.clear_submission_unknown(&job.id, &claim.lease_token);
                     if candidates.is_empty() {
                         let _ = engine.fail(&job.id, &claim.lease_token, &message, false);
                         self.deliver_event(
