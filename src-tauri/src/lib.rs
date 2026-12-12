@@ -256,10 +256,11 @@ pub struct CancelOutcome {
     pub message: String,
 }
 
-/// One consented app-control action for the UI to execute after a
+/// One consented app-control action for the UI to finish after a
 /// chat turn. No secret or address can ever appear here: the
 /// action kinds are a fixed allowlist and the only payloads are a
-/// theme name, a model name, and a profile id for the switch.
+/// theme name, a generation model name, and a profile id (plus
+/// the card slot for a newly added connection).
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppActionDto {
@@ -272,12 +273,23 @@ impl From<&agents::conversation::ResolvedAppAction> for AppActionDto {
     fn from(action: &agents::conversation::ResolvedAppAction) -> Self {
         use agents::conversation::ResolvedAppAction as R;
         match action {
-            R::SwitchChatModel {
+            R::SwitchImageModel {
+                profile_id,
+                model_id,
+            }
+            | R::Switch3dModel {
                 profile_id,
                 model_id,
             } => AppActionDto {
                 action: action.name().to_string(),
                 value: Some(model_id.clone()),
+                profile_id: Some(profile_id.clone()),
+            },
+            R::AddConnection {
+                profile_id, card, ..
+            } => AppActionDto {
+                action: action.name().to_string(),
+                value: Some(card.clone()),
                 profile_id: Some(profile_id.clone()),
             },
             R::SetTheme(theme) => AppActionDto {
@@ -303,6 +315,10 @@ pub struct TurnDto {
     pub brief_rejected: bool,
     pub refused_tool_request: Option<String>,
     pub app_action: Option<AppActionDto>,
+    /// Plain-words explanation when a consented app action could
+    /// not be done as asked (or the Settings path for a chat-model
+    /// switch request). Shown as an in-conversation notice.
+    pub app_action_notice: Option<String>,
     pub secret_removed: bool,
     pub stopped: bool,
     pub tokens: i64,
@@ -1918,6 +1934,7 @@ async fn send_message(
         brief_rejected: outcome.brief_rejected,
         refused_tool_request: outcome.refused_tool_request,
         app_action: outcome.app_action.as_ref().map(AppActionDto::from),
+        app_action_notice: outcome.app_action_notice,
         secret_removed: outcome.secret_removed,
         stopped: outcome.stopped,
         tokens: outcome.tokens,

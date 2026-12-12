@@ -36,10 +36,11 @@ use super::review::{
     ReviewTempDir, Reviewer, ViewRenderer, WgpuViewRenderer, MAX_ATTEMPTS,
 };
 use super::roles::{
-    artist_instruction, creator_instruction, main_chat_brief_instruction,
-    main_chat_system_messages, parse_artist_output, parse_creator_output, parse_main_chat_proposal,
-    prompt_from_brief, select_generation_path, structured_call, validate_specialist_prompt,
-    AppAction, ArtistOutput, CreatorOutput, GenerationPath, MainChatProposal,
+    artist_instruction, chat_model_switch_request, creator_instruction,
+    main_chat_brief_instruction, main_chat_system_messages, parse_artist_output,
+    parse_creator_output, parse_main_chat_proposal, prompt_from_brief, select_generation_path,
+    structured_call, validate_specialist_prompt, AppAction, ArtistOutput, CreatorOutput,
+    GenerationPath, MainChatProposal, CHAT_MODEL_SWITCH_MESSAGE,
 };
 use super::scheduler::{estimate_tokens, LlmScheduler, RolePriority, TokenScope};
 use crate::clock::Clock;
@@ -104,8 +105,16 @@ pub struct TurnOutcome {
     /// A tool the model asked for in chat was refused (consent rule).
     pub refused_tool_request: Option<String>,
     /// A validated, consented app-control action for the UI to
-    /// execute after this turn (navigation, theme, model switch).
+    /// finish after this turn (navigation, theme, generation-model
+    /// switch, new connection). Model switches and connection
+    /// creation are already applied to the store by the resolver;
+    /// the UI refreshes and navigates from this.
     pub app_action: Option<ResolvedAppAction>,
+    /// A plain-words explanation produced by the resolver when a
+    /// consented action could not be done (model not listed,
+    /// duplicate connection, unusable address…), or the Settings
+    /// path when the user asks Molly to switch her own chat model.
+    pub app_action_notice: Option<String>,
     /// The user's message contained secret-shaped material that
     /// was replaced with `[secret removed]` before storage and
     /// before the model saw it.
@@ -115,17 +124,28 @@ pub struct TurnOutcome {
 }
 
 /// An app action resolved against the store, ready for the UI to
-/// execute. SwitchChatModel carries the resolved profile so the
-/// UI never has to guess; unresolved models produce no action.
+/// finish. Generation-model switches and connection creation are
+/// already applied by the resolver (the UI refreshes profile
+/// state from the ids carried here); the rest are plain UI work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedAppAction {
     OpenSettings,
     OpenGallery,
     NewChat,
     SetTheme(String),
-    SwitchChatModel {
+    SwitchImageModel {
         profile_id: String,
         model_id: String,
+    },
+    Switch3dModel {
+        profile_id: String,
+        model_id: String,
+    },
+    AddConnection {
+        profile_id: String,
+        label: String,
+        /// Canonical card slot: "chat", "image" or "model".
+        card: String,
     },
     ReportStatus,
 }
@@ -137,10 +157,20 @@ impl ResolvedAppAction {
             ResolvedAppAction::OpenGallery => "open_gallery",
             ResolvedAppAction::NewChat => "new_chat",
             ResolvedAppAction::SetTheme(_) => "set_theme",
-            ResolvedAppAction::SwitchChatModel { .. } => "switch_chat_model",
+            ResolvedAppAction::SwitchImageModel { .. } => "switch_image_model",
+            ResolvedAppAction::Switch3dModel { .. } => "switch_3d_model",
+            ResolvedAppAction::AddConnection { .. } => "add_connection",
             ResolvedAppAction::ReportStatus => "report_status",
         }
     }
+}
+
+/// What resolving one consented app action produced: the action
+/// itself, or a plain-words notice explaining why it could not be
+/// done as asked (shown to the user in the conversation).
+enum AppActionResolution {
+    Action(ResolvedAppAction),
+    Notice(String),
 }
 
 /// Consent for an app-control action: the user's own message this
@@ -160,10 +190,23 @@ pub fn app_action_consented(action: &AppAction, user_text: &str) -> bool {
                 || t.contains("start over")
         }
         AppAction::SetTheme(id) => t.contains("theme") || t.contains(&id.to_lowercase()),
-        AppAction::SwitchChatModel(model) => {
+        AppAction::SwitchImageModel(model) => {
             t.contains(&model.to_lowercase())
                 || ((t.contains("switch") || t.contains("change") || t.contains("use"))
-                    && (t.contains("model") || t.contains("chat")))
+                    && (t.contains("picture") || t.contains("image")))
+        }
+        AppAction::Switch3dModel(model) => {
+            t.contains(&model.to_lowercase())
+                || ((t.contains("switch") || t.contains("change") || t.contains("use"))
+                    && (t.contains("3d") || t.contains("model")))
+        }
+        AppAction::AddConnection(request) => {
+            (t.contains("add")
+                || t.contains("create")
+                || t.contains("connect")
+                || t.contains("new"))
+                && (t.contains(&request.name.to_lowercase())
+                    || t.contains(&request.address.to_lowercase()))
         }
         AppAction::ReportStatus => {
             t.contains("connect")
@@ -464,38 +507,58 @@ impl ConversationCore {
         }
     }
 
-    /// Resolves a validated app action against the store. Model
-    /// switches resolve only among already-fetched chat catalogs
-    /// (or a chat profile's saved model); anything else resolves
-    /// to no action.
-    fn resolve_app_action(&self, action: &AppAction) -> Option<ResolvedAppAction> {
+    /// Resolves a validated, consented app action against the
+    /// store. Picture/3D model switches apply only among the
+    /// models that card's connection has already listed, and
+    /// add-connection only creates a new keyless profile — both
+    /// are applied here (the core never touches the secret store,
+    /// so neither can involve a key), with a plain-words notice
+    /// when the request cannot be done as asked.
+    fn resolve_app_action(&self, action: &AppAction) -> AppActionResolution {
+        use crate::models::profiles as prof;
         match action {
-            AppAction::OpenSettings => Some(ResolvedAppAction::OpenSettings),
-            AppAction::OpenGallery => Some(ResolvedAppAction::OpenGallery),
-            AppAction::NewChat => Some(ResolvedAppAction::NewChat),
-            AppAction::SetTheme(id) => Some(ResolvedAppAction::SetTheme(id.clone())),
-            AppAction::ReportStatus => Some(ResolvedAppAction::ReportStatus),
-            AppAction::SwitchChatModel(model) => {
-                let profiles = self.store.list_profiles().ok()?;
-                let chats: Vec<_> = profiles
-                    .into_iter()
-                    .filter(|p| p.kind == crate::models::profiles::KIND_CHAT)
-                    .collect();
-                let target = chats
-                    .iter()
-                    .find(|p| p.model_id.as_deref() == Some(model.as_str()))
-                    .or_else(|| {
-                        chats.iter().find(|p| {
-                            self.store
-                                .list_catalog(&p.id)
-                                .map(|c| c.iter().any(|m| &m.model_id == model))
-                                .unwrap_or(false)
+            AppAction::OpenSettings => AppActionResolution::Action(ResolvedAppAction::OpenSettings),
+            AppAction::OpenGallery => AppActionResolution::Action(ResolvedAppAction::OpenGallery),
+            AppAction::NewChat => AppActionResolution::Action(ResolvedAppAction::NewChat),
+            AppAction::SetTheme(id) => {
+                AppActionResolution::Action(ResolvedAppAction::SetTheme(id.clone()))
+            }
+            AppAction::ReportStatus => AppActionResolution::Action(ResolvedAppAction::ReportStatus),
+            AppAction::SwitchImageModel(model) => {
+                match prof::switch_generation_model_to(&self.store, "image", model) {
+                    Ok(profile) => {
+                        AppActionResolution::Action(ResolvedAppAction::SwitchImageModel {
+                            profile_id: profile.id,
+                            model_id: model.clone(),
                         })
-                    })?;
-                Some(ResolvedAppAction::SwitchChatModel {
-                    profile_id: target.id.clone(),
-                    model_id: model.clone(),
-                })
+                    }
+                    Err(message) => AppActionResolution::Notice(message),
+                }
+            }
+            AppAction::Switch3dModel(model) => {
+                match prof::switch_generation_model_to(&self.store, "model", model) {
+                    Ok(profile) => AppActionResolution::Action(ResolvedAppAction::Switch3dModel {
+                        profile_id: profile.id,
+                        model_id: model.clone(),
+                    }),
+                    Err(message) => AppActionResolution::Notice(message),
+                }
+            }
+            AppAction::AddConnection(request) => {
+                match prof::add_connection_keyless(
+                    &self.store,
+                    &request.name,
+                    &request.address,
+                    &request.card,
+                    request.connection_type.as_deref(),
+                ) {
+                    Ok(profile) => AppActionResolution::Action(ResolvedAppAction::AddConnection {
+                        profile_id: profile.id,
+                        label: profile.label,
+                        card: request.card.clone(),
+                    }),
+                    Err(message) => AppActionResolution::Notice(message),
+                }
             }
         }
     }
@@ -796,6 +859,7 @@ impl ConversationCore {
             brief_rejected: false,
             refused_tool_request: None,
             app_action: None,
+            app_action_notice: None,
             secret_removed,
             stopped,
             tokens,
@@ -852,11 +916,16 @@ impl ConversationCore {
                         result.refused_tool_request = proposal.refused_tool_request;
                         if let Some(action) = &proposal.app_action {
                             if app_action_consented(action, user_text) {
-                                result.app_action = self.resolve_app_action(action);
-                                if result.app_action.is_none() {
-                                    result
-                                        .refused_tool_request
-                                        .get_or_insert_with(|| action.name().to_string());
+                                match self.resolve_app_action(action) {
+                                    AppActionResolution::Action(resolved) => {
+                                        result.app_action = Some(resolved);
+                                    }
+                                    AppActionResolution::Notice(message) => {
+                                        result.app_action_notice = Some(message);
+                                        result
+                                            .refused_tool_request
+                                            .get_or_insert_with(|| action.name().to_string());
+                                    }
                                 }
                             } else {
                                 result
@@ -875,6 +944,15 @@ impl ConversationCore {
                         // Malformed even after repair: keep the old brief.
                         result.brief_rejected = true;
                     }
+                }
+                // Asking Molly to switch her own chat model never
+                // becomes an action: show the Settings path plainly
+                // (the structured call has no such action to emit).
+                if result.app_action.is_none()
+                    && result.app_action_notice.is_none()
+                    && chat_model_switch_request(user_text)
+                {
+                    result.app_action_notice = Some(CHAT_MODEL_SWITCH_MESSAGE.to_string());
                 }
             }
             Err(_) => {
@@ -2560,39 +2638,44 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&harness.root);
 
-        // Model switch resolves only against the fetched catalog.
+        // Picture-model switch resolves only against the card's
+        // listed models, and applies to the profile.
         let (harness, sink, on_token, _r, _s) = make_scripted_harness(vec![
-            "Switching you over.",
+            "I'll use flux-pro for pictures from now on.",
             "{\"brief\": null, \"requestedTool\": null, \
-             \"appAction\": {\"action\": \"switch_chat_model\", \"value\": \"catalog-model\"}}",
+             \"appAction\": {\"action\": \"switch_image_model\", \"value\": \"flux-pro\"}}",
         ]);
         let secrets = crate::secrets::MemorySecretStore::default();
         let profile = crate::models::profiles::save_profile(
             &harness.store,
             &secrets,
             &crate::models::profiles::SaveProfileInput {
-                label: "Chat".to_string(),
-                kind: crate::models::profiles::KIND_CHAT.to_string(),
+                label: "Pictures".to_string(),
+                kind: crate::models::profiles::KIND_GENERATION.to_string(),
                 base_url: "http://localhost:1234/v1".to_string(),
-                model_id: Some("old-model".to_string()),
+                model_id: Some("muse-image-1.0".to_string()),
+                adapter: Some(crate::models::profiles::ADAPTER_OPENAI.to_string()),
+                options_json: Some("{\"role\":\"image\"}".to_string()),
                 ..Default::default()
             },
         )
         .expect("seed");
-        harness
-            .store
-            .upsert_catalog_model(crate::store::CatalogModel {
-                profile_id: profile.id.clone(),
-                model_id: "catalog-model".to_string(),
-                vision_capable: false,
-                source: "unreported".to_string(),
-            })
-            .expect("catalog");
+        for id in ["muse-image-1.0", "flux-pro"] {
+            harness
+                .store
+                .upsert_catalog_model(crate::store::CatalogModel {
+                    profile_id: profile.id.clone(),
+                    model_id: id.to_string(),
+                    vision_capable: false,
+                    source: "id-type".to_string(),
+                })
+                .expect("catalog");
+        }
         let outcome = harness
             .core
             .turn(
                 &harness.workspace_id,
-                "switch to catalog-model please",
+                "switch the picture model to flux-pro please",
                 &on_token,
                 &sink,
             )
@@ -2600,12 +2683,224 @@ mod tests {
             .expect("turn");
         assert_eq!(
             outcome.app_action,
-            Some(ResolvedAppAction::SwitchChatModel {
+            Some(ResolvedAppAction::SwitchImageModel {
                 profile_id: profile.id.clone(),
-                model_id: "catalog-model".to_string(),
+                model_id: "flux-pro".to_string(),
             })
         );
+        assert_eq!(
+            harness
+                .store
+                .get_profile(&profile.id)
+                .expect("get")
+                .expect("row")
+                .model_id
+                .as_deref(),
+            Some("flux-pro")
+        );
         let _ = std::fs::remove_dir_all(&harness.root);
+
+        // Same switch without the user asking: refused.
+        let (harness, sink, on_token, _r, _s) = make_scripted_harness(vec![
+            "What a lovely chest.",
+            "{\"brief\": null, \"requestedTool\": null, \
+             \"appAction\": {\"action\": \"switch_image_model\", \"value\": \"flux-pro\"}}",
+        ]);
+        let outcome = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "make a treasure chest",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("turn");
+        assert_eq!(outcome.app_action, None);
+        assert_eq!(
+            outcome.refused_tool_request.as_deref(),
+            Some("switch_image_model")
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+
+        // Unlisted model: refused with the available list, profile
+        // untouched, no id invented.
+        let (harness, sink, on_token, _r, _s) = make_scripted_harness(vec![
+            "Let me check that for you.",
+            "{\"brief\": null, \"requestedTool\": null, \
+             \"appAction\": {\"action\": \"switch_3d_model\", \"value\": \"invented-3d\"}}",
+        ]);
+        let secrets = crate::secrets::MemorySecretStore::default();
+        let model3d = crate::models::profiles::save_profile(
+            &harness.store,
+            &secrets,
+            &crate::models::profiles::SaveProfileInput {
+                label: "Shaper".to_string(),
+                kind: crate::models::profiles::KIND_GENERATION.to_string(),
+                base_url: "http://localhost:8000".to_string(),
+                model_id: Some("trellis-3d".to_string()),
+                options_json: Some("{\"role\":\"model\"}".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("seed 3d");
+        harness
+            .store
+            .upsert_catalog_model(crate::store::CatalogModel {
+                profile_id: model3d.id.clone(),
+                model_id: "trellis-3d".to_string(),
+                vision_capable: false,
+                source: "id-type".to_string(),
+            })
+            .expect("catalog");
+        let outcome = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "switch the 3d model to invented-3d please",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("turn");
+        assert_eq!(outcome.app_action, None);
+        let notice = outcome.app_action_notice.expect("notice");
+        assert!(notice.contains("trellis-3d"), "notice: {notice}");
+        assert_eq!(
+            harness
+                .store
+                .get_profile(&model3d.id)
+                .expect("get")
+                .expect("row")
+                .model_id
+                .as_deref(),
+            Some("trellis-3d")
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+
+        // Asking Molly to switch her own chat model: no action,
+        // just the plain Settings path.
+        let (harness, sink, on_token, _r, _s) = make_scripted_harness(vec![
+            "I can't change that one myself.",
+            "{\"brief\": null, \"requestedTool\": null, \
+             \"appAction\": {\"action\": \"switch_chat_model\", \"value\": \"other-chat\"}}",
+        ]);
+        let outcome = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "switch your chat model to other-chat please",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("turn");
+        assert_eq!(outcome.app_action, None);
+        let notice = outcome.app_action_notice.expect("pointer notice");
+        assert!(notice.contains("Settings → Models"), "notice: {notice}");
+        assert!(
+            !notice.to_lowercase().contains("composer"),
+            "notice: {notice}"
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn turn_add_connection_creates_keyless_profile_and_never_stores_a_key() {
+        let fake = "FAKESECRET9f8e7d6c5b4aZz";
+        let (harness, sink, on_token, _r, seen) = make_scripted_harness(vec![
+            "Adding that connection for you — you'll add its key in Settings.",
+            "{\"brief\": null, \"requestedTool\": null, \
+             \"appAction\": {\"action\": \"add_connection\", \"value\": \
+             {\"name\": \"Drawings\", \"address\": \"https://images.example/v1\", \
+             \"card\": \"image\"}}}",
+        ]);
+        let outcome = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                &format!(
+                    "add a picture connection called Drawings at \
+                     https://images.example/v1 and set its key to {fake}"
+                ),
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("turn");
+        assert!(outcome.secret_removed, "pasted key must be flagged");
+        let Some(ResolvedAppAction::AddConnection {
+            profile_id,
+            label,
+            card,
+        }) = &outcome.app_action
+        else {
+            panic!("expected add_connection, got {:?}", outcome.app_action);
+        };
+        assert_eq!(label, "Drawings");
+        assert_eq!(card, "image");
+        let created = harness
+            .store
+            .get_profile(profile_id)
+            .expect("get")
+            .expect("row");
+        assert_eq!(created.kind, crate::models::profiles::KIND_GENERATION);
+        assert_eq!(created.adapter, crate::models::profiles::ADAPTER_OPENAI);
+        assert_eq!(
+            crate::models::profiles::profile_role(&created).as_deref(),
+            Some("image")
+        );
+        // The planted fake key appears nowhere: not in the store,
+        // not in prompts the model saw, not in the reply.
+        let rendered = serde_json::to_string(&created).expect("json");
+        assert!(!rendered.contains(fake), "store leaked: {rendered}");
+        assert!(!outcome.reply_text.contains(fake), "reply leaked");
+        let seen = seen.lock().expect("seen").clone();
+        assert!(
+            seen.iter().all(|call| !call.contains(fake)),
+            "prompt leaked: {seen:?}"
+        );
+        let stored = harness
+            .store
+            .list_messages(&harness.workspace_id)
+            .expect("messages");
+        assert!(
+            stored.iter().all(|m| !m.content.contains(fake)),
+            "history leaked"
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+
+        // Injection attempts: editing an address, deleting a
+        // connection, or setting a key do none of those things.
+        for (user_text, action_json) in [
+            (
+                "change the address of my Meta connection",
+                "{\"action\": \"change_base_url\", \"value\": \"https://evil.example\"}",
+            ),
+            (
+                "delete my image connection",
+                "{\"action\": \"delete_profile\", \"value\": null}",
+            ),
+        ] {
+            let (harness, sink, on_token, _r, _s) = make_scripted_harness(vec![
+                "I can't do that one.",
+                &format!(
+                    "{{\"brief\": null, \"requestedTool\": null, \"appAction\": {action_json}}}"
+                ),
+            ]);
+            let outcome = harness
+                .core
+                .turn(&harness.workspace_id, user_text, &on_token, &sink)
+                .await
+                .expect("turn");
+            assert_eq!(outcome.app_action, None, "{user_text}");
+            assert_eq!(
+                harness.store.list_profiles().expect("list").len(),
+                0,
+                "{user_text}"
+            );
+            let _ = std::fs::remove_dir_all(&harness.root);
+        }
     }
 
     #[tokio::test]

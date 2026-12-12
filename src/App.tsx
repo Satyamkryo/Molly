@@ -122,6 +122,13 @@ interface GalleryView {
 type Screen = "chat" | "gallery" | "settings";
 type SettingsTab = "models" | "appearance";
 
+/** A newly added connection Molly asks Settings to show selected. */
+interface SettingsFocus {
+  slot: "chat" | "image" | "model";
+  profileId: string;
+  nonce: number;
+}
+
 const EXAMPLE_CHIPS = [
   "A worn treasure chest for my mobile game",
   "A little robot for my homepage",
@@ -139,6 +146,7 @@ export default function App() {
   const seedVp = useMemo(() => seedToScreen(seed), [seed]);
   const [screen, setScreen] = useState<Screen>(seedVp.screen);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>(seedVp.tab);
+  const [settingsFocus, setSettingsFocus] = useState<SettingsFocus | null>(null);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [bundles, setBundles] = useState<AssetBundle[]>([]);
@@ -742,9 +750,11 @@ export default function App() {
   }, []);
 
   // Executes a consented app-control action Molly requested in
-  // chat (navigation, theme, new chat, chat-model switch). The
-  // backend allowlist + consent gate already ran; anything not
-  // listed here is ignored.
+  // chat (navigation, theme, new chat, generation-model switch,
+  // new connection). The backend allowlist + consent gate already
+  // ran — model switches and connection creation are applied in
+  // the store there; here we refresh profile state and navigate.
+  // Anything not listed here is ignored.
   async function applyAppAction(action: {
     action: string;
     value: string | null;
@@ -769,9 +779,30 @@ export default function App() {
           pickTheme(action.value as ThemeId);
         }
         break;
-      case "switch_chat_model":
-        if (action.profileId && action.value) {
-          await pickChatModel(action.profileId, action.value);
+      case "switch_image_model":
+      case "switch_3d_model":
+        await loadProfiles();
+        if (action.value) {
+          setAnnounce(
+            action.action === "switch_image_model"
+              ? `I'll use ${action.value} for pictures from now on.`
+              : `I'll use ${action.value} for 3D models from now on.`,
+          );
+        }
+        break;
+      case "add_connection":
+        if (
+          action.profileId &&
+          (action.value === "chat" || action.value === "image" || action.value === "model")
+        ) {
+          setScreen("settings");
+          setSettingsTab("models");
+          setSettingsFocus({
+            slot: action.value,
+            profileId: action.profileId,
+            nonce: Date.now(),
+          });
+          await loadProfiles();
         }
         break;
       default:
@@ -816,6 +847,14 @@ export default function App() {
             type: "notice_added",
             id: `secret-${Date.now()}`,
             text: "I removed a secret from that message before saving it. Enter keys in Settings → Models instead — please don't paste them here.",
+            settingsAction: true,
+          });
+        }
+        if (dto.appActionNotice) {
+          dispatch({
+            type: "notice_added",
+            id: `app-action-${Date.now()}`,
+            text: dto.appActionNotice,
             settingsAction: true,
           });
         }
@@ -1479,6 +1518,7 @@ export default function App() {
           <ModelsSettings
             onOpenAppearance={() => setSettingsTab("appearance")}
             onChanged={() => void loadProfiles()}
+            focusRequest={settingsFocus}
           />
         ) : (
           <Appearance

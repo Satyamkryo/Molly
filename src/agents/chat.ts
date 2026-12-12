@@ -50,6 +50,10 @@ export interface TurnResult {
   briefRejected: boolean;
   refusedToolRequest: string | null;
   appAction: AppActionDto | null;
+  /** Plain-words explanation when a consented app action could
+   *  not be done as asked, or the Settings path for a chat-model
+   *  switch request. Shown as an in-conversation notice. */
+  appActionNotice: string | null;
   secretRemoved: boolean;
   stopped: boolean;
   tokens: number;

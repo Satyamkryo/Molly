@@ -50,11 +50,21 @@ pub fn main_chat_brief_instruction() -> String {
          preferences, style, materials, polygonTarget. \
          appAction, only when the user clearly asked for it just now, is \
          {{\"action\": \"open_settings\" | \"open_gallery\" | \"new_chat\" | \
-         \"set_theme\" | \"switch_chat_model\" | \"report_status\", \
-         \"value\": a string or null}} — value carries a theme name for \
-         set_theme and a chat model name for switch_chat_model, and is \
-         null otherwise. There is no app action for entering, changing, \
-         revealing or deleting any secret or address. \
+         \"set_theme\" | \"switch_image_model\" | \"switch_3d_model\" | \
+         \"add_connection\" | \"report_status\", \
+         \"value\": a string, an object, or null}} — value carries a theme \
+         name for set_theme, a picture model name for switch_image_model, \
+         a 3D model name for switch_3d_model, and for add_connection an \
+         object {{\"name\": ..., \"address\": ..., \"card\": \"chat\" | \"image\" | \
+         \"model\", \"connectionType\": ...}} with connectionType optional; \
+         null otherwise. For the model switches, value must be a model id \
+         exactly as listed by that card's connection — never invent one. \
+         There is no action to switch the chat model Molly talks with, \
+         and none for entering, changing, revealing or deleting any \
+         secret or address, or for editing or deleting a connection: \
+         when the user asks to switch the chat model, set appAction to \
+         null and say in the reply that this is changed in Settings → \
+         Models, on the Vision compatible language model card. \
          Propose or update the brief only from what the conversation \
          actually establishes; use null when no asset brief can be formed yet. \
          {DATA_FRAMING}"
@@ -62,18 +72,36 @@ pub fn main_chat_brief_instruction() -> String {
 }
 
 /// A benign app-control action Molly may request in chat: navigate,
-/// start a new chat, change the theme, switch among already-fetched
-/// chat models, or report connection status. There is deliberately
-/// no variant for secrets, addresses, profiles, or generation —
-/// those stay consent-gated behind the UI or refused outright.
+/// start a new chat, change the theme, switch the chosen picture or
+/// 3D model among that card's listed models, add a new keyless
+/// connection by name/address/card, or report connection status.
+/// There is deliberately no variant for secrets, editing or
+/// deleting a saved connection, generation, or switching the chat
+/// model she herself talks with — that choice is the user's alone,
+/// made in Settings → Models.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppAction {
     OpenSettings,
     OpenGallery,
     NewChat,
     SetTheme(String),
-    SwitchChatModel(String),
+    SwitchImageModel(String),
+    Switch3dModel(String),
+    AddConnection(AddConnectionRequest),
     ReportStatus,
+}
+
+/// The name, address and card for an add-connection request, as
+/// extracted from the user's own message. There is deliberately no
+/// key field: a key can never travel through this type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddConnectionRequest {
+    pub name: String,
+    pub address: String,
+    /// Canonical card slot: "chat", "image" or "model".
+    pub card: String,
+    /// The user-named connection type, when they named one.
+    pub connection_type: Option<String>,
 }
 
 impl AppAction {
@@ -84,17 +112,45 @@ impl AppAction {
             AppAction::OpenGallery => "open_gallery",
             AppAction::NewChat => "new_chat",
             AppAction::SetTheme(_) => "set_theme",
-            AppAction::SwitchChatModel(_) => "switch_chat_model",
+            AppAction::SwitchImageModel(_) => "switch_image_model",
+            AppAction::Switch3dModel(_) => "switch_3d_model",
+            AppAction::AddConnection(_) => "add_connection",
             AppAction::ReportStatus => "report_status",
         }
     }
 
     pub fn value(&self) -> Option<&str> {
         match self {
-            AppAction::SetTheme(v) | AppAction::SwitchChatModel(v) => Some(v),
+            AppAction::SetTheme(v)
+            | AppAction::SwitchImageModel(v)
+            | AppAction::Switch3dModel(v) => Some(v),
+            AppAction::AddConnection(request) => Some(&request.card),
             _ => None,
         }
     }
+}
+
+/// Molly's plain-words pointer when the user asks her to switch
+/// the chat model she talks with: that choice is the user's, made
+/// in Settings — never by Molly, and never via the composer.
+pub const CHAT_MODEL_SWITCH_MESSAGE: &str = "I can't change the chat model I talk \
+    with myself. Change it in Settings → Models: on the Vision compatible \
+    language model card, pick the model there.";
+
+/// True when the user's own message asks to switch/change the chat
+/// (LLM) model Molly talks with — as opposed to a picture or 3D
+/// model. Conservative keyword check on the user's words only;
+/// used to show [`CHAT_MODEL_SWITCH_MESSAGE`] instead of any action.
+pub fn chat_model_switch_request(user_text: &str) -> bool {
+    let t = user_text.to_lowercase();
+    let verb = t.contains("switch") || t.contains("change") || t.contains("use ");
+    let chatish = t.contains("chat")
+        || t.contains("your model")
+        || t.contains("llm")
+        || t.contains("language model")
+        || t.contains("talk with");
+    let generation = t.contains("picture") || t.contains("3d") || t.contains("image model");
+    verb && chatish && !generation
 }
 
 /// Validates one structured appAction object against the allowlist.
@@ -114,6 +170,14 @@ pub fn parse_app_action(value: &serde_json::Value) -> Result<AppAction, String> 
         .get("action")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "appAction.action was missing or not text".to_string())?;
+    // add_connection is the one action whose value is an object
+    // (name/address/card/type — deliberately no key field exists).
+    if action == "add_connection" {
+        let raw = object
+            .get("value")
+            .ok_or_else(|| "add_connection needs a name, address and card".to_string())?;
+        return parse_add_connection(raw).map(AppAction::AddConnection);
+    }
     let raw_value = match object.get("value") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(s)) => Some(s.trim().to_string()),
@@ -144,17 +208,82 @@ pub fn parse_app_action(value: &serde_json::Value) -> Result<AppAction, String> 
             }
             Ok(AppAction::SetTheme(value))
         }
-        "switch_chat_model" => {
+        "switch_image_model" | "switch_3d_model" => {
             let value = raw_value
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| "switch_chat_model needs a model name".to_string())?;
+                .ok_or_else(|| format!("{action} needs a model name"))?;
             if value.len() > 120 || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 return Err("that model name is not usable".to_string());
             }
-            Ok(AppAction::SwitchChatModel(value))
+            if action == "switch_image_model" {
+                Ok(AppAction::SwitchImageModel(value))
+            } else {
+                Ok(AppAction::Switch3dModel(value))
+            }
         }
         other => Err(format!("unknown app action: {other}")),
     }
+}
+
+/// Validates an add_connection value object: exactly name,
+/// address, card and an optional connectionType — any other field
+/// (above all a key-shaped one) rejects the whole action. The card
+/// is normalized to a Settings slot ("chat" / "image" / "model").
+fn parse_add_connection(value: &serde_json::Value) -> Result<AddConnectionRequest, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "add_connection value was not an object".to_string())?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "name" | "address" | "card" | "connectionType") {
+            return Err(format!("unexpected field in add_connection: {key}"));
+        }
+    }
+    let text = |key: &str| -> Result<String, String> {
+        let text = object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("add_connection needs a {key}"))?
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            return Err(format!("add_connection needs a {key}"));
+        }
+        Ok(text)
+    };
+    let name = text("name")?;
+    if name.chars().count() > 60 || name.chars().any(|c| c.is_control()) {
+        return Err("that connection name is not usable".to_string());
+    }
+    let address = text("address")?;
+    if address.len() > 2048 || address.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("that address is not usable".to_string());
+    }
+    let card_raw = text("card")?.to_lowercase();
+    let card = match card_raw.as_str() {
+        "chat" => "chat",
+        "image" | "picture" | "pictures" => "image",
+        "model" | "3d" | "3d model" | "3d models" => "model",
+        _ => return Err("add_connection needs chat, image or model as its card".to_string()),
+    }
+    .to_string();
+    let connection_type = match object.get("connectionType") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        Some(_) => return Err("add_connection connectionType was not text".to_string()),
+    };
+    Ok(AddConnectionRequest {
+        name,
+        address,
+        card,
+        connection_type,
+    })
 }
 
 /// Artist instructions: build one detailed reference-image prompt.
@@ -629,9 +758,20 @@ pub fn main_chat_system_messages(manifests: &[crate::tools::ToolManifest]) -> Ve
     // App controls in the same plain words (no ids ever spoken).
     prompt.push_str(
         "\nWhen the user asks you to, you can also open Settings or the Gallery, \
-         start a new chat, change the colour theme, switch which saved chat \
-         model you talk with, and tell them which of their services are \
-         connected. You cannot enter, change or reveal any secret or address.\n",
+         start a new chat, change the colour theme, switch which listed \
+         picture or 3D model their service uses, add a new connection by \
+         name and address (never a key — keys stay in Settings), and tell \
+         them which of their services are connected. You cannot enter, \
+         change or reveal any secret or address, and you cannot edit or \
+         remove a saved connection.\n",
+    );
+    prompt.push_str(
+        "If the user asks you to switch the chat model you talk with, say \
+         plainly that you cannot change that yourself: it is changed in \
+         Settings → Models, on the Vision compatible language model \
+         card. When you switch a picture or 3D model, confirm in plain \
+         words which model you will use from now on; when you add a \
+         connection, say it still needs its key added in Settings.\n",
     );
     vec![ChatMessage::system(&prompt)]
 }
@@ -759,18 +899,50 @@ mod tests {
             AppAction::SetTheme("ivory-orange".to_string())
         );
         assert_eq!(
-            ok(serde_json::json!({"action": "switch_chat_model", "value": "muse-ember-1.1"})),
-            AppAction::SwitchChatModel("muse-ember-1.1".to_string())
+            ok(serde_json::json!({"action": "switch_image_model", "value": "flux-pro"})),
+            AppAction::SwitchImageModel("flux-pro".to_string())
+        );
+        assert_eq!(
+            ok(serde_json::json!({"action": "switch_3d_model", "value": "trellis-3d"})),
+            AppAction::Switch3dModel("trellis-3d".to_string())
+        );
+        assert_eq!(
+            ok(serde_json::json!({"action": "add_connection", "value": {
+                "name": "Meta", "address": "https://api.example/v1",
+                "card": "pictures", "connectionType": "OpenAI-compatible endpoint"
+            }})),
+            AppAction::AddConnection(AddConnectionRequest {
+                name: "Meta".to_string(),
+                address: "https://api.example/v1".to_string(),
+                card: "image".to_string(),
+                connection_type: Some("OpenAI-compatible endpoint".to_string()),
+            })
         );
         // Secret/address/profile actions do not exist and fail closed.
+        // Switching Molly's own chat model is gone entirely: asking
+        // for it is an unknown action, never a switch.
         for bad in [
             serde_json::json!({"action": "reveal_api_key", "value": null}),
             serde_json::json!({"action": "set_api_key", "value": "FAKESECRET9f8e7d6c"}),
             serde_json::json!({"action": "change_base_url", "value": "https://x.example"}),
             serde_json::json!({"action": "delete_profile", "value": null}),
+            serde_json::json!({"action": "edit_profile", "value": null}),
             serde_json::json!({"action": "generate", "value": null}),
+            serde_json::json!({"action": "switch_chat_model", "value": "muse-ember-1.1"}),
             serde_json::json!({"action": "switch_chat_model", "value": null}),
-            serde_json::json!({"action": "switch_chat_model", "value": "two words"}),
+            serde_json::json!({"action": "switch_image_model", "value": null}),
+            serde_json::json!({"action": "switch_3d_model", "value": "two words"}),
+            serde_json::json!({"action": "add_connection", "value": {
+                "name": "X", "address": "https://h.example", "card": "chat",
+                "api_key": "FAKESECRET9f8e7d6c"
+            }}),
+            serde_json::json!({"action": "add_connection", "value": {
+                "name": "X", "card": "chat"
+            }}),
+            serde_json::json!({"action": "add_connection", "value": {
+                "name": "X", "address": "https://h.example", "card": "bogus"
+            }}),
+            serde_json::json!({"action": "add_connection", "value": "https://h.example"}),
             serde_json::json!({"action": "set_theme", "value": "../evil"}),
             serde_json::json!({"action": "open_settings", "value": "unexpected"}),
             serde_json::json!({"action": "open_settings", "api_key": "FAKE"}),
@@ -778,6 +950,22 @@ mod tests {
         ] {
             assert!(parse_app_action(&bad).is_err(), "accepted {bad}");
         }
+        // The brief instructions name the new actions, never a
+        // chat-model switch, and carry the Settings path for it.
+        let instruction = main_chat_brief_instruction();
+        assert!(instruction.contains("switch_image_model"), "{instruction}");
+        assert!(instruction.contains("add_connection"), "{instruction}");
+        assert!(!instruction.contains("switch_chat_model"), "{instruction}");
+        assert!(instruction.contains("Settings →"), "{instruction}");
+        assert!(chat_model_switch_request("switch your chat model please"));
+        assert!(chat_model_switch_request("change the llm you talk with"));
+        assert!(!chat_model_switch_request(
+            "switch the picture model to flux-pro"
+        ));
+        assert!(!chat_model_switch_request(
+            "switch to trellis-3d for 3d models"
+        ));
+        assert!(!chat_model_switch_request("make a treasure chest"));
         // A proposal carries the validated action alongside the brief.
         let proposal = parse_main_chat_proposal(
             "{\"brief\": null, \"requestedTool\": null, \

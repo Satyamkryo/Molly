@@ -43,6 +43,9 @@ interface ExportDirView {
 interface Props {
   onOpenAppearance: () => void;
   onChanged: () => void;
+  /** A connection Molly just added in chat: show that card with
+   *  this profile selected so its key can be entered here. */
+  focusRequest?: { slot: Slot; profileId: string; nonce: number } | null;
 }
 
 const SLOT_INFO: Record<
@@ -181,7 +184,7 @@ function SlotCard(props: SlotCardProps) {
   const catalogNote = catalogNoteFor(slot, catalog);
 
   return (
-    <section className="model-card" aria-label={info.title}>
+    <section className="model-card" id={`settings-card-${slot}`} aria-label={info.title}>
       <div className="model-card-head">
         <div>
           <h2 className="model-card-title">{info.title}</h2>
@@ -478,7 +481,7 @@ function SlotCard(props: SlotCardProps) {
  * backend. Each card owns its profiles: a connection saved on one
  * card never appears in, or is reused by, another card.
  */
-export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
+export default function ModelsSettings({ onOpenAppearance, onChanged, focusRequest }: Props) {
   const [profiles, setProfiles] = useState<ProfileDto[]>([]);
   const [catalogs, setCatalogs] = useState<Record<string, CatalogModel[]>>({});
   const [allCatalogs, setAllCatalogs] = useState<Record<string, CatalogModel[]>>({});
@@ -541,6 +544,28 @@ export default function ModelsSettings({ onOpenAppearance, onChanged }: Props) {
       })
       .catch(() => {});
   }, [load]);
+
+  // A connection Molly added in chat opens here selected, with
+  // the one-step-left status on its card.
+  const appliedFocusNonce = useRef<number | null>(null);
+  useEffect(() => {
+    if (!focusRequest || !loaded) return;
+    if (appliedFocusNonce.current === focusRequest.nonce) return;
+    const { slot, profileId } = focusRequest;
+    const found = profiles.find(
+      (p) => p.id === profileId && profileBelongsToSlot(p, slot),
+    );
+    if (!found) return;
+    appliedFocusNonce.current = focusRequest.nonce;
+    setSelected((prev) =>
+      prev[slot] === profileId ? prev : { ...prev, [slot]: profileId },
+    );
+    setNonce((n) => n + 1);
+    setStatus(profileId, "Add your key here to finish.");
+    document
+      .getElementById(`settings-card-${slot}`)
+      ?.scrollIntoView({ block: "start" });
+  }, [focusRequest, loaded, profiles]);
 
   const setStatus = (profileId: string, text: string) =>
     setStatusByProfile((prev) => ({ ...prev, [profileId]: text }));

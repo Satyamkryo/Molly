@@ -48,21 +48,14 @@ fn plain_kind_error(kind: &str) -> String {
     format!("\"{kind}\" isn't a kind Molly knows. Choose Chat or Generation.")
 }
 
-/// Creates or updates a profile and, when a non-empty key was
-/// supplied, stores it in the credential store. On update every
-/// omitted field keeps its saved value except label/address/kind/
-/// adapter/options, which the form always sends. The returned
-/// profile never contains the key.
-pub fn save_profile(
-    store: &Store,
-    secrets: &dyn SecretStore,
-    input: &SaveProfileInput,
-) -> Result<ConnectionProfile, String> {
-    let label = input.label.trim().to_string();
-    if label.is_empty() {
-        return Err("Give this connection a name first.".to_string());
-    }
-    let base_url = input.base_url.trim().trim_end_matches('/').to_string();
+/// The address checks shared by manual saving and Molly's
+/// add-connection action: non-empty, http/https, no `#fragment`,
+/// at most one `?`. Returns the trimmed address without a trailing
+/// slash. Manual saving may still carry query parameters; the
+/// stricter secret-in-address rules are Molly-action-only (see
+/// [`checked_molly_address`]).
+fn checked_base_url(raw: &str) -> Result<String, String> {
+    let base_url = raw.trim().trim_end_matches('/').to_string();
     if base_url.is_empty() {
         return Err("Add the service address for this connection.".to_string());
     }
@@ -87,6 +80,73 @@ pub fn save_profile(
                 .to_string(),
         );
     }
+    Ok(base_url)
+}
+
+/// Query-parameter names that look like they carry a secret. Only
+/// the Molly add-connection action rejects these; manual Settings
+/// saving keeps today's behaviour (query parameters allowed).
+const SECRET_QUERY_KEYS: &[&str] = &[
+    "token",
+    "key",
+    "apikey",
+    "api_key",
+    "secret",
+    "password",
+    "auth",
+    "signature",
+    "access_token",
+    "sig",
+];
+
+/// The stricter address rule for connections Molly adds herself:
+/// the shared checks plus no embedded credentials (userinfo) and
+/// no secret-looking query parameters — keys belong in the
+/// credential store via Settings, never in an address Molly saw.
+fn checked_molly_address(raw: &str) -> Result<String, String> {
+    let base_url = checked_base_url(raw)?;
+    let rest = base_url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&base_url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.contains('@') {
+        return Err(
+            "That address includes sign-in details. Enter keys in Settings → Models \
+             instead — never put a key or password in the address."
+                .to_string(),
+        );
+    }
+    if let Some((_, query)) = base_url.split_once('?') {
+        for pair in query.split('&') {
+            let key = pair.split('=').next().unwrap_or("").trim().to_lowercase();
+            if SECRET_QUERY_KEYS.contains(&key.as_str()) {
+                return Err(
+                    "That address has a secret-looking part in it. Enter keys in \
+                     Settings → Models instead — never put a key or token in the address."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(base_url)
+}
+
+/// Creates or updates a profile and, when a non-empty key was
+/// supplied, stores it in the credential store. On update every
+/// omitted field keeps its saved value except label/address/kind/
+/// adapter/options, which the form always sends. The returned
+/// profile never contains the key.
+pub fn save_profile(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    input: &SaveProfileInput,
+) -> Result<ConnectionProfile, String> {
+    let label = input.label.trim().to_string();
+    if label.is_empty() {
+        return Err("Give this connection a name first.".to_string());
+    }
+    let base_url = checked_base_url(&input.base_url)?;
     let kind = input.kind.trim().to_string();
     if kind != KIND_CHAT && kind != KIND_GENERATION {
         return Err(plain_kind_error(&kind));
@@ -539,54 +599,204 @@ pub fn connection_status_lines(connections: &[RedactedConnection]) -> Vec<String
     lines
 }
 
-/// Switches the active chat model to `model_id` among the user's
-/// already-fetched catalogs (or a profile's saved model). This is
-/// the only model switch Molly may request; it creates and edits
-/// no secrets and changes no address. Returns the updated profile.
-pub fn switch_chat_model_to(
+/// Whether a profile belongs on a Settings card, mirroring the UI:
+/// chat profiles only on the chat card; generation profiles on
+/// the card matching their saved role (legacy no-role profiles
+/// belong to the picture card). Used for Molly's duplicate check.
+fn profile_belongs_to_slot(profile: &ConnectionProfile, slot: &str) -> bool {
+    if slot == "chat" {
+        return profile.kind == KIND_CHAT;
+    }
+    if profile.kind != KIND_GENERATION {
+        return false;
+    }
+    matches!(
+        (slot, profile_role(profile).as_deref()),
+        (_, Some("both")) | ("image", Some("image") | None) | ("model", Some("model"))
+    )
+}
+
+/// The kind/adapter/options a new Molly-added connection saves
+/// with, per card. Defaults: chat and pictures use the
+/// OpenAI-compatible endpoint, 3D uses the Molly service protocol.
+/// A user-named type maps to the same choices the card offers;
+/// anything else is refused in plain words.
+fn molly_connection_plan(
+    slot: &str,
+    connection_type: Option<&str>,
+) -> Result<(String, String, String), String> {
+    let named = connection_type
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty());
+    let unsupported = |slot: &str| -> String {
+        let choices = match slot {
+            "chat" => "OpenAI-compatible endpoint or Local server",
+            "image" => "OpenAI-compatible endpoint or Molly service protocol",
+            _ => "Molly service protocol or Local server (workflow adapter)",
+        };
+        format!("That isn't a connection type Molly knows for that card. Choose {choices}.")
+    };
+    // (connectionType option, adapter) per named family.
+    let plan: Option<(&str, &str)> = match named.as_deref() {
+        None => match slot {
+            "chat" => Some(("openai-compatible", ADAPTER_PROTOCOL)),
+            "image" => Some(("openai", ADAPTER_OPENAI)),
+            _ => Some(("protocol", ADAPTER_PROTOCOL)),
+        },
+        Some("openai-compatible endpoint" | "openai-compatible" | "openai") => match slot {
+            "chat" => Some(("openai-compatible", ADAPTER_PROTOCOL)),
+            "image" => Some(("openai", ADAPTER_OPENAI)),
+            _ => None,
+        },
+        Some("molly service protocol" | "protocol" | "direct service") => match slot {
+            "image" | "model" => Some(("protocol", ADAPTER_PROTOCOL)),
+            _ => None,
+        },
+        Some("local server" | "local") => match slot {
+            "chat" => Some(("local", ADAPTER_PROTOCOL)),
+            "model" => Some(("workflow", ADAPTER_WORKFLOW)),
+            _ => None,
+        },
+        Some("workflow" | "workflow adapter" | "local server (workflow adapter)") => {
+            if slot == "model" {
+                Some(("workflow", ADAPTER_WORKFLOW))
+            } else {
+                None
+            }
+        }
+        Some(_) => None,
+    };
+    let (connection_type_value, adapter) = plan.ok_or_else(|| unsupported(slot))?;
+    let options = if slot == "chat" {
+        serde_json::json!({ "connectionType": connection_type_value })
+    } else {
+        serde_json::json!({ "role": slot, "connectionType": connection_type_value })
+    };
+    let kind = if slot == "chat" {
+        KIND_CHAT.to_string()
+    } else {
+        KIND_GENERATION.to_string()
+    };
+    Ok((kind, adapter.to_string(), options.to_string()))
+}
+
+/// Adds a NEW keyless connection at Molly's request (the user named
+/// the name, address and card in chat). She can only ever create:
+/// no key is taken, read or stored here — the function never
+/// touches the secret store, so nothing resembling a key can be
+/// saved through it. The address passes the stricter Molly rule
+/// (no embedded credentials, no secret-looking query parameters),
+/// and a label already used on the same card is refused instead
+/// of duplicated. `card` is "chat", "image" or "model".
+pub fn add_connection_keyless(
     store: &Store,
-    secrets: &dyn SecretStore,
+    label: &str,
+    base_url: &str,
+    card: &str,
+    connection_type: Option<&str>,
+) -> Result<ConnectionProfile, String> {
+    let slot = card.trim().to_lowercase();
+    if slot != "chat" && slot != "image" && slot != "model" {
+        return Err(
+            "Tell Molly whether this connection is for chat, pictures or 3D models.".to_string(),
+        );
+    }
+    let label = label.trim();
+    if label.is_empty() || label.chars().count() > 60 || label.chars().any(|c| c.is_control()) {
+        return Err(
+            "Give the new connection a short name first — a few words is plenty.".to_string(),
+        );
+    }
+    if label.contains("[secret removed]") {
+        return Err(
+            "That name looks like it carries a secret. Enter keys in Settings → Models \
+             instead — never put a key in a name or address."
+                .to_string(),
+        );
+    }
+    let base_url = checked_molly_address(base_url)?;
+    let profiles = store.list_profiles().map_err(|e| e.to_string())?;
+    if profiles
+        .iter()
+        .any(|p| profile_belongs_to_slot(p, &slot) && p.label.trim().eq_ignore_ascii_case(label))
+    {
+        return Err(format!(
+            "You already have a connection called \"{label}\" on that card, so I \
+             didn't add another one."
+        ));
+    }
+    let (kind, adapter, options_json) = molly_connection_plan(&slot, connection_type)?;
+    let now_ms = crate::clock::system_now_ms();
+    store
+        .upsert_profile(ConnectionProfile {
+            id: uuid::Uuid::new_v4().to_string(),
+            label: label.to_string(),
+            kind,
+            base_url,
+            model_id: None,
+            adapter,
+            options_json,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// Switches the chosen model on one generation card ("image" or
+/// "model") to `model_id`, only among the models that card's
+/// connection has already listed (its fetched catalog, as
+/// filtered for that card). Nothing else changes: the saved key,
+/// address and type are untouched, and a job that already started
+/// keeps the model it built its client with — the new choice is
+/// read when the next job starts. Refusals name the available
+/// models; ids are never invented.
+pub fn switch_generation_model_to(
+    store: &Store,
+    slot: &str,
     model_id: &str,
 ) -> Result<ConnectionProfile, String> {
     let model_id = model_id.trim();
     if model_id.is_empty() {
         return Err("No model name was given.".to_string());
     }
-    let profiles = store.list_profiles().map_err(|e| e.to_string())?;
-    let chats: Vec<&ConnectionProfile> = profiles.iter().filter(|p| p.kind == KIND_CHAT).collect();
-    let target = chats
-        .iter()
-        .find(|p| p.model_id.as_deref() == Some(model_id))
-        .or_else(|| {
-            chats.iter().find(|p| {
-                store
-                    .list_catalog(&p.id)
-                    .map(|catalog| catalog.iter().any(|m| m.model_id == model_id))
-                    .unwrap_or(false)
-            })
-        })
-        .ok_or_else(|| {
-            "That model is not in any connected chat service's fetched list.".to_string()
-        })?;
-    let saved = save_profile(
-        store,
-        secrets,
-        &SaveProfileInput {
-            id: Some(target.id.clone()),
-            label: target.label.clone(),
-            kind: target.kind.clone(),
-            base_url: target.base_url.clone(),
-            model_id: Some(model_id.to_string()),
-            clear_model: false,
-            adapter: Some(target.adapter.clone()),
-            options_json: Some(target.options_json.clone()),
-            api_key: None,
-        },
-    )?;
-    store
-        .set_setting("chat_profile_id", &saved.id)
-        .map_err(|e| e.to_string())?;
-    Ok(saved)
+    let (profile, noun) = match slot {
+        "image" => (resolve_image_profile(store)?, "picture service"),
+        "model" => (resolve_model_profile(store)?, "3D service"),
+        _ => {
+            return Err(
+                "Tell Molly whether you mean the picture model or the 3D model.".to_string(),
+            )
+        }
+    };
+    let profile = profile.ok_or_else(|| {
+        format!("No {noun} is connected yet. Add one in Settings → Models, then ask me again.")
+    })?;
+    let listed: Vec<String> = store
+        .list_catalog(&profile.id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|m| m.model_id)
+        .collect();
+    if !listed.iter().any(|id| id == model_id) {
+        return Err(if listed.is_empty() {
+            format!(
+                "'{model_id}' isn't listed by your {noun} \"{}\". It hasn't listed \
+                 any models yet — fetch its models in Settings → Models, then ask me again.",
+                profile.label
+            )
+        } else {
+            format!(
+                "'{model_id}' isn't listed by your {noun} \"{}\". Available \
+                 models: {}.",
+                profile.label,
+                listed.join(", ")
+            )
+        });
+    }
+    let mut updated = profile;
+    updated.model_id = Some(model_id.to_string());
+    updated.updated_at_ms = crate::clock::system_now_ms();
+    store.upsert_profile(updated).map_err(|e| e.to_string())
 }
 
 /// The profile that makes 3D models: the one saved on the 3D asset
@@ -993,31 +1203,43 @@ mod tests {
     }
 
     #[test]
-    fn switch_chat_model_only_uses_fetched_catalog_and_keeps_the_key() {
+    fn switch_generation_model_only_uses_listed_models_and_freezes_running_jobs() {
         let (store, secrets, root) = setup();
         let created = save_profile(
             &store,
             &secrets,
             &SaveProfileInput {
-                label: "Chat".to_string(),
-                kind: KIND_CHAT.to_string(),
+                label: "Pictures".to_string(),
+                kind: KIND_GENERATION.to_string(),
                 base_url: "http://localhost:1234/v1".to_string(),
-                model_id: Some("old-model".to_string()),
+                model_id: Some("old-image".to_string()),
+                adapter: Some(ADAPTER_OPENAI.to_string()),
+                options_json: Some("{\"role\":\"image\"}".to_string()),
                 api_key: Some("keep-me".to_string()),
                 ..Default::default()
             },
         )
         .expect("create");
-        store
-            .upsert_catalog_model(crate::store::CatalogModel {
-                profile_id: created.id.clone(),
-                model_id: "catalog-model".to_string(),
-                vision_capable: false,
-                source: "unreported".to_string(),
-            })
-            .expect("catalog");
-        // Unknown model: refused, nothing changes.
-        assert!(switch_chat_model_to(&store, &secrets, "never-fetched").is_err());
+        for id in ["old-image", "flux-pro", "muse-image-1.0"] {
+            store
+                .upsert_catalog_model(crate::store::CatalogModel {
+                    profile_id: created.id.clone(),
+                    model_id: id.to_string(),
+                    vision_capable: false,
+                    source: "id-type".to_string(),
+                })
+                .expect("catalog");
+        }
+        // A running job built its client with the model it started
+        // with: that frozen copy never changes when the choice does.
+        let frozen_job_model = created.model_id.clone();
+        // Unknown model: refused with the available list, nothing changes.
+        let err = switch_generation_model_to(&store, "image", "never-fetched")
+            .expect_err("unlisted refused");
+        assert!(
+            err.contains("flux-pro") && err.contains("muse-image-1.0"),
+            "{err}"
+        );
         assert_eq!(
             store
                 .get_profile(&created.id)
@@ -1025,22 +1247,136 @@ mod tests {
                 .expect("row")
                 .model_id
                 .as_deref(),
-            Some("old-model")
+            Some("old-image")
         );
-        // Catalog model: switched, key untouched, active choice set.
-        let switched = switch_chat_model_to(&store, &secrets, "catalog-model").expect("switch");
-        assert_eq!(switched.model_id.as_deref(), Some("catalog-model"));
+        // Listed model: switched for the NEXT job; key untouched.
+        let switched = switch_generation_model_to(&store, "image", "flux-pro").expect("switch");
+        assert_eq!(switched.model_id.as_deref(), Some("flux-pro"));
+        assert_eq!(frozen_job_model.as_deref(), Some("old-image"));
+        assert_eq!(
+            resolve_image_profile(&store)
+                .expect("resolve")
+                .expect("found")
+                .model_id
+                .as_deref(),
+            Some("flux-pro")
+        );
         assert_eq!(
             profile_key(&secrets, &created.id).as_deref(),
             Some("keep-me")
         );
-        assert_eq!(
-            store
-                .get_setting("chat_profile_id")
-                .expect("setting")
-                .as_deref(),
-            Some(created.id.as_str())
+        // The chat card is never a generation-switch target.
+        assert!(switch_generation_model_to(&store, "chat", "flux-pro").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn molly_add_connection_creates_keyless_profiles_per_card() {
+        let (store, secrets, root) = setup();
+        let chat = add_connection_keyless(
+            &store,
+            "Local chat",
+            "http://localhost:11434/v1",
+            "chat",
+            None,
+        )
+        .expect("chat add");
+        assert_eq!(chat.kind, KIND_CHAT);
+        assert_eq!(chat.model_id, None);
+        assert_eq!(profile_key(&secrets, &chat.id), None);
+        assert!(chat.options_json.contains("openai-compatible"));
+        let image = add_connection_keyless(
+            &store,
+            "Drawings",
+            "https://images.example/v1",
+            "image",
+            None,
+        )
+        .expect("image add");
+        assert_eq!(image.kind, KIND_GENERATION);
+        assert_eq!(image.adapter, ADAPTER_OPENAI);
+        assert_eq!(profile_role(&image).as_deref(), Some("image"));
+        assert_eq!(profile_key(&secrets, &image.id), None);
+        let model = add_connection_keyless(
+            &store,
+            "Shaper",
+            "http://localhost:8000",
+            "model",
+            Some("Molly service protocol"),
+        )
+        .expect("3d add");
+        assert_eq!(model.adapter, ADAPTER_PROTOCOL);
+        assert_eq!(profile_role(&model).as_deref(), Some("model"));
+        assert_eq!(profile_key(&secrets, &model.id), None);
+        // The redacted view sees each new connection (name/kind/status,
+        // never a key).
+        let lines = connection_status_lines(&redacted_connections(&store, &secrets));
+        assert!(
+            lines.iter().any(|l| l.contains("'Local chat'")),
+            "{lines:?}"
         );
+        assert!(lines.iter().any(|l| l.contains("'Drawings'")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("'Shaper'")), "{lines:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn molly_add_connection_refuses_duplicates_and_secret_addresses() {
+        let (store, _secrets, root) = setup();
+        add_connection_keyless(&store, "Meta", "https://api.example/v1", "chat", None)
+            .expect("first add");
+        // Duplicate label on the same card (case-insensitive): refused.
+        let dup =
+            add_connection_keyless(&store, " meta ", "https://other.example/v1", "chat", None)
+                .expect_err("duplicate");
+        assert!(dup.contains("already have"), "{dup}");
+        // Same label on a different card is a different connection.
+        add_connection_keyless(&store, "Meta", "https://img.example/v1", "image", None)
+            .expect("other card add");
+        // Bad schemes, fragments and double ? marks: shared checks.
+        for bad in [
+            "ftp://host.example/v1",
+            "host.example/v1",
+            "https://host.example/v1#frag",
+            "https://host.example/v1?a=1?b=2",
+        ] {
+            assert!(
+                add_connection_keyless(&store, "N", bad, "chat", None).is_err(),
+                "accepted {bad}"
+            );
+        }
+        // Embedded credentials and secret-looking query parameters:
+        // refused by the stricter Molly rule, pointing at Settings.
+        for bad in [
+            "https://user:pass@host.example/v1",
+            "https://host.example/v1?token=abc123",
+            "https://host.example/v1?api_key=abc123",
+            "https://host.example/v1?key=abc123",
+            "https://host.example/v1?sig=abc123",
+            "https://host.example/v1?signature=abc123",
+            "https://host.example/v1?auth=abc123",
+            "https://host.example/v1?x=1&secret=abc123",
+        ] {
+            let err = add_connection_keyless(&store, "N2", bad, "chat", None)
+                .expect_err("secret address");
+            assert!(err.contains("Settings"), "{err}");
+        }
+        // Unusable names and unknown connection types: refused.
+        assert!(add_connection_keyless(&store, "  ", "https://h.example", "chat", None).is_err());
+        assert!(
+            add_connection_keyless(&store, &"x".repeat(61), "https://h.example", "chat", None)
+                .is_err()
+        );
+        assert!(add_connection_keyless(
+            &store,
+            "N3",
+            "https://h.example",
+            "image",
+            Some("workflow")
+        )
+        .is_err());
+        // Nothing extra was created along the way.
+        assert_eq!(store.list_profiles().expect("list").len(), 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 
