@@ -159,19 +159,19 @@ pub fn save_profile(
     let options_json = input.options_json.clone().unwrap_or_default();
 
     let now_ms = crate::clock::system_now_ms();
-    // Remember the previous endpoint to bind the catalog to this
+    // Remember the previous profile to bind the catalog to this
     // revision: a changed address/adapter starts with an empty
     // catalog so a late fetch for the old endpoint (or the old
     // entries themselves) can never authorize the successor's
     // model choices.
-    let mut previous_endpoint: Option<(String, String)> = None;
+    let mut previous_profile: Option<ConnectionProfile> = None;
     let profile = match &input.id {
         Some(existing_id) => {
             let existing = store
                 .get_profile(existing_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "That connection no longer exists. Add it again.".to_string())?;
-            previous_endpoint = Some((existing.base_url.clone(), existing.adapter.clone()));
+            previous_profile = Some(existing.clone());
             ConnectionProfile {
                 id: existing.id.clone(),
                 label,
@@ -237,9 +237,24 @@ pub fn save_profile(
     };
     // A new endpoint revision starts with no catalog entries: the
     // previous endpoint's entries must not authorize the successor.
-    if let Some((old_base, old_adapter)) = previous_endpoint {
-        if old_base != saved.base_url || old_adapter != saved.adapter {
-            let _ = store.replace_catalog(&saved.id, Vec::new());
+    // Manually added models always survive the invalidation itself
+    // (see `replace_catalog`); only provider entries are cleared.
+    // The endpoint change and the invalidation commit together: if
+    // the invalidation fails, the endpoint update rolls back and
+    // the failure is reported, so a stale catalog can never
+    // authorize the new endpoint.
+    if let Some(previous) = previous_profile {
+        if previous.base_url != saved.base_url || previous.adapter != saved.adapter {
+            if let Err(error) = store.replace_catalog(&saved.id, Vec::new()) {
+                let _ = store.upsert_profile(previous);
+                if new_key.is_some() {
+                    restore_key(&profile_id, previous_key.as_deref(), secrets);
+                }
+                return Err(format!(
+                    "Molly couldn't finish saving that connection just now ({error}). \
+                     Nothing was changed — try again."
+                ));
+            }
         }
     }
     Ok(saved)

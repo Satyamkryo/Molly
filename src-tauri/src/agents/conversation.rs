@@ -183,31 +183,74 @@ fn contains_model_token(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
-    let hb = haystack.as_bytes();
-    let nb = needle.as_bytes();
-    if nb.len() > hb.len() {
+    let nb_len = needle.len();
+    if nb_len > haystack.len() {
         return false;
     }
+    // `from` always stays on a UTF-8 boundary: it starts at 0 and
+    // advances by whole characters below, while `find` returns
+    // boundary indices for a valid `from` slice.
     let mut from = 0usize;
-    while from + nb.len() <= hb.len() {
-        if let Some(rel) = haystack[from..].find(needle) {
-            let pos = from + rel;
-            let before_ok = pos == 0 || !is_model_char(hb[pos - 1] as char);
-            let end = pos + nb.len();
-            let after_ok = end >= hb.len() || !is_model_char(hb[end] as char);
-            if before_ok && after_ok {
-                return true;
-            }
-            from = pos + 1;
-        } else {
+    while from + nb_len <= haystack.len() {
+        let Some(rel) = haystack[from..].find(needle) else {
             break;
+        };
+        let pos = from + rel;
+        let before_ok = haystack[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_model_char(c));
+        let end = pos + nb_len;
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_model_char(c));
+        if before_ok && after_ok {
+            return true;
         }
+        // Advance by one Unicode scalar so the next slice stays on a
+        // boundary while still finding overlapping matches (same as
+        // +1 for the ASCII model ids in practice).
+        from = pos
+            + haystack[pos..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(1);
     }
     false
 }
 
 fn is_model_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' || c == '/'
+}
+
+/// All byte offsets of `needle` in `haystack`, advancing by one
+/// Unicode scalar so every `haystack[from..]` slice stays on a
+/// character boundary while overlapping matches are still found.
+fn find_substring_positions(haystack: &str, needle: &str) -> Vec<usize> {
+    let mut positions = Vec::new();
+    if needle.is_empty() {
+        return positions;
+    }
+    let mut from = 0usize;
+    while from <= haystack.len() {
+        let Some(rel) = haystack[from..].find(needle) else {
+            break;
+        };
+        let pos = from + rel;
+        positions.push(pos);
+        from = pos
+            + haystack[pos..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(1);
+        if from >= haystack.len() {
+            break;
+        }
+    }
+    positions
 }
 
 /// True when the lowercased name and address occur within a short
@@ -218,30 +261,197 @@ fn name_and_address_together(haystack: &str, name: &str, address: &str) -> bool 
         return false;
     }
     const WINDOW: usize = 500;
-    let mut name_positions = Vec::new();
-    let mut from = 0usize;
-    while let Some(rel) = haystack[from..].find(name) {
-        name_positions.push(from + rel);
-        from += rel + 1;
-        if from >= haystack.len() {
-            break;
+    let name_positions = find_substring_positions(haystack, name);
+    let addr_positions = find_substring_positions(haystack, address);
+    // Both lists ascend, so a linear two-pointer scan preserves the
+    // 500-byte acceptance rule without the quadratic pairing.
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < name_positions.len() && j < addr_positions.len() {
+        let n = name_positions[i];
+        let a = addr_positions[j];
+        let (lo, hi) = if n <= a { (n, a) } else { (a, n) };
+        if hi.saturating_sub(lo) <= WINDOW {
+            return true;
+        }
+        if n < a {
+            i += 1;
+        } else {
+            j += 1;
         }
     }
-    let mut addr_positions = Vec::new();
-    let mut from = 0usize;
-    while let Some(rel) = haystack[from..].find(address) {
-        addr_positions.push(from + rel);
-        from += rel + 1;
-        if from >= haystack.len() {
-            break;
+    false
+}
+
+/// True when `address` appears in `user_text` as a whole URL token,
+/// not as a substring or prefix of a longer URL. Whitespace delimits
+/// tokens; surrounding quotes/brackets and trailing sentence
+/// punctuation are ignored, and a trailing slash is insignificant
+/// (both sides go through base-URL normalization). Comparison stays
+/// case-sensitive: a differently cased path or query is a different
+/// endpoint, and scheme/host case differences are not accepted
+/// either.
+fn address_mentioned_exact(user_text: &str, address: &str) -> bool {
+    let wanted = crate::net::normalize_base_url(address.trim());
+    if wanted.is_empty() {
+        return false;
+    }
+    for raw in user_text.split_whitespace() {
+        let token = raw.trim_matches(['"', '\'', '<', '>', '(', ')', '[', ']', '{', '}']);
+        let token = token.trim_end_matches(['.', ',', ';', '!', ':']);
+        if token.is_empty() {
+            continue;
+        }
+        if crate::net::normalize_base_url(token) == wanted {
+            return true;
         }
     }
-    for n in &name_positions {
-        for a in &addr_positions {
-            let (lo, hi) = if n <= a { (*n, *a) } else { (*a, *n) };
-            if hi.saturating_sub(lo) <= WINDOW {
-                return true;
+    false
+}
+
+/// How many distinct service addresses the turn names (normalized
+/// URL tokens starting with http(s)://). More than one means the
+/// turn discusses multiple connections, so no single proposed
+/// combination auto-authorizes.
+fn distinct_url_tokens(user_text: &str) -> usize {
+    use std::collections::HashSet;
+    let mut set = HashSet::new();
+    for raw in user_text.split_whitespace() {
+        let token = raw.trim_matches(['"', '\'', '<', '>', '(', ')', '[', ']', '{', '}']);
+        let token = token.trim_end_matches(['.', ',', ';', '!', ':']);
+        if token.is_empty() {
+            continue;
+        }
+        let lower = token.to_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            set.insert(crate::net::normalize_base_url(token));
+        }
+    }
+    set.len()
+}
+
+fn card_keywords(card: &str) -> &'static [&'static str] {
+    match card {
+        "chat" => &["chat"],
+        "image" => &["picture", "image"],
+        "model" => &["3d", "model", "mesh"],
+        _ => &[],
+    }
+}
+
+/// The words that must appear near the same name-address mention for
+/// a non-default connection type. `None` means the proposed type is
+/// the documented default and needs no naming.
+fn type_keywords_for_proximity(card: &str, connection_type: &str) -> Option<Vec<String>> {
+    let ct = connection_type.trim().to_lowercase();
+    let is_default = match card {
+        "chat" => ct.contains("openai"),
+        "image" => {
+            ct == "openai" || ct.contains("openai-compatible") || ct == "openai-compatible endpoint"
+        }
+        "model" => ct.contains("protocol") || ct.contains("molly service") || ct.contains("direct"),
+        _ => false,
+    };
+    if is_default {
+        return None;
+    }
+    if ct.contains("workflow") {
+        Some(vec!["workflow".to_string()])
+    } else if ct.contains("openai") {
+        Some(vec!["openai".to_string(), "compatible".to_string()])
+    } else if ct.contains("protocol") || ct.contains("direct") || ct.contains("molly service") {
+        Some(vec![
+            "protocol".to_string(),
+            "direct".to_string(),
+            "molly service".to_string(),
+        ])
+    } else if ct.contains("local") {
+        Some(vec!["local".to_string()])
+    } else {
+        Some(vec![ct])
+    }
+}
+
+fn within_window_of_pair(pos: usize, lo: usize, hi: usize, window: usize) -> bool {
+    if pos <= lo {
+        lo.saturating_sub(pos) <= window
+    } else if pos >= hi {
+        pos.saturating_sub(hi) <= window
+    } else {
+        true
+    }
+}
+
+/// True when some name-address pair within `WINDOW` also has the
+/// card word (and, for a non-default type, a type word) within
+/// `WINDOW` of that same pair. Card/type words inside the address
+/// itself do not count, so a URL like https://images.example…
+/// cannot supply them.
+fn connection_parts_clustered(
+    haystack: &str,
+    name: &str,
+    address_lower: &str,
+    card: &str,
+    type_keys: Option<&[String]>,
+) -> bool {
+    const WINDOW: usize = 500;
+    let name_positions = find_substring_positions(haystack, name);
+    let addr_positions = find_substring_positions(haystack, address_lower);
+    if name_positions.is_empty() || addr_positions.is_empty() {
+        return false;
+    }
+    let addr_spans: Vec<(usize, usize)> = addr_positions
+        .iter()
+        .map(|&p| (p, p + address_lower.len()))
+        .collect();
+    let mut card_positions = Vec::new();
+    for key in card_keywords(card) {
+        for pos in find_substring_positions(haystack, key) {
+            let end = pos + key.len();
+            if addr_spans.iter().any(|(s, e)| pos < *e && *s < end) {
+                continue;
             }
+            card_positions.push(pos);
+        }
+    }
+    if card_positions.is_empty() {
+        return false;
+    }
+    let mut type_positions = Vec::new();
+    if let Some(keys) = type_keys {
+        for key in keys {
+            for pos in find_substring_positions(haystack, key) {
+                let end = pos + key.len();
+                if addr_spans.iter().any(|(s, e)| pos < *e && *s < end) {
+                    continue;
+                }
+                type_positions.push(pos);
+            }
+        }
+        if type_positions.is_empty() {
+            return false;
+        }
+    }
+    for &n in &name_positions {
+        for &a in &addr_positions {
+            let (lo, hi) = if n <= a { (n, a) } else { (a, n) };
+            if hi.saturating_sub(lo) > WINDOW {
+                continue;
+            }
+            let card_near = card_positions
+                .iter()
+                .any(|&c| within_window_of_pair(c, lo, hi, WINDOW));
+            if !card_near {
+                continue;
+            }
+            if type_keys.is_some() {
+                let type_near = type_positions
+                    .iter()
+                    .any(|&t| within_window_of_pair(t, lo, hi, WINDOW));
+                if !type_near {
+                    continue;
+                }
+            }
+            return true;
         }
     }
     false
@@ -337,8 +547,10 @@ pub fn app_action_consented(action: &AppAction, user_text: &str) -> bool {
             // The address check is case-sensitive for path and
             // query (a differently cased path is a different
             // endpoint); scheme/host case differences are not
-            // accepted as the same endpoint here either.
-            let address_present = user_text.contains(&request.address);
+            // accepted as the same endpoint here either. The
+            // address must also appear as a whole URL token, not
+            // as a substring or prefix of a longer URL.
+            let address_present = address_mentioned_exact(user_text, &request.address);
             let spoken = t.replace(&request.address.to_lowercase(), " ");
             let card_named = match request.card.as_str() {
                 "chat" => spoken.contains("chat"),
@@ -367,6 +579,12 @@ pub fn app_action_consented(action: &AppAction, user_text: &str) -> bool {
             ) {
                 return false;
             }
+            // A turn naming two different service addresses cannot
+            // auto-authorize one of them: the combination needs
+            // explicit confirmation.
+            if distinct_url_tokens(user_text) > 1 {
+                return false;
+            }
             // Effective type: a provider-selected connection type
             // counts only when the user named that family (or when
             // it is the documented default, i.e. no type was
@@ -376,7 +594,19 @@ pub fn app_action_consented(action: &AppAction, user_text: &str) -> bool {
                     return false;
                 }
             }
-            true
+            // Card and (non-default) type must belong to the same
+            // name-address mention, not to unrelated sentences.
+            let type_keys = request
+                .connection_type
+                .as_deref()
+                .and_then(|ct| type_keywords_for_proximity(&request.card, ct));
+            connection_parts_clustered(
+                &t,
+                &request.name.to_lowercase(),
+                &request.address.to_lowercase(),
+                &request.card,
+                type_keys.as_deref(),
+            )
         }
         AppAction::ReportStatus => {
             t.contains("connect")
@@ -2892,6 +3122,75 @@ mod tests {
         assert!(!app_action_consented(
             &add,
             "add a 3d connection called Drawings at https://images.example/v1"
+        ));
+        // A longer URL with the proposed address as a prefix is not
+        // the same endpoint: consent requires the exact token.
+        assert!(!app_action_consented(
+            &add,
+            "add a picture connection called Drawings at https://images.example/v1/extra"
+        ));
+        // Trailing slashes and sentence punctuation still name the
+        // same endpoint.
+        assert!(app_action_consented(
+            &add,
+            "add a picture connection called Drawings at https://images.example/v1/"
+        ));
+        assert!(app_action_consented(
+            &add,
+            "add a picture connection called Drawings at https://images.example/v1."
+        ));
+        // Two different addresses in one turn need confirmation: no
+        // single combination auto-authorizes.
+        assert!(!app_action_consented(
+            &add,
+            "add a picture connection called Drawings at https://images.example/v1 and \
+             another picture connection called Sketches at https://other.example/v1"
+        ));
+        // Card must belong to the same mention: a card word only
+        // far past the 500-byte window does not consent, even though
+        // the word appears somewhere in the turn.
+        assert!(!app_action_consented(
+            &add,
+            "add a connection called Drawings at https://images.example/v1. \
+             Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod \
+             tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim \
+             veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea \
+             commodo consequat. Duis aute irure dolor in reprehenderit in voluptate \
+             velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint \
+             occaecat cupidatat non proident, sunt in culpa qui officia deserunt \
+             mollit anim id est laborum. Extra padding to push past five hundred \
+             characters total, ensuring distance. picture"
+        ));
+    }
+
+    #[test]
+    fn unicode_model_and_connection_scans_stay_on_char_boundaries() {
+        // A rejected Unicode model match must not leave the search
+        // offset inside a multi-byte character (which would panic on
+        // the next `haystack[from..]` slice). "é-" is a prefix of
+        // "é-foo" here, so it rejects without panicking.
+        assert!(!contains_model_token("é-foo", "é-"));
+        assert!(contains_model_token(
+            "switch to café-model for pictures",
+            "café-model"
+        ));
+        assert!(!contains_model_token(
+            "switch to café-modelx for pictures",
+            "café-model"
+        ));
+        // A substring of a longer id never consents, overlapping or not.
+        assert!(!contains_model_token("use aaa for pictures", "aa"));
+        // Name/address scans tolerate Unicode without panicking and
+        // keep the 500-byte window rule.
+        assert!(name_and_address_together(
+            "ajoute connexion dessinée à https://images.example/v1",
+            "dessinée",
+            "https://images.example/v1"
+        ));
+        assert!(!name_and_address_together(
+            "dessinée far away from the address",
+            "dessinée",
+            "https://images.example/v1"
         ));
     }
 

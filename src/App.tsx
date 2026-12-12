@@ -459,13 +459,17 @@ export default function App() {
           }
         }
         // Still-running jobs from the store become job cards again.
+        // Jobs waiting in `needs_recovery` keep their marker and are
+        // never resubmitted automatically: they are not active
+        // generations, so they must not be restored as running job
+        // cards (no `jobStarted` for them) until explicitly resolved.
         if (!isCurrent()) return;
         try {
           const jobs = await listJobs(id);
           if (!isCurrent()) return;
           for (const job of jobs) {
             if (job.toolId !== "generate") continue;
-            if (!["pending", "running", "needs_recovery"].includes(job.status)) continue;
+            if (!["pending", "running"].includes(job.status)) continue;
             applyDelivery({
               conversationId: id,
               jobId: job.id,
