@@ -33,6 +33,7 @@ export default function Appearance({ theme, onPick, onOpenModels }: Props) {
           onAppearance={() => {}}
         />
       </div>
+      <div className="settings-scroll">
       <p className="settings-intro">
         Pick a color theme. Charcoal Teal is the default. Your choice applies to every screen.
       </p>
@@ -73,6 +74,7 @@ export default function Appearance({ theme, onPick, onOpenModels }: Props) {
       <p className="settings-intro">
         Applies at once to chat, cards and the podium. Your choice is saved on this computer.
       </p>
+      </div>
     </div>
   );
 }

@@ -1447,7 +1447,7 @@ export default function App() {
     );
   } else if (screen === "settings") {
     content = (
-      <main className="main-panel main-panel-scroll" aria-label="Settings">
+      <main className="main-panel" aria-label="Settings">
         {settingsTab === "models" ? (
           <ModelsSettings
             onOpenAppearance={() => setSettingsTab("appearance")}

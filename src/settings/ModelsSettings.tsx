@@ -884,6 +884,7 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
           onAppearance={onOpenAppearance}
         />
       </div>
+      <div className="settings-scroll">
       {loaded ? (
         <>
           {renderCard("chat")}
@@ -954,6 +955,7 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
       ) : (
         <p className="screen-muted">Loading your connections…</p>
       )}
+      </div>
     </div>
   );
 }
