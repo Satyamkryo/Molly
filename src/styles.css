@@ -2123,6 +2123,13 @@ body.panel-resizing * {
   .app-shell.podium-open .sidebar {
     width: 52px;
   }
+  /* Same rail width for the expanded sidebar: this matches the
+     1100px block's specificity so it wins below 1024px while
+     still excluding the collapsed rail. */
+  .sidebar:not(.sidebar-collapsed),
+  .app-shell.podium-open .sidebar:not(.sidebar-collapsed) {
+    width: 52px;
+  }
   .sidebar .chat-list-panel,
   .sidebar .rail-separator {
     display: none;
@@ -2133,6 +2140,19 @@ body.panel-resizing * {
     display: flex;
   }
   .sidebar.chats-open .chat-list-panel {
+    display: flex;
+    position: absolute;
+    left: 52px;
+    top: 0;
+    bottom: 0;
+    width: min(280px, calc(100vw - 52px));
+    z-index: 60;
+    background: var(--surface-raised);
+  }
+  /* Full podium view keeps the same drawer when explicitly
+     opened: this outranks the full-view hide rule above while
+     leaving the list hidden when the drawer is closed. */
+  .app-shell.podium-full .sidebar.chats-open .chat-list-panel {
     display: flex;
     position: absolute;
     left: 52px;

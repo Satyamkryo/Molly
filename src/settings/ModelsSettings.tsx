@@ -523,8 +523,16 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
     image: 0,
     model: 0,
   });
-  const bumpNonce = (slot: Slot) =>
+  const bumpNonce = (slot: Slot) => {
+    // Remounting discards the card instance (and its local
+    // formRevisionRef, which restarts at 0): reset the parent
+    // sequence to match and invalidate any in-flight test from
+    // the previous instance so its late reply cannot overwrite
+    // the fresh card's "Checking…" status.
+    testSeqRef.current[slot] += 1;
+    formSeqRef.current[slot] = 0;
     setNonces((prev) => ({ ...prev, [slot]: prev[slot] + 1 }));
+  };
   const [statusByProfile, setStatusByProfile] = useState<Record<string, string>>({});
   const [testOk, setTestOk] = useState<Record<string, boolean>>({});
   const [exportDir, setExportDir] = useState<ExportDirView | null>(null);
@@ -596,6 +604,11 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
     setSelected((prev) =>
       prev[slot] === profileId ? prev : { ...prev, [slot]: profileId },
     );
+    // Same remount lifecycle as bumpNonce: invalidate any
+    // in-flight test and resync the revision check for the
+    // fresh card instance.
+    testSeqRef.current[slot] += 1;
+    formSeqRef.current[slot] = 0;
     setNonces((prev) => ({ ...prev, [slot]: prev[slot] + 1 }));
     setStatus(profileId, "Add your key here to finish.");
     document

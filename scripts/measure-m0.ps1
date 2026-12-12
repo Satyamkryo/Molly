@@ -70,8 +70,25 @@ function Get-TreeMemory {
 
 function Get-MeasureLines {
     if (-not (Test-Path $logErr)) { return @() }
-    Select-String -Path $logErr -Pattern 'M0_MEASURE' -ErrorAction SilentlyContinue |
-        ForEach-Object { $_.Line }
+    $raw = Get-Content -Path $logErr -Raw -ErrorAction SilentlyContinue
+    if ($null -eq $raw -or $raw -eq "") { return @() }
+    $complete = $raw -match "(\r\n|\n)$"
+    $lines = @(Select-String -Path $logErr -Pattern 'M0_MEASURE' -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.Line })
+    if ($lines.Count -eq 0) { return @() }
+    if (-not $complete) {
+        # The trailing record has no newline yet: it may be a torn
+        # write still being appended, so hold it back for the next
+        # poll instead of consuming (and possibly skipping) a
+        # partial record. Only the file's own last line can be
+        # incomplete.
+        $lastLine = @(Get-Content -Path $logErr -Tail 1 -ErrorAction SilentlyContinue)
+        if ($lastLine.Count -gt 0 -and $lines[-1] -eq $lastLine[-1]) {
+            if ($lines.Count -eq 1) { return @() }
+            return @($lines | Select-Object -SkipLast 1)
+        }
+    }
+    return $lines
 }
 
 $previousMeasureEnv = $env:MOLLY_MEASURE

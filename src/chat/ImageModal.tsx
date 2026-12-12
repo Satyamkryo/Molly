@@ -212,10 +212,15 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
                     className="btn modal-version-btn"
                     aria-label={`View version ${card.versions.indexOf(id) + 1}`}
                     onClick={() => {
+                      // Readiness and dimensions are tied to the
+                      // actual image URL (see the `shownUrl` effect
+                      // below): switching versions with an unchanged
+                      // URL keeps them, so the same picture does not
+                      // get stuck not-ready when no reload fires.
+                      // A different URL resets via that effect and
+                      // its own onLoad.
                       setViewingId(id);
                       setRegion(null);
-                      setImgNatural({ width: 0, height: 0 });
-                      setLoadedUrl(null);
                     }}
                   >
                     Version {card.versions.indexOf(id) + 1}

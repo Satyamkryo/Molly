@@ -223,14 +223,15 @@ function CameraRig({
     const aspect = size.width > 0 ? size.width / size.height : 1;
     const effectiveRadius = radius > 0 ? radius : radiusRef.current;
     const distance = fitDistance(effectiveRadius, fov, aspect);
-    // Clipping planes from the same bounds, kept valid at the
-    // closest permitted zoom: near stays well inside the closest
-    // camera distance below, so a front-facing surface (even one
-    // at the model's centre plane) remains visible on close-up
-    // instead of being clipped away long before touching it;
-    // far stays beyond the model at the fit distance.
+    // Zoom limits first: the farthest zoom-out plus the model's own
+    // radius sets the far plane, so the model never clips out when
+    // zooming away. Near stays well inside the closest permitted
+    // zoom below, so a front-facing surface (even one at the
+    // model's centre plane) remains visible on close-up instead of
+    // being clipped away long before touching it.
+    const maxDistance = Math.max(distance * 2, effectiveRadius * 4);
     perspective.near = Math.max(effectiveRadius * 0.01, 0.001);
-    perspective.far = distance + effectiveRadius * 4;
+    perspective.far = maxDistance + effectiveRadius * 4;
     perspective.updateProjectionMatrix();
     const position = cameraPositionForView(view, [0, 0, 0], distance);
     camera.position.set(position[0], position[1], position[2]);
@@ -241,7 +242,7 @@ function CameraRig({
       // farthest zoom stays inside `far` (the model never clips
       // out when zooming away).
       controls.minDistance = effectiveRadius * 0.05;
-      controls.maxDistance = Math.max(distance * 2, effectiveRadius * 4);
+      controls.maxDistance = maxDistance;
       controls.target.set(0, 0, 0);
       controls.update();
     }

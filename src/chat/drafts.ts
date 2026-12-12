@@ -23,7 +23,7 @@ export function parseDraftCache(raw: string | null): DraftCache {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     const out: DraftCache = {};
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof value === "string" && value.length > 0) out[key] = value;
+      if (typeof value === "string" && value.length > 0 && !looksLikeSecret(value)) out[key] = value;
     }
     return out;
   } catch {
@@ -41,7 +41,15 @@ export function loadDraftCache(): DraftCache {
 
 export function saveDraftCache(drafts: DraftCache): void {
   try {
-    localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
+    // Scrub any secret-looking entries before writing (defence in
+    // depth for caches written before the `withDraft` guard).
+    const clean: DraftCache = {};
+    for (const [key, value] of Object.entries(drafts)) {
+      if (typeof value === "string" && value.length > 0 && !looksLikeSecret(value)) {
+        clean[key] = value;
+      }
+    }
+    localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(clean));
   } catch {
     // Storage may be unavailable; drafts just will not persist.
   }
@@ -60,6 +68,26 @@ export function withDraft(
     delete next[key];
     return next;
   }
+  // Never persist secret-looking text to localStorage: a pasted
+  // key typed but not yet sent must not land in WebView storage.
+  // Ordinary drafts are unaffected; the credential entry is simply
+  // not cached (any existing cached draft for the surface is dropped).
+  if (looksLikeSecret(text)) {
+    if (!(key in drafts)) return drafts;
+    const next = { ...drafts };
+    delete next[key];
+    return next;
+  }
   if (drafts[key] === text) return drafts;
   return { ...drafts, [key]: text };
+}
+
+/** Heuristic for secret material that must never be written to
+ * localStorage. Conservative: only well-known secret shapes. */
+export function looksLikeSecret(text: string): boolean {
+  if (/-----BEGIN .*PRIVATE KEY-----/i.test(text)) return true;
+  if (/\bsk-[A-Za-z0-9\-_]{10,}/.test(text)) return true;
+  if (/\b(api[_-]?key|secret|token|password)\s*[:=]\s*\S{8,}/i.test(text)) return true;
+  if (/Bearer\s+[A-Za-z0-9\-._~+/=]{10,}/i.test(text)) return true;
+  return false;
 }

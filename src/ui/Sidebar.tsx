@@ -74,6 +74,7 @@ export default function Sidebar(props: Props) {
   const [renameDraft, setRenameDraft] = useState("");
   const searchRef = useRef<HTMLInputElement | null>(null);
   const renameRef = useRef<HTMLInputElement | null>(null);
+  const chatsButtonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (searchOpen) searchRef.current?.focus();
@@ -88,6 +89,7 @@ export default function Sidebar(props: Props) {
 
   const chatsButton = (
     <button
+      ref={chatsButtonRef}
       type="button"
       className="rail-btn rail-chats-btn"
       aria-label="Chats"
@@ -106,13 +108,24 @@ export default function Sidebar(props: Props) {
     </button>
   );
 
+  // Rail navigation closes the narrow drawer so it never covers
+  // the newly selected screen; New chat already does this below
+  // and additionally moves focus to the composer via goHome.
+  const navigateClosingDrawer = (navigate: () => void) => () => {
+    if (chatsOpen) {
+      chatsButtonRef.current?.focus();
+      setChatsOpen(false);
+    }
+    navigate();
+  };
+
   const railButton = (label: string, active: boolean, onClick: () => void, icon: React.ReactNode) => (
     <button
       type="button"
       className={active ? "rail-btn active" : "rail-btn"}
       aria-label={label}
       aria-current={active ? "page" : undefined}
-      onClick={onClick}
+      onClick={navigateClosingDrawer(onClick)}
     >
       {icon}
     </button>
@@ -253,6 +266,10 @@ export default function Sidebar(props: Props) {
                         onClick={() => {
                           const target = resolveChatSelection(workspaces, workspace.id);
                           if (target) {
+                            // Move focus out of the row before the
+                            // drawer hides it; New chats instead move
+                            // focus to the composer via goHome.
+                            if (chatsOpen) chatsButtonRef.current?.focus();
                             setChatsOpen(false);
                             onSelect(target);
                           }

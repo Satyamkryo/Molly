@@ -163,6 +163,13 @@ export default function App() {
       typeof window !== "undefined" &&
       new URLSearchParams(window.location.search).has("measure"),
   );
+  // Refs so the FPS breadcrumb fires on every sampling interval,
+  // even when the rounded value is unchanged (React would bail out
+  // of a same-value state update and the effect below would skip).
+  const showHudRef = useRef(showHud);
+  showHudRef.current = showHud;
+  const trianglesRef = useRef<number | null>(null);
+  trianglesRef.current = triangles;
   const [chatState, dispatch] = useReducer(chatReducer, initialChatState);
   const [podiumState, dispatchPodium] = useReducer(podiumReducer, initialPodiumState);
   const [podiumFull, setPodiumFull] = useState(false);
@@ -494,23 +501,27 @@ export default function App() {
   // its first message is sent.
   useEffect(() => {
     let cancelled = false;
+    // Startup navigation identity: a later navigation (however
+    // unlikely before load) must win over this restoration.
+    const startupRequest = ++navRequestRef.current;
+    const startupCurrent = () => !cancelled && navRequestRef.current === startupRequest;
     void (async () => {
       try {
         const list = await invoke<Workspace[]>("list_workspaces");
-        if (cancelled) return;
+        if (!startupCurrent()) return;
         setWorkspaces(list);
         const first = list.find((w) => (w.messageCount ?? 0) > 0) ?? null;
         if (!first) {
           setAtHome(true);
           // Restore the home surface's cached draft from the
           // persisted draft cache loaded at startup.
-          if (!cancelled) {
+          if (startupCurrent()) {
             dispatch({
               type: "draft_changed",
               text: draftsRef.current[HOME_DRAFT_KEY] ?? "",
             });
           }
-          if (!cancelled) setLoaded(true);
+          if (startupCurrent()) setLoaded(true);
           return;
         }
         applyWorkspaceId(first.id);
@@ -518,16 +529,16 @@ export default function App() {
         await loadConversation(first.id);
         // Restore that workspace's cached draft (the load above
         // reset the conversation, draft included).
-        if (!cancelled) {
+        if (startupCurrent()) {
           dispatch({
             type: "draft_changed",
             text: draftsRef.current[first.id] ?? "",
           });
         }
-        if (!cancelled) setLoaded(true);
+        if (startupCurrent()) setLoaded(true);
         // Dev screenshot seed: settle the podium/modal for the
         // requested screen after the real load above.
-        if (!cancelled && seed && !seedAppliedRef.current) {
+        if (startupCurrent() && seed && !seedAppliedRef.current) {
           seedAppliedRef.current = true;
           if (seed === "main" || seed === "conversation") {
             dispatchPodium({ type: "set_open", open: false });
@@ -543,7 +554,7 @@ export default function App() {
           }
         }
       } catch {
-        if (!cancelled) setLoaded(true);
+        if (startupCurrent()) setLoaded(true);
       }
     })();
     return () => {
@@ -641,14 +652,9 @@ export default function App() {
     };
     void measure();
   }, [showHud, loaded, workspaceId, refreshAssets]);
-  useEffect(() => {
-    if (!showHud || !isTauri() || fps === null || !triangles) return;
-    void invoke("spike_measure", {
-      label: "viewer_fps",
-      value: fps,
-      triangles,
-    }).catch(() => {});
-  }, [showHud, fps, triangles]);
+  // FPS breadcrumbs are emitted directly in `handleFps` on every
+  // sampling interval (see above), not via a state effect, so
+  // stable FPS still records a sample each interval.
 
   const selectedVersion = useMemo(
     () =>
@@ -1413,7 +1419,21 @@ export default function App() {
   }, [podiumFull]);
 
   const handleTriangles = useCallback((n: number) => setTriangles(n), []);
-  const handleFps = useCallback((n: number) => setFps(n), []);
+  // Emits a breadcrumb for every sampling interval (the viewer
+  // calls this twice a second): a same-value React state update
+  // would bail out and skip the effect below, so stable FPS still
+  // records a sample each interval.
+  const handleFps = useCallback((n: number) => {
+    setFps(n);
+    if (!showHudRef.current || !isTauri()) return;
+    const tri = trianglesRef.current;
+    if (tri == null) return;
+    void invoke("spike_measure", {
+      label: "viewer_fps",
+      value: n,
+      triangles: tri,
+    }).catch(() => {});
+  }, []);
 
   const selectedCard =
     selectedCardId !== null
