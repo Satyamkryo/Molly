@@ -45,10 +45,81 @@ const READ_ERROR: &str =
     "That service answered, but Molly couldn't read its picture. Check the service \
      in Settings → Models.";
 
+/// The base to probe for a model list (`GET …/models`) from an
+/// image profile address: an address already ending at the
+/// generations endpoint has that suffix removed (query kept), so
+/// the probe targets `/v1/models` instead of appending `/models`
+/// to `/v1/images/generations`. Addresses ending at `/v1` (or
+/// anywhere else) pass through unchanged.
+pub fn models_probe_base_url(base_url: &str) -> String {
+    let (head, query) = match base_url.split_once('?') {
+        Some((head, query)) => (head, Some(query)),
+        None => (base_url, None),
+    };
+    let head = head.trim().trim_end_matches('/');
+    let stripped = head
+        .strip_suffix("/images/generations")
+        .unwrap_or(head)
+        .trim_end_matches('/');
+    match query {
+        Some(query) if !query.is_empty() => format!("{stripped}?{query}"),
+        _ => stripped.to_string(),
+    }
+}
+
+/// Validates generated image bytes by actually decoding them
+/// (bounded dimensions/allocation, PNG/JPEG/GIF/WebP only) so
+/// invalid bytes never reach the store as a ready card.
+fn validate_image_bytes(bytes: &[u8]) -> Result<(), String> {
+    const MAX_PIXELS: u64 = 64 * 1024 * 1024;
+    use std::io::Cursor;
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| READ_ERROR.to_string())?;
+    match reader.format() {
+        Some(
+            image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::Gif
+            | image::ImageFormat::WebP,
+        ) => {}
+        _ => return Err(READ_ERROR.to_string()),
+    }
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|_| READ_ERROR.to_string())?;
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(READ_ERROR.to_string());
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| READ_ERROR.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
+    limits.max_alloc = Some(
+        u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(8)
+            .saturating_add(16 * 1024 * 1024),
+    );
+    reader.limits(limits);
+    reader.decode().map_err(|_| READ_ERROR.to_string())?;
+    Ok(())
+}
+
+/// Resolves when the cancellation flag flips (polled, like the
+/// send races elsewhere in this adapter).
+async fn wait_for_cancel(cancelled: &AtomicBool) {
+    while !cancelled.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 impl OpenAiImageClient {
     pub fn new(base_url: &str, api_key: Option<String>, model: Option<String>) -> Self {
         OpenAiImageClient {
-            base_url: base_url.trim().trim_end_matches('/').to_string(),
+            base_url: net::normalize_base_url(base_url),
             api_key: api_key.filter(|k| !k.trim().is_empty()),
             model: model.filter(|m| !m.trim().is_empty()),
             config: OpenAiConfig::default(),
@@ -61,8 +132,19 @@ impl OpenAiImageClient {
     }
 
     fn endpoint(&self, suffix: &str) -> String {
-        if self.base_url.ends_with("/images/generations") && suffix == "images/generations" {
-            return self.base_url.clone();
+        // Compare the parsed path, not the whole URL string: a
+        // query string after the endpoint must not defeat the
+        // already-at-the-endpoint check (and is preserved).
+        if suffix == "images/generations" {
+            if let Ok(url) = reqwest::Url::parse(&self.base_url) {
+                if url
+                    .path()
+                    .trim_end_matches('/')
+                    .ends_with("/images/generations")
+                {
+                    return self.base_url.clone();
+                }
+            }
         }
         net::join_url(&self.base_url, suffix)
     }
@@ -82,9 +164,13 @@ impl OpenAiImageClient {
     /// Connection test for this adapter: the model list endpoint
     /// with the configured (typed or stored) key.
     pub async fn test_connectivity(&self) -> Result<Vec<RawModel>, String> {
-        OpenAiCompatibleProvider::new(&self.base_url, "probe", self.api_key.clone())
-            .list_models()
-            .await
+        OpenAiCompatibleProvider::new(
+            &models_probe_base_url(&self.base_url),
+            "probe",
+            self.api_key.clone(),
+        )
+        .list_models()
+        .await
     }
 
     /// One picture from `prompt`: POSTs the generations body with
@@ -110,8 +196,18 @@ impl OpenAiImageClient {
             "prompt": prompt,
             "n": 1,
             "size": "1024x1024",
-            "response_format": "b64_json",
         });
+        // GPT Image models return base64 by default and reject
+        // `response_format`; omit it for them. Every other
+        // compatible service keeps the explicit field.
+        let gpt_image_model = self
+            .model
+            .as_deref()
+            .map(|m| m.trim().to_lowercase().starts_with("gpt-image"))
+            .unwrap_or(false);
+        if !gpt_image_model {
+            body["response_format"] = serde_json::Value::String("b64_json".to_string());
+        }
         if let Some(model) = &self.model {
             body["model"] = serde_json::Value::String(model.clone());
         }
@@ -127,11 +223,7 @@ impl OpenAiImageClient {
             }
             let send = tokio::select! {
                 biased;
-                _ = async {
-                    while !cancelled.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                } => {
+                _ = wait_for_cancel(cancelled) => {
                     return Err("cancelled".to_string());
                 }
                 result = request.send() => result,
@@ -139,12 +231,25 @@ impl OpenAiImageClient {
             let response = match send {
                 Ok(response) => response,
                 Err(error) => {
-                    if (error.is_connect() || error.is_timeout())
-                        && attempt < self.config.max_connect_retries
-                    {
+                    // Retry only failures known to happen before
+                    // submission (connect errors: nothing was sent).
+                    // A timeout is ambiguous — the POST may already
+                    // have been accepted — and there is no
+                    // idempotency key to safely resend with, so it
+                    // is reported as an unknown outcome, never
+                    // resent.
+                    if error.is_connect() && attempt < self.config.max_connect_retries {
                         attempt += 1;
                         tokio::time::sleep(Duration::from_millis(200u64 << attempt.min(4))).await;
                         continue;
+                    }
+                    if error.is_timeout() {
+                        return Err("That service took too long to reply, so Molly couldn't \
+                             confirm whether it received the picture request. It \
+                             didn't send the request again in case it had already \
+                             received it — check the service, then try once more \
+                             when ready."
+                            .to_string());
                     }
                     return Err(net::plain_transport_error(&error));
                 }
@@ -154,7 +259,21 @@ impl OpenAiImageClient {
                 drop(response);
                 return Err(net::plain_status_error(status));
             }
-            let value: serde_json::Value = match response.json().await {
+            // Cancellation stays active while the body reads:
+            // race the JSON read against the flag, and recheck
+            // after it settles so a cancel during the read returns
+            // the cancelled outcome, not the bytes or a read error.
+            let json_result = tokio::select! {
+                biased;
+                _ = wait_for_cancel(cancelled) => {
+                    return Err("cancelled".to_string());
+                }
+                result = response.json() => result,
+            };
+            if cancelled.load(Ordering::SeqCst) {
+                return Err("cancelled".to_string());
+            }
+            let value: serde_json::Value = match json_result {
                 Ok(value) => value,
                 Err(_) => return Err(READ_ERROR.to_string()),
             };
@@ -166,9 +285,11 @@ impl OpenAiImageClient {
                 return Err(READ_ERROR.to_string());
             };
             if let Some(b64) = first.get("b64_json").and_then(serde_json::Value::as_str) {
-                return base64::engine::general_purpose::STANDARD
+                let bytes = base64::engine::general_purpose::STANDARD
                     .decode(b64.trim())
-                    .map_err(|_| READ_ERROR.to_string());
+                    .map_err(|_| READ_ERROR.to_string())?;
+                validate_image_bytes(&bytes)?;
+                return Ok(bytes);
             }
             if let Some(url) = first.get("url").and_then(serde_json::Value::as_str) {
                 return self.download_same_host(url, cancelled).await;
@@ -200,11 +321,7 @@ impl OpenAiImageClient {
         let client = self.client()?;
         let response = tokio::select! {
             biased;
-            _ = async {
-                while !cancelled.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            } => {
+            _ = wait_for_cancel(cancelled) => {
                 return Err("cancelled".to_string());
             }
             result = client.get(target).send() => result,
@@ -213,11 +330,21 @@ impl OpenAiImageClient {
         if !response.status().is_success() {
             return Err(net::plain_status_error(response.status()));
         }
-        response
-            .bytes()
-            .await
+        let bytes_result = tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancelled) => {
+                return Err("cancelled".to_string());
+            }
+            result = response.bytes() => result,
+        };
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("cancelled".to_string());
+        }
+        let bytes = bytes_result
             .map(|b| b.to_vec())
-            .map_err(|_| READ_ERROR.to_string())
+            .map_err(|_| READ_ERROR.to_string())?;
+        validate_image_bytes(&bytes)?;
+        Ok(bytes)
     }
 }
 
@@ -258,6 +385,25 @@ mod tests {
         let auth = server.last_authorization().await.expect("auth");
         assert_eq!(auth, "Bearer fake-key");
         assert_eq!(server.images_request_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn gpt_image_models_omit_response_format() {
+        let server = MockOpenAiServer::start(OpenAiMode::ImagesB64).await;
+        let client =
+            OpenAiImageClient::new(&server.base_url(), None, Some("gpt-image-1".to_string()))
+                .with_config(fast_config());
+        let cancelled = AtomicBool::new(false);
+        client
+            .generate_image_bytes("a cup", &cancelled)
+            .await
+            .expect("image bytes");
+        let body = server.last_images_body().await.expect("images body");
+        assert_eq!(body["model"], "gpt-image-1");
+        assert!(
+            body.get("response_format").is_none(),
+            "GPT Image models must not get response_format: {body}"
+        );
     }
 
     #[tokio::test]
@@ -332,6 +478,35 @@ mod tests {
             .expect_err("cancelled");
         assert!(err.contains("cancelled"), "err: {err}");
         assert_eq!(server.images_request_count().await, 0);
+    }
+
+    #[test]
+    fn endpoint_check_uses_the_parsed_path_and_preserves_the_query() {
+        let client =
+            OpenAiImageClient::new("http://127.0.0.1:9/v1/images/generations?key=x", None, None);
+        assert_eq!(
+            client.endpoint("images/generations"),
+            "http://127.0.0.1:9/v1/images/generations?key=x"
+        );
+        let plain = OpenAiImageClient::new("http://127.0.0.1:9/v1?key=x", None, None);
+        assert_eq!(
+            plain.endpoint("images/generations"),
+            "http://127.0.0.1:9/v1/images/generations?key=x"
+        );
+    }
+
+    #[test]
+    fn models_probe_strips_the_generations_suffix() {
+        assert_eq!(
+            models_probe_base_url("http://h/v1/images/generations"),
+            "http://h/v1"
+        );
+        assert_eq!(
+            models_probe_base_url("http://h/v1/images/generations?key=x"),
+            "http://h/v1?key=x"
+        );
+        assert_eq!(models_probe_base_url("http://h/v1"), "http://h/v1");
+        assert_eq!(models_probe_base_url("http://h/v1/"), "http://h/v1");
     }
 
     #[tokio::test]

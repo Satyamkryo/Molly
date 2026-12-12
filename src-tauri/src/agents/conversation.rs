@@ -191,22 +191,43 @@ pub fn app_action_consented(action: &AppAction, user_text: &str) -> bool {
         }
         AppAction::SetTheme(id) => t.contains("theme") || t.contains(&id.to_lowercase()),
         AppAction::SwitchImageModel(model) => {
-            t.contains(&model.to_lowercase())
-                || ((t.contains("switch") || t.contains("change") || t.contains("use"))
-                    && (t.contains("picture") || t.contains("image")))
+            // Merely mentioning the model id is not consent: the
+            // user must ask to switch/use that specific model, or
+            // ask to switch the picture model in so many words.
+            let wants_switch = t.contains("switch") || t.contains("change") || t.contains("use");
+            (wants_switch && t.contains(&model.to_lowercase()))
+                || (wants_switch && (t.contains("picture") || t.contains("image")))
         }
         AppAction::Switch3dModel(model) => {
-            t.contains(&model.to_lowercase())
-                || ((t.contains("switch") || t.contains("change") || t.contains("use"))
-                    && (t.contains("3d") || t.contains("model")))
+            let wants_switch = t.contains("switch") || t.contains("change") || t.contains("use");
+            (wants_switch && t.contains(&model.to_lowercase()))
+                || (wants_switch && (t.contains("3d") || t.contains("model")))
         }
         AppAction::AddConnection(request) => {
+            // The name, the address and the card must all be the
+            // ones the user actually gave: a matching name alone
+            // must not authorise saving a different address (or a
+            // different card) under it.
+            // Card words are looked for in what the user said
+            // apart from the address itself, so an address like
+            // https://images.example… cannot supply the card word
+            // by substring.
+            let spoken = t.replace(&request.address.to_lowercase(), " ");
+            let card_named = match request.card.as_str() {
+                "chat" => spoken.contains("chat"),
+                "image" => spoken.contains("picture") || spoken.contains("image"),
+                "model" => {
+                    spoken.contains("3d") || spoken.contains("model") || spoken.contains("mesh")
+                }
+                _ => false,
+            };
             (t.contains("add")
                 || t.contains("create")
                 || t.contains("connect")
                 || t.contains("new"))
-                && (t.contains(&request.name.to_lowercase())
-                    || t.contains(&request.address.to_lowercase()))
+                && t.contains(&request.name.to_lowercase())
+                && t.contains(&request.address.to_lowercase())
+                && card_named
         }
         AppAction::ReportStatus => {
             t.contains("connect")
@@ -1114,20 +1135,34 @@ impl ConversationCore {
         let _ = self.store.upsert_image_card(&current);
 
         // Source image bytes for a revision (exact parent version).
-        let source_image: Option<String> = match &edit.parent_version_id {
-            Some(version_id) => {
-                let version = self
-                    .store
-                    .get_version(version_id)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "that picture version no longer exists".to_string())?;
-                let bytes = self
-                    .store
-                    .read_blob(&version.blob_hash)
-                    .map_err(|e| e.to_string())?;
-                Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+        // Every failure from here on — parent reads, generation,
+        // blob/version/card persistence — reaches the one terminal
+        // handler below (mark failed + one error event), never a
+        // bare `?` that would strand the card in "creating".
+        let source_image: Option<String> = match (|| -> Result<Option<String>, String> {
+            match &edit.parent_version_id {
+                Some(version_id) => {
+                    let version = self
+                        .store
+                        .get_version(version_id)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| "that picture version no longer exists".to_string())?;
+                    let bytes = self
+                        .store
+                        .read_blob(&version.blob_hash)
+                        .map_err(|e| e.to_string())?;
+                    Ok(Some(
+                        base64::engine::general_purpose::STANDARD.encode(bytes),
+                    ))
+                }
+                None => Ok(None),
             }
-            None => None,
+        })() {
+            Ok(source) => source,
+            Err(error) => {
+                let message = self.fail_image_card_delivery(card, error, sink);
+                return Err(message);
+            }
         };
 
         let localized = edit.localized_supported && edit.region.is_some();
@@ -1201,77 +1236,84 @@ impl ConversationCore {
 
         match outcome {
             Ok(bytes) => {
-                let mime = sniff_image_mime(&bytes).to_string();
-                let hash = self.store.store_blob(&bytes).map_err(|e| e.to_string())?;
-                let asset_id = match &current.asset_id {
-                    Some(existing) => existing.clone(),
-                    None => {
-                        self.store
-                            .create_asset(&workspace_id, "Reference picture")
-                            .map_err(|e| e.to_string())?
-                            .id
-                    }
-                };
-                let parent_version_id = edit.parent_version_id.clone();
-                let version = self
-                    .store
-                    .create_version(NewVersion {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        asset_id: asset_id.clone(),
-                        workspace_id: workspace_id.clone(),
-                        parent_version_id,
-                        blob_hash: hash,
-                        kind: "image".to_string(),
-                        mime: mime.clone(),
-                        tool_id: "reference_image".to_string(),
-                        job_id: None,
-                        params_json: serde_json::json!({
-                            "prompt": artist_prompt,
-                            "localizedEdit": localized,
-                            "region": edit.region,
-                            "approved": false,
+                // Persistence errors (blob write, asset/version
+                // creation, card save) go through the same terminal
+                // handler as generation failures: the card settles
+                // failed with its previous version preserved, and
+                // CardMoved is emitted only after the updated card
+                // has actually been saved.
+                let persisted: Result<ImageCard, String> = (|| {
+                    let mime = sniff_image_mime(&bytes).to_string();
+                    let hash = self.store.store_blob(&bytes).map_err(|e| e.to_string())?;
+                    let asset_id = match &current.asset_id {
+                        Some(existing) => existing.clone(),
+                        None => {
+                            self.store
+                                .create_asset(&workspace_id, "Reference picture")
+                                .map_err(|e| e.to_string())?
+                                .id
+                        }
+                    };
+                    let parent_version_id = edit.parent_version_id.clone();
+                    let version = self
+                        .store
+                        .create_version(NewVersion {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            asset_id: asset_id.clone(),
+                            workspace_id: workspace_id.clone(),
+                            parent_version_id,
+                            blob_hash: hash,
+                            kind: "image".to_string(),
+                            mime: mime.clone(),
+                            tool_id: "reference_image".to_string(),
+                            job_id: None,
+                            params_json: serde_json::json!({
+                                "prompt": artist_prompt,
+                                "localizedEdit": localized,
+                                "region": edit.region,
+                                "approved": false,
+                            })
+                            .to_string(),
+                            traits: Default::default(),
+                            byte_len: bytes.len() as i64,
+                            created_at_ms: crate::clock::system_now_ms(),
                         })
-                        .to_string(),
-                        traits: Default::default(),
-                        byte_len: bytes.len() as i64,
-                        created_at_ms: crate::clock::system_now_ms(),
-                    })
-                    .map_err(|e| e.to_string())?;
+                        .map_err(|e| e.to_string())?;
 
-                current.asset_id = Some(asset_id);
-                current.version_id = Some(version.id.clone());
-                current.state = "ready".to_string();
-                current.stage = "Reference image ready".to_string();
-                current.progress_percent = *seen_percent.lock().expect("lock");
-                current.updated_at_ms = crate::clock::system_now_ms();
-                self.store
-                    .upsert_image_card(&current)
-                    .map_err(|e| e.to_string())?;
-
-                // Exactly one move: the same card relocates and reveals.
-                self.deliver_event(
-                    DeliveryEvent::for_card(
-                        &conversation_id,
-                        &card.id,
-                        DeliveryKind::CardMoved {
-                            version_id: Some(version.id.clone()),
-                        },
-                    ),
-                    sink,
-                );
-                Ok(current)
+                    current.asset_id = Some(asset_id);
+                    current.version_id = Some(version.id.clone());
+                    current.state = "ready".to_string();
+                    current.stage = "Reference image ready".to_string();
+                    current.progress_percent = *seen_percent.lock().expect("lock");
+                    current.updated_at_ms = crate::clock::system_now_ms();
+                    self.store
+                        .upsert_image_card(&current)
+                        .map_err(|e| e.to_string())?;
+                    Ok(current.clone())
+                })();
+                match persisted {
+                    Ok(current) => {
+                        // Exactly one move: the same card relocates and reveals.
+                        self.deliver_event(
+                            DeliveryEvent::for_card(
+                                &conversation_id,
+                                &card.id,
+                                DeliveryKind::CardMoved {
+                                    version_id: current.version_id.clone(),
+                                },
+                            ),
+                            sink,
+                        );
+                        Ok(current)
+                    }
+                    Err(error) => {
+                        let message = self.fail_image_card_delivery(card, error, sink);
+                        Err(message)
+                    }
+                }
             }
             Err(error) => {
-                let message = error.to_string();
-                let _ = self.fail_image_card(card, &message);
-                self.deliver_event(
-                    DeliveryEvent::for_card(
-                        &conversation_id,
-                        &card.id,
-                        DeliveryKind::Error { message },
-                    ),
-                    sink,
-                );
+                let _ = self.fail_image_card_delivery(card, error.to_string(), sink);
                 Err("that picture could not be made just now".to_string())
             }
         }
@@ -1786,7 +1828,10 @@ impl ConversationCore {
             let job_for_hook = job.id.clone();
             let token_for_hook = claim.lease_token.clone();
             let ext_for_hook = external_id.clone();
+            let unknown_fired = Arc::new(AtomicBool::new(false));
+            let unknown_fired_in_hook = unknown_fired.clone();
             let on_unknown: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                unknown_fired_in_hook.store(true, Ordering::SeqCst);
                 let _ = engine_for_hook.mark_submission_unknown(
                     &job_for_hook,
                     &token_for_hook,
@@ -1817,18 +1862,36 @@ impl ConversationCore {
             let lease_token = claim.lease_token.clone();
             let lease_check: Arc<dyn Fn() -> bool + Send + Sync> =
                 Arc::new(move || lease_engine.heartbeat(&lease_job_id, &lease_token, 1_800_000));
-            let outcome = backend
-                .generate_model(
-                    prompt_arg,
-                    prepared.image_base64.clone(),
-                    &external_id,
-                    params.clone(),
-                    cancelled,
-                    &progress,
-                    &on_unknown,
-                    &lease_check,
-                )
-                .await;
+            // Persist the submission-in-flight marker BEFORE the
+            // remote POST: a crash after sending but before any
+            // reply then recovers as NeedsRecovery (never blindly
+            // resubmitted), while jobs that never began submission
+            // stay eligible for requeue. If the marker write fails,
+            // do not send at all. The marker clears on a known
+            // outcome below (and at job completion on success).
+            let outcome = match engine.mark_submission_unknown(
+                &job.id,
+                &claim.lease_token,
+                Some(&external_id),
+            ) {
+                Ok(_) => {
+                    backend
+                        .generate_model(
+                            prompt_arg,
+                            prepared.image_base64.clone(),
+                            &external_id,
+                            params.clone(),
+                            cancelled,
+                            &progress,
+                            &on_unknown,
+                            &lease_check,
+                        )
+                        .await
+                }
+                Err(error) => Err(format!(
+                    "Molly couldn't record the service request before sending it: {error}"
+                )),
+            };
             let bytes = match outcome {
                 Ok(bytes) => bytes,
                 Err(message) => {
@@ -1845,6 +1908,12 @@ impl ConversationCore {
                             sink,
                         );
                         return Err(cancel_message);
+                    }
+                    // Known outcome (the unknown hook never fired):
+                    // clear the pre-submission marker so recovery
+                    // may requeue. Unknown outcomes keep it.
+                    if !unknown_fired.load(Ordering::SeqCst) {
+                        let _ = engine.clear_submission_unknown(&job.id, &claim.lease_token);
                     }
                     if candidates.is_empty() {
                         let _ = engine.fail(&job.id, &claim.lease_token, &message, false);
@@ -2606,6 +2675,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&harness.root);
     }
 
+    #[test]
+    fn switch_and_add_consent_require_explicit_bound_requests() {
+        // Mentioning a listed picture model alone is not a switch
+        // request; asking to use/switch to it is.
+        let image = AppAction::SwitchImageModel("flux-pro".to_string());
+        assert!(!app_action_consented(&image, "what does flux-pro do?"));
+        assert!(!app_action_consented(
+            &image,
+            "I saw flux-pro mentioned somewhere"
+        ));
+        assert!(app_action_consented(&image, "use flux-pro for pictures"));
+        assert!(app_action_consented(
+            &image,
+            "switch the picture model to flux-pro please"
+        ));
+        let model3d = AppAction::Switch3dModel("trellis-3d".to_string());
+        assert!(!app_action_consented(&model3d, "is trellis-3d any good?"));
+        assert!(app_action_consented(
+            &model3d,
+            "switch the 3d model to trellis-3d please"
+        ));
+
+        // Add-connection: name + address + card must all be the
+        // user's own words. A matching name cannot authorise a
+        // different address, and neither pair can swap the card.
+        let request = crate::agents::roles::AddConnectionRequest {
+            name: "Drawings".to_string(),
+            address: "https://images.example/v1".to_string(),
+            card: "image".to_string(),
+            connection_type: None,
+        };
+        let add = AppAction::AddConnection(request);
+        assert!(app_action_consented(
+            &add,
+            "add a picture connection called Drawings at https://images.example/v1"
+        ));
+        assert!(!app_action_consented(
+            &add,
+            "add a picture connection called Drawings at https://other.example/v1"
+        ));
+        assert!(!app_action_consented(
+            &add,
+            "add a connection called Drawings at https://images.example/v1"
+        ));
+        assert!(!app_action_consented(
+            &add,
+            "add a 3d connection called Drawings at https://images.example/v1"
+        ));
+    }
+
     #[tokio::test]
     async fn turn_app_actions_need_consent_and_switch_resolves_catalog() {
         // Consented navigation.
@@ -3249,10 +3368,12 @@ mod tests {
             width: 0.3,
             height: 0.2,
         };
+        // Production reloads the card before editing; mirror that
+        // here so the revision runs against the returned card.
         let second = harness
             .core
             .complete_image_edit(
-                &card,
+                &first,
                 &v1,
                 region,
                 "make the buckle brass; leave the strap brown",
@@ -3279,6 +3400,11 @@ mod tests {
         assert!(!harness.store.is_image_approved(&v2).expect("approved?"));
         let v2row = harness.store.get_version(&v2).expect("v2").expect("v2 row");
         assert_eq!(v2row.parent_version_id.as_deref(), Some(v1.as_str()));
+        assert_eq!(
+            v2row.asset_id,
+            first.asset_id.expect("first asset"),
+            "the revision stays on the initial generation's asset"
+        );
         assert_eq!(
             harness.count("delivery:notice:"),
             1,
@@ -3320,7 +3446,7 @@ mod tests {
         let outcome = harness
             .core
             .complete_image_edit(
-                &card,
+                &first,
                 &v1,
                 region,
                 "make the buckle brass",
@@ -4298,7 +4424,7 @@ mod tests {
     #[tokio::test]
     async fn chest_scenario_end_to_end_with_mock_services() {
         use crate::inspector::inspect_glb_file;
-        use crate::render::offscreen::{render_views_for_glb_bytes, ReviewView};
+        use crate::render::offscreen::{render_views_for_glb_bytes, RenderError, ReviewView};
         use crate::service_protocol::ServiceCapabilities;
         use crate::tools::export::{export_version, EXPORT_DIR_SETTING};
 
@@ -4443,42 +4569,50 @@ mod tests {
 
         // Expected appearance: render both source and export with
         // the real offscreen renderer and compare key colours.
-        let source_views = render_views_for_glb_bytes(&source_bytes, 128)
-            .await
-            .expect("render source");
-        let exported_views = render_views_for_glb_bytes(&exported_bytes, 128)
-            .await
-            .expect("render exported");
-        let front = |views: &[(ReviewView, Vec<u8>)]| {
-            views
-                .iter()
-                .find(|(view, _)| *view == ReviewView::Front)
-                .map(|(_, png)| png.clone())
-                .expect("front view")
+        // Only this comparison is skipped when the machine has no
+        // GPU adapter at all; every other render error still fails,
+        // and the export/reopen/revision assertions below always run.
+        let source_rendered = render_views_for_glb_bytes(&source_bytes, 128).await;
+        let exported_rendered = render_views_for_glb_bytes(&exported_bytes, 128).await;
+        let both_views = match (source_rendered, exported_rendered) {
+            (Ok(source), Ok(exported)) => Some((source, exported)),
+            (Err(RenderError::NoAdapter(_)), _) | (_, Err(RenderError::NoAdapter(_))) => None,
+            (Err(error), _) => panic!("render source: {error}"),
+            (_, Err(error)) => panic!("render exported: {error}"),
         };
-        let (source_count, source_mean) = foreground_mean(&front(&source_views));
-        let (exported_count, exported_mean) = foreground_mean(&front(&exported_views));
-        assert!(
-            source_count > 200,
-            "source render drew a model: {source_count}"
-        );
-        assert!(
-            exported_count > 200,
-            "export render drew a model: {exported_count}"
-        );
-        for i in 0..3 {
+        if let Some((source_views, exported_views)) = both_views {
+            let front = |views: &[(ReviewView, Vec<u8>)]| {
+                views
+                    .iter()
+                    .find(|(view, _)| *view == ReviewView::Front)
+                    .map(|(_, png)| png.clone())
+                    .expect("front view")
+            };
+            let (source_count, source_mean) = foreground_mean(&front(&source_views));
+            let (exported_count, exported_mean) = foreground_mean(&front(&exported_views));
             assert!(
-                (source_mean[i] - exported_mean[i]).abs() < 14.0,
-                "channel {i} moved: source {:?} vs exported {:?}",
-                source_mean,
-                exported_mean
+                source_count > 200,
+                "source render drew a model: {source_count}"
+            );
+            assert!(
+                exported_count > 200,
+                "export render drew a model: {exported_count}"
+            );
+            for i in 0..3 {
+                assert!(
+                    (source_mean[i] - exported_mean[i]).abs() < 14.0,
+                    "channel {i} moved: source {:?} vs exported {:?}",
+                    source_mean,
+                    exported_mean
+                );
+            }
+            // Key colours read as wood: warm red over green over blue.
+            assert!(
+                exported_mean[0] > exported_mean[1] + 8.0
+                    && exported_mean[1] > exported_mean[2] + 4.0,
+                "expected a warm wood foreground, got {exported_mean:?}"
             );
         }
-        // Key colours read as wood: warm red over green over blue.
-        assert!(
-            exported_mean[0] > exported_mean[1] + 8.0 && exported_mean[1] > exported_mean[2] + 4.0,
-            "expected a warm wood foreground, got {exported_mean:?}"
-        );
 
         // A revision run afterwards must not overwrite the accepted
         // version or its export.

@@ -211,6 +211,22 @@ impl ConversationState {
                 _ => false,
             })
     }
+
+    /// Queues an event, first discarding any queued `Progress`
+    /// snapshot for the same card/job that this newer update
+    /// supersedes — held starts and every non-progress event are
+    /// preserved, so only the latest progress per target replays
+    /// on release.
+    fn push_held(&mut self, event: DeliveryEvent) {
+        if matches!(event.kind, DeliveryKind::Progress { .. }) {
+            self.held.retain(|held| {
+                !(matches!(held.kind, DeliveryKind::Progress { .. })
+                    && ((held.card_id.is_some() && held.card_id == event.card_id)
+                        || (held.job_id.is_some() && held.job_id == event.job_id)))
+            });
+        }
+        self.held.push_back(event);
+    }
 }
 
 /// The pure delivery state machine. `std::sync::Mutex` around it in
@@ -312,7 +328,7 @@ impl DeliveryQueue {
                 match state.phase {
                     DeliveryPhase::Idle => vec![DeliveryAction::DeliverNow(event)],
                     DeliveryPhase::AwaitingFirstToken => {
-                        state.held.push_back(event);
+                        state.push_held(event);
                         vec![DeliveryAction::Hold]
                     }
                     DeliveryPhase::Streaming => {
@@ -324,7 +340,7 @@ impl DeliveryQueue {
                             // first token and ReplyStarted does not
                             // release the queue) queues behind that
                             // start, preserving arrival order.
-                            state.held.push_back(event);
+                            state.push_held(event);
                             vec![DeliveryAction::Hold]
                         }
                     }
@@ -503,6 +519,20 @@ mod tests {
             vec![DeliveryAction::Hold],
             "progress must queue behind its unpublished start"
         );
+        // A newer snapshot for the same job supersedes the queued
+        // one: only the latest progress replays on release.
+        let newer = DeliveryEvent::for_job(
+            "ws",
+            "job-3d",
+            DeliveryKind::Progress {
+                stage: "Creating your model".to_string(),
+                percent: Some(80),
+            },
+        );
+        assert_eq!(
+            q.apply(DeliveryInput::JobEvent(newer.clone())),
+            vec![DeliveryAction::Hold]
+        );
         // Progress for a different, already-visible job still
         // updates in place.
         let visible = DeliveryEvent::for_job(
@@ -517,7 +547,8 @@ mod tests {
             q.apply(DeliveryInput::JobEvent(visible.clone())),
             vec![DeliveryAction::UpdateInPlace(visible)]
         );
-        // Release preserves arrival order: start, then its progress.
+        // Release preserves arrival order: start, then only the
+        // newest queued progress snapshot for that job.
         let released = q.apply(DeliveryInput::ReplyEnded {
             conversation_id: "ws".to_string(),
             outcome: ReplyOutcome::Ended,
@@ -526,7 +557,7 @@ mod tests {
             released,
             vec![
                 DeliveryAction::DeliverNow(started),
-                DeliveryAction::DeliverNow(progress)
+                DeliveryAction::DeliverNow(newer)
             ]
         );
     }

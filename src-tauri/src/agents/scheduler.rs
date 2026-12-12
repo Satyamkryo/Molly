@@ -241,6 +241,27 @@ impl LlmScheduler {
         .is_ok()
     }
 
+    /// Atomically replaces a running ticket's reservation with a new
+    /// total (tokens already incurred plus a follow-up estimate),
+    /// admitting it only when the new total fits the budget counting
+    /// recorded use and every other ticket's reservation. Used
+    /// before a repair starts under the review's existing ticket:
+    /// queued requests then see the repair's full reservation
+    /// instead of the original estimate. [`Self::finish`] reconciles
+    /// the reservation with actual use when the ticket ends. On
+    /// refusal the previous reservation is left untouched.
+    pub fn replace_reservation(&self, ticket: &Ticket, tokens: i64) -> bool {
+        let tokens = tokens.max(0);
+        let mut state = self.state.lock().expect("scheduler poisoned");
+        if Self::check_budget_locked(&state, &ticket.scope, tokens, 0, Some(ticket.seq)).is_err() {
+            return false;
+        }
+        state
+            .reserved
+            .insert(ticket.seq, (ticket.scope.clone(), tokens));
+        true
+    }
+
     /// Picks the next ticket to run when the model is free: highest
     /// priority first, FIFO within a priority. Marks it running.
     /// Returns `None` while another request is running — priority
@@ -371,7 +392,7 @@ impl LlmScheduler {
         }
     }
 
-    fn is_running_ticket(&self, seq: u64) -> bool {
+    pub(crate) fn is_running_ticket(&self, seq: u64) -> bool {
         self.state.lock().expect("scheduler poisoned").running == Some(seq)
     }
 
@@ -763,6 +784,48 @@ mod tests {
             "60 recorded + 20 already incurred + 30 exceeds 100"
         );
         assert!(scheduler.can_admit(&job_scope, 0, 0, None));
+    }
+
+    #[test]
+    fn replace_reservation_accounts_for_the_new_total_atomically() {
+        let scheduler = LlmScheduler::new(TokenBudget {
+            per_conversation: None,
+            per_job: Some(100),
+        });
+        let job_scope = TokenScope {
+            conversation_id: None,
+            job_id: Some("job-1".to_string()),
+        };
+        let ticket = scheduler
+            .enqueue(RolePriority::Creator, "review", job_scope.clone(), 50)
+            .expect("first fits");
+        assert_eq!(scheduler.next_runnable().expect("picked").seq, ticket.seq);
+        // The repair reservation (incurred + estimate) replaces the
+        // original 50: a queued 20 no longer fits.
+        assert!(scheduler.replace_reservation(&ticket, 90));
+        assert!(
+            scheduler
+                .enqueue(RolePriority::Creator, "other", job_scope.clone(), 20)
+                .is_err(),
+            "the replaced reservation counts against queued admission"
+        );
+        // An unaffordable replacement is refused and leaves the
+        // current reservation in place.
+        assert!(!scheduler.replace_reservation(&ticket, 150));
+        assert!(
+            scheduler
+                .enqueue(RolePriority::Creator, "other", job_scope.clone(), 20)
+                .is_err(),
+            "reservation stays at the admitted 90 after a refused replace"
+        );
+        // Finishing reconciles the replaced reservation with actual use.
+        scheduler.finish(&ticket, 95);
+        assert!(
+            scheduler
+                .enqueue(RolePriority::Creator, "other", job_scope, 5)
+                .is_ok(),
+            "95 recorded + 5 fits after reconciliation"
+        );
     }
 
     #[tokio::test]

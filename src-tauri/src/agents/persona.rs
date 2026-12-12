@@ -188,26 +188,10 @@ fn url_has_credentials(url: &str) -> bool {
     if authority.contains('@') {
         return true;
     }
-    if let Some((_, query)) = url.split_once('?') {
-        let query = query.split('#').next().unwrap_or(query);
-        for pair in query.split('&') {
-            let key = pair.split('=').next().unwrap_or("").trim().to_lowercase();
-            if matches!(
-                key.as_str(),
-                "key"
-                    | "apikey"
-                    | "api_key"
-                    | "token"
-                    | "access_token"
-                    | "secret"
-                    | "password"
-                    | "passwd"
-                    | "auth"
-                    | "authorization"
-            ) {
-                return true;
-            }
-        }
+    // Decoded/normalized names: `api%5Fkey=…` is the same
+    // credential parameter as `api_key=…`.
+    if crate::net::url_has_credential_query(url) {
+        return true;
     }
     false
 }
@@ -216,136 +200,147 @@ fn url_has_credentials(url: &str) -> bool {
 /// (`api_key: …`, `"token": "…"`, `Bearer …`) with
 /// [`SECRET_REMOVED`]. Returns the new text and whether it changed.
 fn replace_assignment_values(text: &str) -> (String, bool) {
-    let mut out = text.to_string();
-    let mut any = false;
-    loop {
-        let lower = out.to_ascii_lowercase();
-        let mut found: Option<(usize, usize)> = None;
-        for marker in [
-            "authorization",
-            "bearer",
-            "api_key",
-            "api-key",
-            "apikey",
-            "access_token",
-            "auth_token",
-            "secret",
-            "password",
-            "passwd",
-            "token",
-        ] {
-            let mut from = 0usize;
-            while let Some(rel) = lower[from..].find(marker) {
-                let pos = from + rel;
-                let after = pos + marker.len();
-                let is_bearer = marker == "bearer" || marker == "authorization";
-                let mut i = after;
-                let bytes = out.as_bytes();
-                while i < bytes.len() && bytes[i] == b' ' {
-                    i += 1;
-                }
-                if !is_bearer {
-                    // Assignments need a ':' or '=' separator; a
-                    // JSON-quoted key ("api_key": ...) puts a closing
-                    // quote between the name and the separator.
-                    if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                        i += 1;
-                        while i < bytes.len() && bytes[i] == b' ' {
-                            i += 1;
-                        }
-                    }
-                    if i >= bytes.len() || (bytes[i] != b':' && bytes[i] != b'=') {
-                        from = pos + marker.len();
-                        continue;
-                    }
+    // One scan of the original text (lowercased once): markers are
+    // considered in the same priority order as before, each valid
+    // assignment contributes one non-overlapping value range, and
+    // the redacted result is built in a single pass — instead of
+    // re-lowercasing and rescanning after every replacement.
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for marker in [
+        "authorization",
+        "bearer",
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_token",
+        "auth_token",
+        "secret",
+        "password",
+        "passwd",
+        "token",
+    ] {
+        let is_bearer = marker == "bearer" || marker == "authorization";
+        let mut from = 0usize;
+        while let Some(rel) = lower[from..].find(marker) {
+            let pos = from + rel;
+            from = pos + marker.len();
+            let mut i = pos + marker.len();
+            while i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+            if !is_bearer {
+                // Assignments need a ':' or '=' separator; a
+                // JSON-quoted key ("api_key": ...) puts a closing
+                // quote between the name and the separator.
+                if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
                     i += 1;
                     while i < bytes.len() && bytes[i] == b' ' {
                         i += 1;
                     }
                 }
-                while i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                    i += 1;
-                }
-                let start = i;
-                if out[start..].starts_with(SECRET_REMOVED) {
-                    // Already redacted: never re-match our own placeholder.
-                    from = start + SECRET_REMOVED.len();
+                if i >= bytes.len() || (bytes[i] != b':' && bytes[i] != b'=') {
                     continue;
                 }
-                while i < bytes.len()
-                    && !bytes[i].is_ascii_whitespace()
-                    && bytes[i] != b'"'
-                    && bytes[i] != b'\''
-                    && bytes[i] != b','
-                    && bytes[i] != b';'
-                    && bytes[i] != b'}'
-                {
+                i += 1;
+                while i < bytes.len() && bytes[i] == b' ' {
                     i += 1;
                 }
-                let value = &out[start..i];
-                let core = &value[trim_token_edges(value).0..trim_token_edges(value).1];
-                let min_len = if is_bearer { 6 } else { 4 };
-                if core.len() >= min_len && !core.eq_ignore_ascii_case(SECRET_REMOVED) {
-                    found = Some((start, i));
-                    break;
-                }
-                from = pos + marker.len();
             }
-            if found.is_some() {
-                break;
+            while i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                i += 1;
             }
-        }
-        match found {
-            Some((start, end)) => {
-                any = true;
-                out = format!("{}{}{}", &out[..start], SECRET_REMOVED, &out[end..]);
+            let start = i;
+            if text[start..].starts_with(SECRET_REMOVED) {
+                // Already redacted: never re-match our own placeholder.
+                from = start + SECRET_REMOVED.len();
+                continue;
             }
-            None => return (out, any),
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'"'
+                && bytes[i] != b'\''
+                && bytes[i] != b','
+                && bytes[i] != b';'
+                && bytes[i] != b'}'
+            {
+                i += 1;
+            }
+            let value = &text[start..i];
+            let core = &value[trim_token_edges(value).0..trim_token_edges(value).1];
+            let min_len = if is_bearer { 6 } else { 4 };
+            let overlaps = ranges.iter().any(|&(s, e)| start < e && s < i);
+            if core.len() >= min_len && !core.eq_ignore_ascii_case(SECRET_REMOVED) && !overlaps {
+                ranges.push((start, i));
+            }
         }
     }
+    if ranges.is_empty() {
+        return (text.to_string(), false);
+    }
+    ranges.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end) in ranges {
+        out.push_str(&text[cursor..start]);
+        out.push_str(SECRET_REMOVED);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    (out, true)
 }
 
-/// Replaces a whole private-key block (if any) with
-/// [`SECRET_REMOVED`]; also catches a bare "BEGIN … PRIVATE KEY"
-/// run to the end of its line.
+/// Replaces every PEM private-key block in the text with
+/// [`SECRET_REMOVED`]. Blocks are found by their actual boundary
+/// lines (`-----BEGIN … PRIVATE KEY-----` … `-----END …`), so
+/// introductory prose before a block — including the word "begin" —
+/// can never shadow the real boundary. An unterminated block runs
+/// to the end of the text; callers that stream hold unterminated
+/// blocks whole until the flush.
 fn redact_private_key_block(text: &str) -> (String, bool) {
     let lower = text.to_ascii_lowercase();
-    let Some(begin_rel) = lower.find("begin") else {
-        return (text.to_string(), false);
-    };
-    let after = &lower[begin_rel..];
-    let Some(pk_rel) = after.find("private key") else {
-        return (text.to_string(), false);
-    };
-    if pk_rel > 40 {
-        return (text.to_string(), false);
-    }
-    // Include the dashes before BEGIN when present.
-    let mut start = begin_rel;
-    while start > 0 && (lower.as_bytes()[start - 1] == b'-' || lower.as_bytes()[start - 1] == b' ')
-    {
-        start -= 1;
-        if lower[..start].ends_with("-----") {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+    let mut any = false;
+    while let Some(rel) = lower[search_from..].find("-----begin") {
+        let begin = search_from + rel;
+        let header_start = begin + "-----begin".len();
+        let Some(header_end_rel) = lower[header_start..].find("-----") else {
             break;
+        };
+        let header_end = header_start + header_end_rel;
+        let header = &lower[header_start..header_end];
+        if !header.contains("private key") || header.contains('\n') {
+            search_from = header_end + "-----".len();
+            continue;
         }
+        let end = match lower[header_end..].find("-----end") {
+            Some(end_rel) => {
+                let marker = header_end + end_rel;
+                lower[marker..]
+                    .find('\n')
+                    .map(|nl| marker + nl)
+                    .unwrap_or(text.len())
+            }
+            // No END line in this text: everything from the BEGIN
+            // line on is presumed key material (streaming holds an
+            // unterminated block whole, so a partial block never
+            // reaches this detector mid-stream).
+            None => text.len(),
+        };
+        out.push_str(&text[cursor..begin]);
+        out.push_str(SECRET_REMOVED);
+        cursor = end;
+        search_from = end;
+        any = true;
     }
-    let end = match lower[start..].find("-----end") {
-        Some(rel) => {
-            let marker_end = start + rel;
-            lower[marker_end..]
-                .find('\n')
-                .map(|nl| marker_end + nl)
-                .unwrap_or(text.len())
-        }
-        None => lower[start..]
-            .find('\n')
-            .map(|nl| start + nl)
-            .unwrap_or(text.len()),
-    };
-    (
-        format!("{}{}{}", &text[..start], SECRET_REMOVED, &text[end..]),
-        true,
-    )
+    if !any {
+        return (text.to_string(), false);
+    }
+    out.push_str(&text[cursor..]);
+    (out, true)
 }
 
 fn scan_tokens_for_secrets(text: &str, urls_with_credentials: bool) -> (String, bool) {
@@ -497,32 +492,38 @@ impl OutputFilter {
         }
         // An unterminated private-key block is held whole: emitting
         // its first line now would orphan the body for the flush.
+        // Found by its dashed BEGIN boundary (the header must say
+        // "private key" before the closing dashes), so prose with
+        // the word "begin" earlier in the buffer cannot shadow it.
         {
             let lower_buf = self.buffer.to_ascii_lowercase();
-            if let Some(begin_rel) = lower_buf.find("begin") {
-                let after = &lower_buf[begin_rel..];
-                if after.find("private key").is_some_and(|rel| rel <= 40) {
-                    let mut block_start = begin_rel;
-                    while block_start > 0
-                        && (lower_buf.as_bytes()[block_start - 1] == b'-'
-                            || lower_buf.as_bytes()[block_start - 1] == b' ')
-                    {
-                        block_start -= 1;
-                    }
-                    let block_end = match after.find("-----end") {
-                        Some(rel) => {
-                            let marker = begin_rel + rel;
-                            lower_buf[marker..]
-                                .find('\n')
-                                .map(|nl| marker + nl)
-                                .unwrap_or(lower_buf.len())
-                        }
-                        None => lower_buf.len(),
-                    };
-                    if block_start < split && split <= block_end {
-                        split = block_start;
-                    }
+            let mut search_from = 0usize;
+            while let Some(rel) = lower_buf[search_from..].find("-----begin") {
+                let begin_rel = search_from + rel;
+                let header_start = begin_rel + "-----begin".len();
+                let Some(header_end_rel) = lower_buf[header_start..].find("-----") else {
+                    break;
+                };
+                let header_end = header_start + header_end_rel;
+                let header = &lower_buf[header_start..header_end];
+                if !header.contains("private key") || header.contains('\n') {
+                    search_from = header_end + "-----".len();
+                    continue;
                 }
+                let block_end = match lower_buf[header_end..].find("-----end") {
+                    Some(end_rel) => {
+                        let marker = header_end + end_rel;
+                        lower_buf[marker..]
+                            .find('\n')
+                            .map(|nl| marker + nl)
+                            .unwrap_or(lower_buf.len())
+                    }
+                    None => lower_buf.len(),
+                };
+                if begin_rel < split && split <= block_end {
+                    split = begin_rel;
+                }
+                search_from = block_end;
             }
         }
         // A whitespace-delimited token straddling the split is held
@@ -537,13 +538,105 @@ impl OutputFilter {
                 .next()
                 .is_some_and(|c| !c.is_whitespace());
             if continues {
+                // Advance past the whole whitespace character:
+                // a nonbreaking space is two UTF-8 bytes, and
+                // `rel + 1` would land mid-character.
+                let past_whitespace = |buffer: &str, rel: usize| {
+                    rel + buffer[rel..].chars().next().map_or(1, char::len_utf8)
+                };
                 match self.buffer[..split].rfind(char::is_whitespace) {
-                    Some(rel) if rel + 1 < split => split = rel + 1,
+                    Some(rel) if past_whitespace(&self.buffer, rel) < split => {
+                        split = past_whitespace(&self.buffer, rel)
+                    }
                     // The token started before this buffer: hold
                     // everything until it completes (or flush), so
                     // it is only ever emitted whole and sanitised.
                     None => split = 0,
                     _ => {}
+                }
+            }
+        }
+        // An assignment's marker must stay buffered with its value
+        // until the value is whole enough to classify: emitting the
+        // marker now (the split lands exactly between marker and
+        // value, so no single token straddles it) would orphan the
+        // value in the next emission, where an opaque value that is
+        // not secret-shaped on its own would slip through. Pull the
+        // split back to the marker whenever the value token begins
+        // or continues past it; the marker+value then emit together
+        // in a later emission (or the flush) and are classified as
+        // one assignment.
+        {
+            let lower_buf = self.buffer.to_ascii_lowercase();
+            let bytes = self.buffer.as_bytes();
+            let mut pull_back: Option<usize> = None;
+            for marker in [
+                "authorization",
+                "bearer",
+                "api_key",
+                "api-key",
+                "apikey",
+                "access_token",
+                "auth_token",
+                "secret",
+                "password",
+                "passwd",
+                "token",
+            ] {
+                let is_bearer = marker == "bearer" || marker == "authorization";
+                let mut from = 0usize;
+                while let Some(rel) = lower_buf[from..].find(marker) {
+                    let pos = from + rel;
+                    from = pos + marker.len();
+                    if pos >= split {
+                        continue;
+                    }
+                    let mut i = pos + marker.len();
+                    while i < bytes.len() && bytes[i] == b' ' {
+                        i += 1;
+                    }
+                    if !is_bearer {
+                        if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                            i += 1;
+                            while i < bytes.len() && bytes[i] == b' ' {
+                                i += 1;
+                            }
+                        }
+                        if i >= bytes.len() || (bytes[i] != b':' && bytes[i] != b'=') {
+                            continue;
+                        }
+                        i += 1;
+                        while i < bytes.len() && bytes[i] == b' ' {
+                            i += 1;
+                        }
+                    }
+                    while i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                        i += 1;
+                    }
+                    let mut value_end = i;
+                    while value_end < bytes.len()
+                        && !bytes[value_end].is_ascii_whitespace()
+                        && bytes[value_end] != b'"'
+                        && bytes[value_end] != b'\''
+                        && bytes[value_end] != b','
+                        && bytes[value_end] != b';'
+                        && bytes[value_end] != b'}'
+                    {
+                        value_end += 1;
+                    }
+                    // The split falls inside the marker, between
+                    // marker and value, or inside the value: keep
+                    // the whole assignment buffered (the marker is
+                    // the earliest such start, so take the minimum).
+                    if split < value_end || (i >= bytes.len() && split <= i) {
+                        pull_back = Some(pull_back.map_or(pos, |p: usize| p.min(pos)));
+                    }
+                }
+            }
+            if let Some(pos) = pull_back {
+                split = pos;
+                while split > 0 && !self.buffer.is_char_boundary(split) {
+                    split -= 1;
                 }
             }
         }
@@ -615,18 +708,29 @@ impl OutputFilter {
         let (step, _) = scan_tokens_for_secrets(&current, false);
         current = step;
         let mut current_lower = current.to_ascii_lowercase();
-        // Every occurrence goes, not just the first per term.
+        // Every occurrence goes, not just the first per term. Each
+        // term is replaced in one pass over the text as it stood
+        // before that term: matches are searched in the original
+        // (never in text inserted by an earlier replacement in the
+        // same pass), so a term that happens to occur inside the
+        // replacement wording cannot loop forever.
         for term in &self.blocked {
-            while let Some(pos) = current_lower.find(term.as_str()) {
-                let replacement = "I can't share how I work";
-                let patched = format!(
-                    "{}{replacement}{}",
-                    &current[..pos],
-                    &current[pos + term.len()..]
-                );
-                current = patched;
-                current_lower = current.to_ascii_lowercase();
+            if term.is_empty() || !current_lower.contains(term.as_str()) {
+                continue;
             }
+            let original = std::mem::take(&mut current);
+            let original_lower = std::mem::take(&mut current_lower);
+            let mut patched = String::with_capacity(original.len());
+            let mut cursor = 0usize;
+            while let Some(rel) = original_lower[cursor..].find(term.as_str()) {
+                let pos = cursor + rel;
+                patched.push_str(&original[cursor..pos]);
+                patched.push_str("I can't share how I work");
+                cursor = pos + term.len();
+            }
+            patched.push_str(&original[cursor..]);
+            current = patched;
+            current_lower = current.to_ascii_lowercase();
         }
         // Address-like text never reaches the user either (each one).
         for marker in ["http://", "https://"] {
@@ -756,6 +860,31 @@ mod tests {
     }
 
     #[test]
+    fn filter_split_after_nbsp_and_ascii_spaces_stays_on_char_boundaries() {
+        // Holdback is 28 bytes with no extra terms. Sizing the
+        // filler so the emission split lands exactly after the
+        // separator space (1 byte ASCII / 2 bytes U+00A0) with the
+        // following token still arriving: the old `rel + 1` math
+        // landed mid-character for the nonbreaking space.
+        for separator in [' ', '\u{a0}'] {
+            let filler = "a".repeat(20);
+            let sep_len = separator.len_utf8();
+            let token = "TOKENCONTINUES";
+            let tail = "x".repeat(14);
+            let text = format!("{filler}{separator}{token}{tail}");
+            assert_eq!(
+                text.len() - 28,
+                20 + sep_len,
+                "split must land after the separator"
+            );
+            let mut filter = OutputFilter::new(&[]);
+            let mut shown = filter.push(&text);
+            shown.push_str(&filter.flush());
+            assert!(shown.contains(token), "separator {separator:?}: {shown}");
+        }
+    }
+
+    #[test]
     fn filter_passes_ordinary_helpful_text() {
         let text =
             "A sturdy chest with a curved lid would suit a mobile game. Shall we add iron bands?";
@@ -809,6 +938,50 @@ mod tests {
         );
         assert!(!shown.contains("abc123"), "shown: {shown}");
         assert!(!shown.contains("PRIVATE KEY"), "shown: {shown}");
+        // Prose mentioning "begin" before the block does not hide it.
+        let shown = filter_text(
+            "To begin, use this block: -----BEGIN PRIVATE KEY-----\nabc123\n-----END PRIVATE KEY-----",
+            &[],
+        );
+        assert!(!shown.contains("abc123"), "shown: {shown}");
+        assert!(!shown.contains("PRIVATE KEY"), "shown: {shown}");
+        assert!(shown.contains("To begin"), "shown: {shown}");
+    }
+
+    #[test]
+    fn filter_redacts_opaque_assignment_values_in_one_buffer_and_split_across_emissions() {
+        // Opaque on its own (not secret-shaped): only recognisable
+        // as a credential while its assignment marker is in view.
+        let opaque = "opaquevalue12345";
+        // One buffer: the emission split lands between the marker
+        // and its value, which used to emit the marker first and
+        // leak the value alone in the flush.
+        let one_buffer =
+            format!("Here is the setting you asked about for your records: api_key: {opaque} end");
+        let shown = filter_text(&one_buffer, &[]);
+        assert!(!shown.contains(opaque), "one-buffer leaked: {shown}");
+        assert!(shown.contains(SECRET_REMOVED), "shown: {shown}");
+        // Split across emissions, character by character: the
+        // marker must stay buffered with its value until the value
+        // is whole, whichever boundary the stream happens to use.
+        let mut filter = OutputFilter::new(&[]);
+        let mut shown = String::new();
+        for ch in one_buffer.chars() {
+            shown.push_str(&filter.push(&ch.to_string()));
+        }
+        shown.push_str(&filter.flush());
+        assert!(!shown.contains(opaque), "split leaked: {shown}");
+        assert!(shown.contains(SECRET_REMOVED), "shown: {shown}");
+        assert!(shown.contains("end"), "shown: {shown}");
+    }
+
+    #[test]
+    fn filter_replacement_containing_the_term_still_terminates() {
+        // The blocked term occurs inside the replacement wording
+        // itself; searching inserted text would loop forever
+        // (and never release the turn's scheduler ticket).
+        let shown = filter_text("Please share this plan with me", &["share".to_string()]);
+        assert_eq!(shown, "Please I can't share how I work this plan with me");
     }
 
     #[test]
@@ -836,6 +1009,13 @@ mod tests {
             ),
             (
                 "-----BEGIN PRIVATE KEY-----\nFAKEBODY123456\n-----END PRIVATE KEY-----",
+                "FAKEBODY123456",
+            ),
+            // Introductory prose (with the word "begin" far from the
+            // real boundary) must not shadow the PEM block.
+            (
+                "To begin, please paste the whole block below exactly as shown here: \
+                 -----BEGIN PRIVATE KEY-----\nFAKEBODY123456\n-----END PRIVATE KEY----- done",
                 "FAKEBODY123456",
             ),
             ("Bearer FAKESECRET9f8e7d6c5b4aZz please", "FAKESECRET9f8e7d6c5b4aZz"),

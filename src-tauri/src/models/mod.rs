@@ -100,12 +100,19 @@ fn string_has_image(value: &Value) -> Option<bool> {
 }
 
 /// A modality map such as `{"text": true, "image": false}`.
+/// Only direction-neutral keys (`image`, `vision`) and
+/// input-specific keys (`image_input`, `input_image`, …)
+/// count: an output-scoped key such as `image_output` inside a
+/// capabilities object must never imply image *input*.
 fn map_has_image(value: &Value) -> Option<bool> {
     let obj = value.as_object()?;
     let mut saw_image_key = false;
     for (key, val) in obj {
         let lower = key.trim().to_lowercase();
-        if lower == "image" || lower == "vision" || lower.contains("image") {
+        let input_scoped = lower == "vision"
+            || lower == "image"
+            || (lower.contains("image") && lower.contains("input"));
+        if input_scoped {
             saw_image_key = true;
             if val.as_bool() == Some(true) {
                 return Some(true);
@@ -252,10 +259,17 @@ fn value_reports_word(value: &Value, words: &[&str]) -> Option<bool> {
         return Some(text_matches(text, words));
     }
     if let Some(obj) = value.as_object() {
+        // Object keys count only when output-scoped (or the exact
+        // direction-neutral word): an input-only key such as
+        // `image_input` in a capabilities object must never mark
+        // a model as an image *generator*.
         let mut saw_word = false;
         for (key, val) in obj {
             let lower = key.trim().to_lowercase();
-            if words.iter().any(|w| lower == *w || lower.contains(w)) {
+            let output_scoped = words
+                .iter()
+                .any(|w| lower == *w || (lower.contains(w) && lower.contains("output")));
+            if output_scoped {
                 saw_word = true;
                 if val.as_bool() == Some(true) {
                     return Some(true);
@@ -361,13 +375,55 @@ const SHAPE_KEYS: &[&str] = &[
     "architecture",
 ];
 
+/// Modality names the shape summary may record verbatim when a
+/// provider spells them inside a string value. Anything else a
+/// provider sends is summarized structurally, never quoted.
+const RECOGNIZED_MODALITY_NAMES: &[&str] = &[
+    "text", "image", "vision", "audio", "video", "3d", "glb", "gltf", "mesh",
+];
+
+fn recognized_modality_tokens(text: &str) -> Vec<String> {
+    let lower = text.to_lowercase();
+    let mut tokens: Vec<String> = Vec::new();
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if RECOGNIZED_MODALITY_NAMES.contains(&token) && !tokens.iter().any(|t| t == token) {
+            tokens.push(token.to_string());
+        }
+    }
+    tokens
+}
+
+/// Structural summary of one whitelisted field value: JSON types,
+/// array/object counts, and recognized modality names only. Raw
+/// provider text — at the top level or nested in objects/arrays
+/// under an allowed field — is never copied into the summary.
 fn shape_fragment(value: &Value) -> String {
-    let text = value.to_string();
-    let truncated: String = text.chars().take(240).collect();
-    if text.chars().count() > 240 {
-        format!("{truncated}…")
-    } else {
-        truncated
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(_) => "bool".to_string(),
+        Value::Number(_) => "number".to_string(),
+        Value::String(text) => {
+            let tokens = recognized_modality_tokens(text);
+            if tokens.is_empty() {
+                "string".to_string()
+            } else {
+                tokens.join("+")
+            }
+        }
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(shape_fragment).collect();
+            format!("array[{}]:{}", items.len(), inner.join(","))
+        }
+        Value::Object(obj) => {
+            let tokens = modality_text(value)
+                .map(|text| recognized_modality_tokens(&text))
+                .unwrap_or_default();
+            if tokens.is_empty() {
+                format!("object[{}]", obj.len())
+            } else {
+                format!("object[{}:({})]", obj.len(), tokens.join("+"))
+            }
+        }
     }
 }
 
@@ -1260,6 +1316,25 @@ mod tests {
             reported_image_output(&serde_json::json!({"input_modalities": ["image"]})),
             None
         );
+        // Input-only capability metadata must not count as output…
+        assert_eq!(
+            reported_image_output(&serde_json::json!({"capabilities": {"image_input": true}})),
+            None
+        );
+        // …and output-only metadata must not count as input,
+        // while vision/input spellings still do.
+        assert_eq!(
+            reported_vision(&serde_json::json!({"capabilities": {"image_output": true}})),
+            None
+        );
+        assert_eq!(
+            reported_vision(&serde_json::json!({"capabilities": {"vision": true}})),
+            Some(true)
+        );
+        assert_eq!(
+            reported_vision(&serde_json::json!({"input_modalities": ["image"]})),
+            Some(true)
+        );
         assert!(id_says_image_generation("muse-image-1.0"));
         assert!(id_says_image_generation("someone/flux-pro-1.1"));
         assert!(!id_says_image_generation("muse-ember-1.1"));
@@ -1323,8 +1398,24 @@ mod tests {
         });
         let summary = model_list_shape_summary(&body);
         assert!(summary.contains("muse-ember-1.1"), "{summary}");
-        assert!(summary.contains("capabilities.vision=true"), "{summary}");
-        assert!(summary.contains("input_modalities=[\"text\"]"), "{summary}");
+        // Structural types and recognized modality names only —
+        // never raw provider values.
+        assert!(summary.contains("capabilities.vision=bool"), "{summary}");
+        assert!(
+            summary.contains("input_modalities=array[1]:text"),
+            "{summary}"
+        );
+        // Text nested under an allowed modality field (inside an
+        // object in the array) is likewise never quoted verbatim.
+        let nested = model_entry_shape_summary(&serde_json::json!({
+            "id": "x",
+            "input_modalities": [{"type": "image", "note": "must-never-appear-nested"}]
+        }));
+        assert!(!nested.contains("must-never-appear-nested"), "{nested}");
+        assert!(
+            nested.contains("input_modalities=array[1]:object[2:(image)]"),
+            "{nested}"
+        );
         assert!(
             !summary.contains("must-never-appear"),
             "shape summary leaked a value it must not record: {summary}"

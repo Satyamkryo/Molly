@@ -630,11 +630,27 @@ pub async fn collect_reply(
     }
 }
 
+/// A spawned provider task that is aborted when its handle is
+/// dropped (a bare `JoinHandle` drop would detach the task instead,
+/// leaving it running against the provider after the collector has
+/// gone away). Aborting an already-finished task is a no-op.
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
+}
+
 /// Like [`collect_reply`], but stops as soon as `cancelled` flips:
 /// the receiver is dropped and the provider task aborted, so a
 /// cancelled review never waits for a slow or hung provider. The
 /// error is the plain `"cancelled"` marker; callers that surface
 /// errors to the user check their own cancellation flag first.
+/// Dropping this future before it completes aborts the provider
+/// task too, rather than detaching it.
 pub async fn collect_reply_cancellable(
     provider: &Arc<dyn ChatStreamProvider>,
     messages: &[ChatMessage],
@@ -649,14 +665,28 @@ pub async fn collect_reply_cancellable(
     let (tx, mut rx) = mpsc::channel::<String>(64);
     let owned = messages.to_vec();
     let provider = provider.clone();
-    let task = tokio::spawn(async move { provider.stream_reply(&owned, tx).await });
+    let mut task = AbortOnDrop(Some(tokio::spawn(async move {
+        provider.stream_reply(&owned, tx).await
+    })));
     let mut text = String::new();
     loop {
+        // Check on every iteration, not only when the 20 ms timer
+        // fires: the timer is recreated per loop, so a provider
+        // delivering tokens continuously would otherwise starve
+        // the cancellation check forever.
+        if cancelled.load(Ordering::SeqCst) {
+            if let Some(handle) = &task.0 {
+                handle.abort();
+            }
+            return Err("cancelled".to_string());
+        }
         tokio::select! {
             biased;
             _ = tokio::time::sleep(Duration::from_millis(20)) => {
                 if cancelled.load(Ordering::SeqCst) {
-                    task.abort();
+                    if let Some(handle) = &task.0 {
+                        handle.abort();
+                    }
                     return Err("cancelled".to_string());
                 }
             }
@@ -668,7 +698,11 @@ pub async fn collect_reply_cancellable(
             }
         }
     }
-    match task.await {
+    let joined = match task.0.take() {
+        Some(handle) => handle.await,
+        None => Ok(Err("the reply stopped unexpectedly".to_string())),
+    };
+    match joined {
         Ok(Ok(())) => Ok(text),
         Ok(Err(error)) => Err(error),
         Err(_) => {
@@ -720,18 +754,27 @@ where
 /// injected-instruction text in a brief field).
 pub fn prompt_from_brief(brief: &Brief) -> String {
     let raw = brief.prompt_text();
-    let mut text = match validate_specialist_prompt(&raw) {
-        Ok(text) => text,
-        Err(_) if raw.len() > 4000 => {
-            let truncated: String = raw.chars().take(4000).collect();
-            validate_specialist_prompt(&truncated).unwrap_or_else(|_| "a 3D model".to_string())
-        }
-        Err(_) => "a 3D model".to_string(),
+    let suffix = match brief.polygon_target {
+        Some(target) => format!(", around {target} triangles"),
+        None => String::new(),
     };
-    if let Some(target) = brief.polygon_target {
-        text.push_str(&format!(", around {target} triangles"));
+    // The 4,000-byte cap applies to the complete prompt, suffix
+    // included: reserve the suffix first, then truncate the brief
+    // text by bytes down to a char boundary, and validate the
+    // finished prompt as a whole.
+    const MAX_PROMPT_BYTES: usize = 4000;
+    let budget = MAX_PROMPT_BYTES.saturating_sub(suffix.len());
+    let mut end = budget.min(raw.len());
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
     }
-    text
+    let mut candidate = raw[..end].to_string();
+    candidate.push_str(&suffix);
+    match validate_specialist_prompt(&candidate) {
+        Ok(text) => text,
+        Err(_) => validate_specialist_prompt(&format!("a 3D model{suffix}"))
+            .unwrap_or_else(|_| "a 3D model".to_string()),
+    }
 }
 
 /// What Molly's capability wording may say, from tool manifests:
@@ -828,6 +871,98 @@ mod tests {
             self.stream_reply(_messages, tx).await?;
             Ok(Vec::new())
         }
+    }
+
+    /// Sets its flag when the provider future holding it is dropped.
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct HangingDropProvider {
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ChatStreamProvider for HangingDropProvider {
+        async fn stream_reply(
+            &self,
+            _messages: &[ChatMessage],
+            _tx: mpsc::Sender<String>,
+        ) -> Result<(), String> {
+            let _guard = DropFlag(self.dropped.clone());
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_cancellable_collector_aborts_the_provider_task() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dropped = Arc::new(AtomicBool::new(false));
+        let provider: Arc<dyn ChatStreamProvider> = Arc::new(HangingDropProvider {
+            dropped: dropped.clone(),
+        });
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let collector = tokio::spawn(async move {
+            collect_reply_cancellable(&provider, &[ChatMessage::user("hi")], &cancelled).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        collector.abort();
+        let _ = collector.await;
+        for _ in 0..100 {
+            if dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "dropping the collector must abort (not detach) the provider task"
+        );
+    }
+
+    /// Streams tokens continuously (1 ms apart) forever.
+    struct ContinuousProvider;
+
+    #[async_trait]
+    impl ChatStreamProvider for ContinuousProvider {
+        async fn stream_reply(
+            &self,
+            _messages: &[ChatMessage],
+            tx: mpsc::Sender<String>,
+        ) -> Result<(), String> {
+            loop {
+                tx.send("x".to_string())
+                    .await
+                    .map_err(|_| "closed".to_string())?;
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellable_collector_aborts_under_continuous_tokens() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let provider: Arc<dyn ChatStreamProvider> = Arc::new(ContinuousProvider);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flip = cancelled.clone();
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            flip.store(true, Ordering::SeqCst);
+        });
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            collect_reply_cancellable(&provider, &[ChatMessage::user("hi")], &cancelled),
+        )
+        .await
+        .expect("collector must abort promptly despite continuous tokens");
+        assert_eq!(outcome, Err("cancelled".to_string()));
+        let _ = canceller.await;
     }
 
     #[test]
@@ -1054,7 +1189,8 @@ mod tests {
         assert!(prompt.contains("Keepsake chest"), "prompt: {prompt}");
         assert!(prompt.contains("requirement number 0"), "prompt: {prompt}");
         assert!(prompt.contains("around 5000 triangles"), "prompt: {prompt}");
-        assert!(prompt.len() <= 4200, "bounded: {} chars", prompt.len());
+        assert!(prompt.len() <= 4000, "bounded: {} chars", prompt.len());
+        assert!(validate_specialist_prompt(&prompt).is_ok());
     }
 
     #[tokio::test]

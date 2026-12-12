@@ -547,6 +547,13 @@ async fn molly_capabilities(State(state): State<Arc<MollyState>>) -> Response {
     if state.mode == MollyMode::WithModels {
         payload["models"] = json!(["picture-model-a", "picture-model-b"]);
     }
+    if state.mode == MollyMode::OmittedOutputs {
+        // Actually omit the field (not merely send []): the
+        // provider test must verify missing-field deserialization.
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("outputs");
+        }
+    }
     Json(payload).into_response()
 }
 
@@ -712,6 +719,8 @@ struct ComfyState {
     mode: ComfyMode,
     history_polls: AtomicUsize,
     interrupts: AtomicUsize,
+    queue_deletes: AtomicUsize,
+    last_delete_body: Mutex<Option<Value>>,
     last_prompt_body: Mutex<Option<Value>>,
     last_view_filename: Mutex<Option<String>>,
 }
@@ -727,6 +736,8 @@ impl MockComfyServer {
             mode,
             history_polls: AtomicUsize::new(0),
             interrupts: AtomicUsize::new(0),
+            queue_deletes: AtomicUsize::new(0),
+            last_delete_body: Mutex::new(None),
             last_prompt_body: Mutex::new(None),
             last_view_filename: Mutex::new(None),
         });
@@ -736,6 +747,7 @@ impl MockComfyServer {
             .route("/view", get(comfy_view))
             .route("/interrupt", post(comfy_interrupt))
             .route("/queue", get(comfy_queue))
+            .route("/queue/delete", post(comfy_queue_delete))
             .with_state(state.clone());
         MockComfyServer {
             base_url: serve(router).await,
@@ -757,6 +769,14 @@ impl MockComfyServer {
 
     pub async fn interrupt_count(&self) -> usize {
         self.state.interrupts.load(Ordering::SeqCst)
+    }
+
+    pub async fn queue_delete_count(&self) -> usize {
+        self.state.queue_deletes.load(Ordering::SeqCst)
+    }
+
+    pub async fn last_delete_body(&self) -> Option<Value> {
+        self.state.last_delete_body.lock().await.clone()
     }
 }
 
@@ -822,6 +842,15 @@ async fn comfy_view(
 
 async fn comfy_interrupt(State(state): State<Arc<ComfyState>>) -> Response {
     state.interrupts.fetch_add(1, Ordering::SeqCst);
+    Json(json!({})).into_response()
+}
+
+async fn comfy_queue_delete(
+    State(state): State<Arc<ComfyState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    state.queue_deletes.fetch_add(1, Ordering::SeqCst);
+    *state.last_delete_body.lock().await = Some(body);
     Json(json!({})).into_response()
 }
 

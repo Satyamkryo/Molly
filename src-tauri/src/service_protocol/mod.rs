@@ -282,10 +282,12 @@ impl fmt::Debug for MollyServiceClient {
 
 impl MollyServiceClient {
     pub fn new(base_url: &str, api_key: Option<String>) -> Result<Self, String> {
-        let base_url = base_url.trim().trim_end_matches('/').to_string();
+        let base_url = net::normalize_base_url(base_url);
         let api_key = api_key.filter(|k| !k.trim().is_empty());
-        // A key only ever goes to HTTPS (or loopback HTTP).
-        if api_key.is_some() {
+        // A key only ever goes to HTTPS (or loopback HTTP) — and
+        // the same check applies when the credential rides in the
+        // address's own query string, even with no separate key.
+        if api_key.is_some() || net::url_has_credential_query(&base_url) {
             net::validate_credential_destination(&base_url)?;
         }
         let http = net::build_client(Duration::from_secs(10), Duration::from_secs(120))?;
@@ -338,6 +340,12 @@ impl MollyServiceClient {
 
     /// `GET /molly/v1/capabilities`.
     pub async fn capabilities(&self) -> Result<ServiceCapabilities, ProtocolError> {
+        // Credential-bearing query URLs are checked before they
+        // are sent (the constructor enforces this too; ordinary
+        // non-secret parameters and the loopback exception pass).
+        if net::url_has_credential_query(&self.base_url) {
+            net::validate_credential_destination(&self.base_url).map_err(ProtocolError::Message)?;
+        }
         let url = net::join_url(&self.base_url, "/molly/v1/capabilities");
         let response = net::retry_idempotent(|| self.authed(self.http.get(&url)).send(), 2)
             .await
@@ -426,6 +434,18 @@ impl MollyServiceClient {
                 "That service had trouble just now, so Molly couldn't confirm \
                  the job landed. It will check on the job by identity \
                  instead of sending it again."
+                    .to_string(),
+            ))
+        } else if status.is_redirection() {
+            // The no-redirect client surfaces 3xx here instead of
+            // replaying the buffered body. A redirecting proxy may
+            // already have accepted the job, so the outcome is
+            // uncertain: resolve by id (bounded GETs only), never
+            // resubmit.
+            Err(ProtocolError::SubmissionUnknown(
+                "That service answered with a redirect, so Molly couldn't \
+                 confirm whether it received the job. It will check on \
+                 the job by identity instead of sending it again."
                     .to_string(),
             ))
         } else {
@@ -535,6 +555,14 @@ impl MollyServiceClient {
                 // never reissued — only GETs by the original id.
                 let mut attempts: u32 = 0;
                 loop {
+                    // Checked before the initial lookup and before
+                    // every retry: cancellation proceeds straight
+                    // to the bounded DELETE instead of waiting out
+                    // another (possibly stalled) GET round-trip.
+                    if cancelled.load(Ordering::SeqCst) {
+                        let _ = self.cancel_job(&request.id).await;
+                        return Err(ProtocolError::Cancelled);
+                    }
                     match self.get_job(&request.id).await {
                         Ok(_) => {
                             return self
@@ -542,14 +570,6 @@ impl MollyServiceClient {
                                 .await;
                         }
                         Err(_) => {
-                            if cancelled.load(Ordering::SeqCst) {
-                                // Cancelled while the outcome was being
-                                // resolved: one bounded DELETE (the
-                                // client's own timeouts bound it), then
-                                // the cancellation outcome.
-                                let _ = self.cancel_job(&request.id).await;
-                                return Err(ProtocolError::Cancelled);
-                            }
                             attempts += 1;
                             if attempts > MAX_RECONNECTS {
                                 return Err(ProtocolError::SubmissionUnknown(
@@ -663,13 +683,16 @@ impl MollyServiceClient {
                 let _ = self.cancel_job(id).await;
                 return Err(ProtocolError::Message(lease_lost_message()));
             }
-            match self.fetch_result(id).await {
+            let fetched = self.fetch_result(id).await;
+            // The flag may have flipped during the download: a
+            // cancelled run reports cancelled whatever the download
+            // settled to — success bytes, a retryable failure, or
+            // any other error alike.
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(ProtocolError::Cancelled);
+            }
+            match fetched {
                 Ok(bytes) => {
-                    // The flag may have flipped during the download:
-                    // a cancelled run never returns success bytes.
-                    if cancelled.load(Ordering::SeqCst) {
-                        return Err(ProtocolError::Cancelled);
-                    }
                     if lease_lost(lease_check) {
                         return Err(ProtocolError::Message(lease_lost_message()));
                     }
@@ -1064,12 +1087,25 @@ mod tests {
         let client = MollyServiceClient::new(&server.base_url(), None)
             .expect("client")
             .with_poll_interval(Duration::from_millis(10));
-        let outcome = client.submit_job(&request("job-redirect")).await;
-        assert!(outcome.is_err(), "a redirect answer is a definite refusal");
+        // The 307 is treated as an uncertain submission: the
+        // client never follows or replays the POST, and instead
+        // resolves the same job id by lookup — the mock accepted
+        // the job before redirecting, so the wait completes.
+        let (progress, _seen) = progress_sink();
+        let cancelled = AtomicBool::new(false);
+        let bytes = client
+            .submit_and_wait(&request("job-redirect"), &cancelled, &progress, None, None)
+            .await
+            .expect("redirect resolves by id without resubmitting");
+        assert!(bytes.starts_with(b"glTF"), "result bytes: {bytes:?}");
         assert_eq!(
             server.submission_count().await,
             1,
             "the buffered body must never be replayed to the redirect target"
+        );
+        assert!(
+            server.get_job_count().await >= 1,
+            "the redirect outcome is resolved by a same-id lookup"
         );
     }
 
@@ -1187,6 +1223,13 @@ mod tests {
             serde_json::from_str(r#"{"protocol":"molly/v1","inputs":["text"]}"#)
                 .expect("caps without models");
         assert!(bare.models.is_empty());
+        // Missing outputs and an explicit empty array both parse
+        // to an empty list (separate cases, both covered).
+        assert!(bare.outputs.is_empty());
+        let explicit_empty: ServiceCapabilities =
+            serde_json::from_str(r#"{"protocol":"molly/v1","inputs":["text"],"outputs":[]}"#)
+                .expect("caps with explicit empty outputs");
+        assert!(explicit_empty.outputs.is_empty());
     }
 
     #[tokio::test]

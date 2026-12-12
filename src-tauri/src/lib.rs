@@ -421,6 +421,20 @@ async fn generation_backend(
     let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?
         .with_model(profile.model_id.clone());
     let caps = client.capabilities().await.map_err(|e| e.to_string())?;
+    // Shared with the provider's own pre-submit check: a service
+    // that explicitly advertises no GLB output is rejected here,
+    // at confirmation, instead of after a job starts. An omitted
+    // output list is not an explicit inability and proceeds.
+    if !caps.outputs.is_empty()
+        && !caps.outputs.iter().any(|o| {
+            o.trim().eq_ignore_ascii_case("glb")
+                || o.trim().eq_ignore_ascii_case("model/gltf-binary")
+        })
+    {
+        return Err("That service doesn't make 3D models Molly can use. \
+             Connect a service that makes GLB models in Settings → Models."
+            .to_string());
+    }
     Ok((Arc::new(ProtocolModelBackend { client }), caps))
 }
 
@@ -881,6 +895,49 @@ fn set_theme(state: tauri::State<'_, AppState>, theme: String) -> Result<(), Str
         .map_err(|e| e.to_string())
 }
 
+/// Validates imported picture bytes by actually decoding them:
+/// PNG/JPEG/GIF/WebP only, dimensions within the same pixel cap
+/// as texture decoding, and a bounded allocation for the decode.
+/// Returns the sniffed MIME type on success.
+fn validate_picture_bytes(bytes: &[u8]) -> Result<&'static str, String> {
+    const NOT_A_PICTURE: &str =
+        "That file doesn't look like a picture. Choose a PNG, JPEG, GIF or WebP file.";
+    const MAX_PIXELS: u64 = 64 * 1024 * 1024;
+    use std::io::Cursor;
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| NOT_A_PICTURE.to_string())?;
+    let format = reader.format().ok_or_else(|| NOT_A_PICTURE.to_string())?;
+    let mime = match format {
+        image::ImageFormat::Png => "image/png",
+        image::ImageFormat::Jpeg => "image/jpeg",
+        image::ImageFormat::Gif => "image/gif",
+        image::ImageFormat::WebP => "image/webp",
+        _ => return Err(NOT_A_PICTURE.to_string()),
+    };
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|_| NOT_A_PICTURE.to_string())?;
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err("That picture is too large. Choose a smaller picture.".to_string());
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| NOT_A_PICTURE.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
+    limits.max_alloc = Some(
+        u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(8)
+            .saturating_add(16 * 1024 * 1024),
+    );
+    reader.limits(limits);
+    reader.decode().map_err(|_| NOT_A_PICTURE.to_string())?;
+    Ok(mime)
+}
+
 /// Imports a picture the user picked (the composer's + button) as
 /// a ready reference-image card in this workspace: the bytes are
 /// stored as a new image version and the card points at it, so the
@@ -896,11 +953,27 @@ async fn import_reference_image(
 ) -> Result<ImageCard, String> {
     const MAX_BYTES: usize = 25 * 1024 * 1024;
     let bytes = if let Some(path) = path.filter(|p| !p.trim().is_empty()) {
-        let read = tauri::async_runtime::spawn_blocking(move || std::fs::read(&path))
-            .await
-            .map_err(|e| e.to_string())?;
+        // Read at most one byte past the limit, then reject: an
+        // oversized file is never loaded whole into memory first.
+        let read = tauri::async_runtime::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            std::fs::File::open(&path)?
+                .take((MAX_BYTES + 1) as u64)
+                .read_to_end(&mut buf)?;
+            Ok(buf)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
         read.map_err(|e| format!("That picture couldn't be read: {e}"))?
     } else if let Some(data) = data_base64.filter(|d| !d.trim().is_empty()) {
+        // Bound the encoded input before decoding (at most four
+        // base64 chars per three bytes, plus one byte past the
+        // limit), so an oversized payload is refused up front.
+        let max_encoded = (MAX_BYTES + 1).div_ceil(3) * 4;
+        if data.trim().len() > max_encoded {
+            return Err("That picture is too large. Choose one under 25 MB.".to_string());
+        }
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD
             .decode(data.trim())
@@ -911,17 +984,10 @@ async fn import_reference_image(
     if bytes.len() > MAX_BYTES {
         return Err("That picture is too large. Choose one under 25 MB.".to_string());
     }
-    let looks_like_picture = bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || bytes.starts_with(&[0xff, 0xd8, 0xff])
-        || bytes.starts_with(b"GIF8")
-        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"));
-    if !looks_like_picture {
-        return Err(
-            "That file doesn't look like a picture. Choose a PNG, JPEG, GIF or WebP file."
-                .to_string(),
-        );
-    }
-    let mime = agents::conversation::sniff_image_mime(&bytes);
+    // Real decoding validation (not just magic bytes): the file
+    // must decode as a PNG/JPEG/GIF/WebP within dimension and
+    // allocation limits before anything is stored.
+    let mime = validate_picture_bytes(&bytes)?;
     let store = state.store.clone();
     let workspace_id = workspace_id.clone();
     let name = file_name
@@ -1183,9 +1249,18 @@ fn set_export_dir(
     state: tauri::State<'_, AppState>,
     path: String,
 ) -> Result<ExportDirOutcome, String> {
+    let trimmed = path.trim();
+    // Validate before saving: a path that already refers to a
+    // file can never be the export folder, and rejecting it
+    // leaves the existing setting unchanged.
+    if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
+        return Err(format!(
+            "{trimmed} is a file, not a folder. Choose a folder for exports."
+        ));
+    }
     state
         .store
-        .set_setting(tools::export::EXPORT_DIR_SETTING, path.trim())
+        .set_setting(tools::export::EXPORT_DIR_SETTING, trimmed)
         .map_err(|e| e.to_string())?;
     get_export_dir(state)
 }
@@ -1199,15 +1274,16 @@ fn show_in_folder(path: String) -> Result<(), String> {
 
 // -- Milestone 2 commands: profiles, catalog, connectivity, cancel ----
 
-fn profile_dto(state: &AppState, profile: &ConnectionProfile) -> ProfileDto {
-    let active_chat = profile.kind == models::profiles::KIND_CHAT
-        && state
-            .store
-            .get_setting("chat_profile_id")
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some(profile.id.as_str());
+/// The chat profile id the resolver would actually pick for this
+/// list (persisted preference among usable profiles, else the
+/// first usable one) — the same selection `resolve_chat_provider`
+/// makes, so DTOs and the resolver always agree.
+fn resolved_active_chat_id(state: &AppState, profiles: &[ConnectionProfile]) -> Option<String> {
+    let preferred = state.store.get_setting("chat_profile_id").ok().flatten();
+    pick_chat_profile(profiles, preferred.as_deref()).map(|p| p.id.clone())
+}
+
+fn profile_dto(state: &AppState, profile: &ConnectionProfile, active_chat: bool) -> ProfileDto {
     ProfileDto::from_profile(
         profile,
         models::profiles::profile_has_key(state.secrets.as_ref(), &profile.id),
@@ -1217,12 +1293,11 @@ fn profile_dto(state: &AppState, profile: &ConnectionProfile) -> ProfileDto {
 
 #[tauri::command]
 fn list_profiles(state: tauri::State<'_, AppState>) -> Result<Vec<ProfileDto>, String> {
-    Ok(state
-        .store
-        .list_profiles()
-        .map_err(|e| e.to_string())?
+    let profiles = state.store.list_profiles().map_err(|e| e.to_string())?;
+    let active_id = resolved_active_chat_id(&state, &profiles);
+    Ok(profiles
         .iter()
-        .map(|p| profile_dto(&state, p))
+        .map(|p| profile_dto(&state, p, active_id.as_deref() == Some(p.id.as_str())))
         .collect())
 }
 
@@ -1259,7 +1334,13 @@ fn save_profile(
             .set_setting("chat_profile_id", &saved.id)
             .map_err(|e| e.to_string())?;
     }
-    Ok(profile_dto(&state, &saved))
+    let profiles = state.store.list_profiles().map_err(|e| e.to_string())?;
+    let active_id = resolved_active_chat_id(&state, &profiles);
+    Ok(profile_dto(
+        &state,
+        &saved,
+        active_id.as_deref() == Some(saved.id.as_str()),
+    ))
 }
 
 #[tauri::command]
@@ -1412,18 +1493,27 @@ fn catalog_models_from(
     (models, all_models)
 }
 
-/// The key a test/fetch should use: a key typed into the form
-/// wins (in memory only, never persisted by a test), otherwise
-/// the saved key for an existing profile.
+/// The key a test should use: a key typed into the form wins
+/// (in memory only, never persisted by a test); otherwise the
+/// saved key for an existing profile — but only when the caller
+/// has confirmed the tested service is still that saved profile's
+/// own service (`reuse_saved`). A saved credential is never sent
+/// to a different address the form now points at; with the address
+/// edited and no key typed, the test runs without one.
 fn effective_profile_key(
     secrets: &dyn SecretStore,
     profile_id: Option<&str>,
     typed_key: Option<&str>,
+    reuse_saved: bool,
 ) -> Option<String> {
     if let Some(key) = typed_key.map(str::trim).filter(|k| !k.is_empty()) {
         return Some(key.to_string());
     }
-    profile_id.and_then(|id| models::profiles::profile_key(secrets, id))
+    if reuse_saved {
+        profile_id.and_then(|id| models::profiles::profile_key(secrets, id))
+    } else {
+        None
+    }
 }
 
 /// Runs one connection test against `base_url` with `key` (in
@@ -1481,8 +1571,14 @@ async fn run_connection_test(
     }
     if adapter == models::profiles::ADAPTER_OPENAI {
         // OpenAI-compatible image endpoint: the test is the model
-        // list (GET /models) with the typed or stored key.
-        let provider = OpenAiCompatibleProvider::new(base_url, "probe", key);
+        // list (GET /models) with the typed or stored key. The
+        // address is normalized first so one ending at
+        // /images/generations probes /models on the parent base.
+        let provider = OpenAiCompatibleProvider::new(
+            &adapters::openai_images::models_probe_base_url(base_url),
+            "probe",
+            key,
+        );
         return match provider.list_models().await {
             Ok(raw) => {
                 let entries: Vec<(&str, Option<bool>)> = raw
@@ -1563,8 +1659,10 @@ async fn run_connection_test(
 /// saved yet — and fetches its models in the same step. A typed
 /// (unsaved) key is used in memory only: it is never written to
 /// the credential store here; only Save persists a key. When the
-/// profile already exists and models came back, the fetched
-/// catalog is stored for it (the key still is not).
+/// profile already exists, models came back, and the tested
+/// connection still matches the saved one, the fetched catalog
+/// is stored for it (the key still is not); against an edited
+/// address the models are returned to the form only.
 async fn connection_test_for(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -1600,7 +1698,7 @@ async fn connection_test_for(
             _ => Err("Choose whether this is a chat or a generation connection first.".to_string()),
         }
     };
-    let (resolved_base, resolved_adapter, saved_id, catalog_kind) =
+    let (resolved_base, resolved_adapter, saved_id, catalog_kind, saved_base, saved_adapter) =
         match profile_id.map(str::trim).filter(|id| !id.is_empty()) {
             Some(id) => {
                 let profile = store
@@ -1621,6 +1719,8 @@ async fn connection_test_for(
                     },
                     Some(profile.id.clone()),
                     catalog_kind,
+                    Some(profile.base_url.clone()),
+                    Some(profile.adapter.clone()),
                 )
             }
             None => {
@@ -1632,10 +1732,29 @@ async fn connection_test_for(
                     })?
                     .to_string();
                 let catalog_kind = slot_kind(None)?;
-                (url, adapter.trim().to_string(), None, catalog_kind)
+                (
+                    url,
+                    adapter.trim().to_string(),
+                    None,
+                    catalog_kind,
+                    None,
+                    None,
+                )
             }
         };
-    let key = effective_profile_key(secrets, saved_id.as_deref(), typed_key);
+    // The tested connection is the saved one only when the form
+    // still points at the saved address (modulo a trailing slash)
+    // with the saved adapter. Only then may the saved key be
+    // reused, and only then may a successful test replace the
+    // saved profile's catalog — a test against an edited address
+    // returns its models to the form without touching the saved
+    // profile's catalog.
+    let saved_matches = saved_id.is_some()
+        && saved_base.as_deref().is_some_and(|saved| {
+            net::normalize_base_url(saved) == net::normalize_base_url(&resolved_base)
+        })
+        && saved_adapter.as_deref() == Some(resolved_adapter.as_str());
+    let key = effective_profile_key(secrets, saved_id.as_deref(), typed_key, saved_matches);
     let result = run_connection_test(
         catalog_kind,
         &resolved_adapter,
@@ -1644,7 +1763,7 @@ async fn connection_test_for(
         saved_id.as_deref().unwrap_or(""),
     )
     .await;
-    if result.ok && !result.models.is_empty() {
+    if result.ok && !result.models.is_empty() && saved_matches {
         if let Some(id) = &saved_id {
             store
                 .replace_catalog(id, result.models.clone())
@@ -1724,7 +1843,11 @@ async fn fetch_generation_models(
     let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
     let kind = kind_for_generation_profile(&profile);
     let raw = if profile.adapter == models::profiles::ADAPTER_OPENAI {
-        let provider = OpenAiCompatibleProvider::new(&profile.base_url, "probe", key);
+        let provider = OpenAiCompatibleProvider::new(
+            &adapters::openai_images::models_probe_base_url(&profile.base_url),
+            "probe",
+            key,
+        );
         provider
             .list_models()
             .await?
@@ -2673,6 +2796,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Editing the address in the form and testing must not send
+    /// the saved key to the new service, and must not replace the
+    /// saved profile's catalog with the new service's models (the
+    /// models still come back to the form). Testing the saved
+    /// address itself reuses the saved key and persists the catalog.
+    #[tokio::test]
+    async fn test_with_edited_address_neither_sends_saved_key_nor_replaces_catalog() {
+        use crate::secrets::MemorySecretStore;
+        use crate::testsupport::{MockOpenAiServer, OpenAiMode};
+
+        let server_a = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let server_b = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let root =
+            std::env::temp_dir().join(format!("molly-test-edited-addr-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(root.clone()).expect("store");
+        let secrets = MemorySecretStore::default();
+        let profile = models::profiles::save_profile(
+            &store,
+            &secrets,
+            &models::profiles::SaveProfileInput {
+                label: "Saved service".to_string(),
+                kind: models::profiles::KIND_CHAT.to_string(),
+                base_url: server_a.base_url(),
+                api_key: Some("saved-key-a".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("save profile");
+        store
+            .replace_catalog(
+                &profile.id,
+                vec![crate::store::CatalogModel {
+                    profile_id: profile.id.clone(),
+                    model_id: "saved-catalog-model".to_string(),
+                    vision_capable: false,
+                    source: "provider".to_string(),
+                }],
+            )
+            .expect("seed catalog");
+
+        // Edited address, blank key field: no saved key is sent,
+        // the returned models are for the form only, and the saved
+        // catalog is untouched.
+        let edited = connection_test_for(
+            &store,
+            &secrets,
+            Some(&profile.id),
+            None,
+            Some(&server_b.base_url()),
+            "",
+            "",
+        )
+        .await
+        .expect("edited-address test runs");
+        assert!(edited.ok, "message: {}", edited.message);
+        assert!(!edited.models.is_empty(), "models still return to the form");
+        assert_eq!(
+            server_b.last_authorization().await,
+            None,
+            "the saved key must not be sent to the edited address"
+        );
+        let catalog = store.list_catalog(&profile.id).expect("catalog");
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].model_id, "saved-catalog-model");
+
+        // The saved address itself: the saved key is reused and the
+        // fetched catalog replaces the saved one.
+        let saved = connection_test_for(&store, &secrets, Some(&profile.id), None, None, "", "")
+            .await
+            .expect("saved-address test runs");
+        assert!(saved.ok, "message: {}", saved.message);
+        assert_eq!(
+            server_a.last_authorization().await.as_deref(),
+            Some("Bearer saved-key-a")
+        );
+        let catalog = store.list_catalog(&profile.id).expect("catalog");
+        assert_eq!(catalog.len(), saved.models.len());
+        assert!(catalog.iter().all(|m| m.model_id != "saved-catalog-model"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Filtered flavour: when the provider does report modalities,
     /// the test message counts (listed vs picture-capable) match
     /// the returned picker list exactly.
@@ -2980,6 +3184,7 @@ mod tests {
                 params_json: "{}".to_string(),
                 created_at_ms: now - 1_000,
                 updated_at_ms: now - 1_000,
+                revision: 0,
             })
             .expect("pending job");
 

@@ -84,7 +84,7 @@ impl fmt::Debug for OpenAiCompatibleProvider {
 impl OpenAiCompatibleProvider {
     pub fn new(base_url: &str, model: &str, api_key: Option<String>) -> Self {
         OpenAiCompatibleProvider {
-            base_url: base_url.trim().trim_end_matches('/').to_string(),
+            base_url: crate::net::normalize_base_url(base_url),
             model: model.trim().to_string(),
             api_key: api_key.filter(|k| !k.trim().is_empty()),
             config: OpenAiConfig::default(),
@@ -380,7 +380,16 @@ impl ChatStreamProvider for OpenAiCompatibleProvider {
             if let Some(key) = &self.api_key {
                 request = request.bearer_auth(key);
             }
-            let send_result = timeout(self.config.connect_timeout, request.send()).await;
+            // Receiver closure stops the work even while the
+            // request is still in flight, not only once a response
+            // (or its timeout) arrives.
+            let send_result = tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    return Err("the reply was stopped".to_string());
+                }
+                result = timeout(self.config.connect_timeout, request.send()) => result,
+            };
             let response = match send_result {
                 Ok(Ok(response)) => response,
                 Ok(Err(error)) => {
@@ -389,7 +398,14 @@ impl ChatStreamProvider for OpenAiCompatibleProvider {
                         && attempt < self.config.max_connect_retries
                     {
                         attempt += 1;
-                        tokio::time::sleep(Duration::from_millis(200u64 << attempt.min(4))).await;
+                        let backoff = Duration::from_millis(200u64 << attempt.min(4));
+                        tokio::select! {
+                            biased;
+                            _ = tx.closed() => {
+                                return Err("the reply was stopped".to_string());
+                            }
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
                         continue 'attempts;
                     }
                     return Err(net::plain_transport_error(&error));
@@ -403,14 +419,23 @@ impl ChatStreamProvider for OpenAiCompatibleProvider {
 
             if !response.status().is_success() {
                 let status = response.status();
-                // Drain nothing into the error: bodies can echo keys.
-                let _ = response.bytes().await;
+                // Drop the error response unread (bodies can echo
+                // keys, and a stalled 5xx body must not delay Stop):
+                // the status alone decides retry vs. plain error.
+                drop(response);
                 if status.is_server_error()
                     && !sent_any_token
                     && attempt < self.config.max_connect_retries
                 {
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(200u64 << attempt.min(4))).await;
+                    let backoff = Duration::from_millis(200u64 << attempt.min(4));
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => {
+                            return Err("the reply was stopped".to_string());
+                        }
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
                     continue 'attempts;
                 }
                 return Err(net::plain_status_error(status));

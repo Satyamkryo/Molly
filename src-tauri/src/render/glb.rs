@@ -136,31 +136,91 @@ fn expand_triangle_fan(indices: &[u32]) -> Vec<u32> {
     out
 }
 
-/// Per-vertex normals generated from triangle geometry: each
-/// vertex accumulates its faces' cross products (area-weighted),
-/// then normalizes. Degenerate faces contribute nothing, and a
-/// vertex in no face falls back to `normalized`'s default.
-fn face_normals(positions: &[[f32; 3]], triangles: &[u32]) -> Vec<[f32; 3]> {
-    let mut acc = vec![[0.0f32; 3]; positions.len()];
+/// Expands a triangle strip into a triangle list with glTF
+/// winding parity: windows alternate winding, so odd original
+/// window indices swap their last two vertices. Parity follows
+/// the original window index even when a degenerate window is
+/// skipped. Degenerate triangles (repeated index) are dropped.
+fn expand_triangle_strip(indices: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(indices.len().saturating_sub(2) * 3);
+    for (window, tri) in indices.windows(3).enumerate() {
+        if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+            continue;
+        }
+        if window % 2 == 1 {
+            out.extend_from_slice(&[tri[0], tri[2], tri[1]]);
+        } else {
+            out.extend_from_slice(tri);
+        }
+    }
+    out
+}
+
+/// Flat-shaded expansion used when a primitive has no NORMAL
+/// accessor: each face gets its geometric normal, and vertices
+/// are split wherever adjacent faces have different face normals
+/// (corners sharing an original vertex and an equal face normal
+/// stay shared, preserving smooth coverage within a plane).
+/// Each copied vertex keeps its original UV and colour.
+struct FlatShaded {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    colors: Vec<[f32; 4]>,
+    indices: Vec<u32>,
+}
+
+fn flat_shaded(
+    positions: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    colors: &[[f32; 4]],
+    triangles: &[u32],
+) -> FlatShaded {
+    let mut out_positions: Vec<[f32; 3]> = Vec::new();
+    let mut out_normals: Vec<[f32; 3]> = Vec::new();
+    let mut out_uvs: Vec<[f32; 2]> = Vec::new();
+    let mut out_colors: Vec<[f32; 4]> = Vec::new();
+    let mut out_indices: Vec<u32> = Vec::with_capacity(triangles.len());
+    let mut shared: std::collections::HashMap<(u32, [u32; 3]), u32> =
+        std::collections::HashMap::new();
     for tri in triangles.as_chunks::<3>().0 {
         let a = positions[tri[0] as usize];
         let b = positions[tri[1] as usize];
         let c = positions[tri[2] as usize];
         let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        let n = [
+        let normal = normalized([
             u[1] * v[2] - u[2] * v[1],
             u[2] * v[0] - u[0] * v[2],
             u[0] * v[1] - u[1] * v[0],
+        ]);
+        let normal_key = [
+            normal[0].to_bits(),
+            normal[1].to_bits(),
+            normal[2].to_bits(),
         ];
         for &index in tri {
-            let slot = &mut acc[index as usize];
-            slot[0] += n[0];
-            slot[1] += n[1];
-            slot[2] += n[2];
+            let key = (index, normal_key);
+            let existing = shared.get(&key).copied();
+            let new_index = existing.unwrap_or_else(|| {
+                let created = out_positions.len() as u32;
+                out_positions.push(positions[index as usize]);
+                out_normals.push(normal);
+                out_uvs.push(uvs[index as usize]);
+                out_colors.push(colors[index as usize]);
+                shared.insert(key, created);
+                created
+            });
+            out_indices.push(new_index);
         }
     }
-    acc.iter().map(|n| normalized(*n)).collect()
+    FlatShaded {
+        positions: out_positions,
+        normals: out_normals,
+        uvs: out_uvs,
+        colors: out_colors,
+        indices: out_indices,
+    }
 }
 
 fn normalized(p: [f32; 3]) -> [f32; 3] {
@@ -429,17 +489,22 @@ where
     let mut placements: Vec<(gltf::Mesh<'_>, [f32; 16])> = Vec::new();
     // The declared default scene wins; only documents without one
     // fall back to the first scene.
-    if let Some(scene) = document
+    let scene = document
         .default_scene()
-        .or_else(|| document.scenes().next())
-    {
+        .or_else(|| document.scenes().next());
+    let has_scene = scene.is_some();
+    if let Some(scene) = scene {
         let roots: Vec<gltf::Node<'_>> = scene.nodes().collect();
         validate_scene_forest(&roots)?;
         for node in roots {
             collect_placements(node, &IDENTITY, &mut placements, 0);
         }
     }
-    if placements.is_empty() {
+    // The identity-transform all-meshes fallback applies only
+    // when the document has no scene at all — never when the
+    // chosen scene simply contains no meshes/triangles (that
+    // surfaces as the no-mesh error below instead).
+    if !has_scene {
         for mesh in document.meshes() {
             placements.push((mesh, IDENTITY));
         }
@@ -500,16 +565,7 @@ where
             // points and line modes draw no triangles.
             let triangles: Vec<u32> = match mode {
                 gltf::mesh::Mode::Triangles => prim_indices,
-                gltf::mesh::Mode::TriangleStrip => {
-                    let mut out = Vec::with_capacity(prim_indices.len().saturating_sub(2) * 3);
-                    for tri in prim_indices.windows(3) {
-                        if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
-                            continue;
-                        }
-                        out.extend_from_slice(tri);
-                    }
-                    out
-                }
+                gltf::mesh::Mode::TriangleStrip => expand_triangle_strip(&prim_indices),
                 gltf::mesh::Mode::TriangleFan => expand_triangle_fan(&prim_indices),
                 _ => Vec::new(),
             };
@@ -518,35 +574,55 @@ where
             }
 
             // Supplied normals pass through unchanged; without a
-            // NORMAL accessor, generate face-derived normals (the
-            // old normalized-position fallback pointed along the
-            // vertex position, which is wrong off-origin).
-            let prim_normals: Vec<[f32; 3]> = match reader.read_normals() {
-                Some(iter) => iter.collect(),
-                None => face_normals(&prim_positions, &triangles),
+            // NORMAL accessor, generate flat face normals,
+            // splitting vertices at sharp edges (each copy keeping
+            // its UV/colour).
+            let (emit_positions, emit_normals, emit_uvs, emit_colors, emit_indices) = match reader
+                .read_normals()
+            {
+                Some(iter) => {
+                    let prim_normals: Vec<[f32; 3]> = iter.collect();
+                    if prim_normals.len() != prim_positions.len() {
+                        return Err("NORMAL accessor count does not match POSITION".to_string());
+                    }
+                    (
+                        prim_positions,
+                        prim_normals,
+                        prim_uvs,
+                        prim_colors,
+                        triangles,
+                    )
+                }
+                None => {
+                    let flat = flat_shaded(&prim_positions, &prim_uvs, &prim_colors, &triangles);
+                    (
+                        flat.positions,
+                        flat.normals,
+                        flat.uvs,
+                        flat.colors,
+                        flat.indices,
+                    )
+                }
             };
-            if prim_normals.len() != prim_positions.len() {
-                return Err("NORMAL accessor count does not match POSITION".to_string());
-            }
 
             let material = primitive.material();
             let base_color = material.pbr_metallic_roughness().base_color_factor();
             let texture = texture_for_primitive(&primitive, &buffer_data);
 
-            for p in &prim_positions {
+            for p in &emit_positions {
                 positions.push(transform_point(world, *p));
             }
-            for n in &prim_normals {
+            for n in &emit_normals {
                 normals.push(transform_normal(&nmat, *n));
             }
-            uvs.extend(prim_uvs);
-            colors.extend(prim_colors);
+            uvs.extend(emit_uvs);
+            colors.extend(emit_colors);
 
             let index_start = indices.len() as u32;
-            indices.extend(triangles.iter().map(|i| base + i));
+            indices.extend(emit_indices.iter().map(|i| base + i));
             draws.push(GlbDraw {
                 index_start,
-                index_count: triangles.len() as u32,
+                index_count: emit_indices.len() as u32,
                 base_color,
                 texture,
             });
@@ -802,21 +878,76 @@ mod tests {
     }
 
     #[test]
-    fn face_normals_are_perpendicular_to_the_triangle() {
-        // Triangle in the z=5 plane, far off-origin: the old
-        // radial fallback would point along position (~+Z-ish but
-        // tilted); face normals must be exactly +Z here.
-        let positions = [[2.0, 3.0, 5.0], [5.0, 3.0, 5.0], [2.0, 7.0, 5.0]];
-        let normals = face_normals(&positions, &[0, 1, 2]);
-        for n in &normals {
-            assert!(
-                (n[2] - 1.0).abs() < 1e-6 && n[0].abs() < 1e-6 && n[1].abs() < 1e-6,
-                "normal {n:?}"
-            );
-        }
-        // Reversed winding flips the normal.
-        let flipped = face_normals(&positions, &[0, 2, 1]);
+    fn flat_shaded_normals_split_at_sharp_edges_and_keep_uvs_and_colours() {
+        // Two triangles sharing the edge 0-1 at a right angle:
+        // (0,1,2) lies in z=0 (+Z normal), (1,0,3) in y=0 (+Y).
+        let positions = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        let colors = [[1.0, 0.0, 0.0, 1.0]; 4];
+        let flat = flat_shaded(&positions, &uvs, &colors, &[0, 1, 2, 1, 0, 3]);
+        let (pos, normals, out_uvs, indices) =
+            (flat.positions, flat.normals, flat.uvs, flat.indices);
+        // Shared-edge vertices are split across the sharp edge.
+        assert_eq!(pos.len(), 6, "sharp edge must split vertices");
+        assert_eq!(indices.len(), 6);
+        // First face is +Z, second +Y; copied corners keep the
+        // original vertex 0's UV on the second face too.
+        assert!((normals[0][2] - 1.0).abs() < 1e-6, "{normals:?}");
+        let second_face_first = indices[3] as usize;
+        assert!(
+            (normals[second_face_first][1] - 1.0).abs() < 1e-6,
+            "{normals:?}"
+        );
+        assert_eq!(out_uvs[second_face_first], uvs[1]);
+
+        // Coplanar neighbours keep shared vertices (square = 4).
+        let square = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let flat = flat_shaded(&square, &uvs, &colors, &[0, 1, 2, 0, 2, 3]);
+        let (pos, normals, indices) = (flat.positions, flat.normals, flat.indices);
+        assert_eq!(pos.len(), 4);
+        assert_eq!(indices, vec![0, 1, 2, 0, 2, 3]);
+        assert!(normals.iter().all(|n| (n[2] - 1.0).abs() < 1e-6));
+        // Reversed winding flips the flat normal.
+        let flipped = flat_shaded(&positions, &uvs, &colors, &[0, 2, 1]).normals;
         assert!((flipped[0][2] + 1.0).abs() < 1e-6, "{flipped:?}");
+    }
+
+    #[test]
+    fn triangle_strip_alternates_winding_by_original_window() {
+        assert_eq!(expand_triangle_strip(&[0, 1, 2, 3]), vec![0, 1, 2, 1, 3, 2]);
+        // Degenerate windows still count for parity: window 2 is
+        // even, so (1,2,3) is not flipped.
+        assert_eq!(expand_triangle_strip(&[0, 1, 1, 2, 3]), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn empty_selected_scene_does_not_fall_back_to_all_meshes() {
+        // The default scene exists but has no nodes; the mesh must
+        // not be pulled in via the identity fallback.
+        let doc = tiny_doc(
+            serde_json::json!([{"mesh": 0}]),
+            serde_json::json!([{"nodes": []}]),
+            serde_json::json!(0),
+        );
+        let path = write_glb(doc, tiny_bin(), "empty-scene");
+        let result = load_glb_mesh(&path);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|e| e.contains("no triangle mesh")),
+            "empty scene must error, got: {result:?}"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

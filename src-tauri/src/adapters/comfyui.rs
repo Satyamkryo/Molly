@@ -53,25 +53,27 @@ pub fn render_workflow_template(template: &str, prompt: &str, seed: u64) -> Stri
         ("{{ seed }}", &seed_text),
     ];
     let mut out = String::with_capacity(template.len() + inner.len());
-    let mut rest = template;
-    loop {
-        // Earliest token occurrence in the remaining template.
-        let mut earliest: Option<(usize, &str, &str)> = None;
-        for (token, replacement) in tokens {
-            if let Some(pos) = rest.find(token) {
-                if earliest.is_none_or(|(at, _, _)| pos < at) {
-                    earliest = Some((pos, token, replacement));
-                }
+    // One forward scan of the template: tokens are only checked
+    // at candidate `{{` delimiters, the cursor only moves forward,
+    // and replacement text is appended without ever being scanned.
+    let mut cursor = 0usize;
+    while let Some(rel) = template[cursor..].find("{{") {
+        let pos = cursor + rel;
+        let matched = tokens
+            .iter()
+            .find(|(token, _)| template[pos..].starts_with(token));
+        match matched {
+            Some((token, replacement)) => {
+                out.push_str(&template[cursor..pos]);
+                out.push_str(replacement);
+                cursor = pos + token.len();
+            }
+            None => {
+                cursor = pos + "{{".len();
             }
         }
-        let Some((pos, token, replacement)) = earliest else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..pos]);
-        out.push_str(replacement);
-        rest = &rest[pos + token.len()..];
     }
+    out.push_str(&template[cursor..]);
     out
 }
 
@@ -159,7 +161,7 @@ impl fmt::Debug for ComfyUiGenerationProvider {
 impl ComfyUiGenerationProvider {
     pub fn new(base_url: &str, template: String) -> Result<Self, String> {
         Ok(ComfyUiGenerationProvider {
-            base_url: base_url.trim().trim_end_matches('/').to_string(),
+            base_url: net::normalize_base_url(base_url),
             template,
             http: net::build_client(Duration::from_secs(10), Duration::from_secs(120))?,
             poll_interval: Duration::from_millis(500),
@@ -193,12 +195,18 @@ impl ComfyUiGenerationProvider {
         }
     }
 
-    async fn interrupt_quietly(&self) {
-        let url = net::join_url(&self.base_url, "/interrupt");
+    /// Removes Molly's own prompt from the ComfyUI queue
+    /// (`POST /queue/delete` with that prompt id). Prompt-targeted
+    /// only: a global `/interrupt` is never sent, since it would
+    /// stop whatever prompt happens to be running — possibly
+    /// someone else's. When the prompt is already running the
+    /// server may not remove it; polling still stops locally.
+    async fn delete_prompt_quietly(&self, prompt_id: &str) {
+        let url = net::join_url(&self.base_url, "/queue/delete");
         let _ = self
             .http
             .post(&url)
-            .json(&serde_json::json!({}))
+            .json(&serde_json::json!({"delete": [prompt_id]}))
             .send()
             .await;
     }
@@ -270,13 +278,22 @@ impl ComfyUiGenerationProvider {
         prompt_id: &str,
         cancelled: &AtomicBool,
         progress: &ProgressCallback,
+        lease_check: &Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<(String, String, String), GenerationError> {
         let url = net::join_url(&self.base_url, &format!("/history/{prompt_id}"));
         let mut failures: u32 = 0;
         loop {
             if cancelled.load(Ordering::SeqCst) {
-                self.interrupt_quietly().await;
+                self.delete_prompt_quietly(prompt_id).await;
                 return Err(GenerationError::Cancelled);
+            }
+            if !lease_check() {
+                self.delete_prompt_quietly(prompt_id).await;
+                return Err(GenerationError::Message(
+                    "Molly stopped waiting for that service because this device no \
+                     longer owns the job. Nothing was saved over your earlier work."
+                        .to_string(),
+                ));
             }
             match self.http.get(&url).send().await {
                 Ok(response) if response.status().is_success() => {
@@ -381,10 +398,17 @@ impl GenerationProvider for ComfyUiGenerationProvider {
         cancelled: &AtomicBool,
         progress: &ProgressCallback,
         on_submission_unknown: &Arc<dyn Fn() + Send + Sync>,
-        _lease_check: &Arc<dyn Fn() -> bool + Send + Sync>,
+        lease_check: &Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Vec<u8>, GenerationError> {
         if cancelled.load(Ordering::SeqCst) {
             return Err(GenerationError::Cancelled);
+        }
+        if !lease_check() {
+            return Err(GenerationError::Message(
+                "Molly stopped waiting for that service because this device no \
+                 longer owns the job. Nothing was saved over your earlier work."
+                    .to_string(),
+            ));
         }
         let prompt = request
             .prompt
@@ -414,11 +438,20 @@ impl GenerationProvider for ComfyUiGenerationProvider {
                 on_submission_unknown,
             )
             .await?;
-        let (filename, subfolder, file_type) =
-            self.poll_history(&prompt_id, cancelled, progress).await?;
+        let (filename, subfolder, file_type) = self
+            .poll_history(&prompt_id, cancelled, progress, lease_check)
+            .await?;
         if cancelled.load(Ordering::SeqCst) {
-            self.interrupt_quietly().await;
+            self.delete_prompt_quietly(&prompt_id).await;
             return Err(GenerationError::Cancelled);
+        }
+        if !lease_check() {
+            self.delete_prompt_quietly(&prompt_id).await;
+            return Err(GenerationError::Message(
+                "Molly stopped waiting for that service because this device no \
+                 longer owns the job. Nothing was saved over your earlier work."
+                    .to_string(),
+            ));
         }
         progress(GenerationProgress {
             stage: "Fetching your finished model…".to_string(),
@@ -532,7 +565,65 @@ mod tests {
             .expect("task")
             .expect_err("cancelled expected");
         assert!(matches!(error, GenerationError::Cancelled));
-        assert!(server.interrupt_count().await >= 1, "POST /interrupt sent");
+        // Cancellation targets only Molly's prompt (queue delete by
+        // prompt id); no global /interrupt is ever sent.
+        assert_eq!(
+            server.interrupt_count().await,
+            0,
+            "no global interrupt sent"
+        );
+        assert!(
+            server.queue_delete_count().await >= 1,
+            "prompt-targeted delete sent"
+        );
+        let delete_body = server.last_delete_body().await.expect("delete body");
+        assert_eq!(delete_body["delete"][0], "comfy-1");
+    }
+
+    #[tokio::test]
+    async fn lost_lease_stops_polling_without_submitting_or_global_interrupt() {
+        let server = MockComfyServer::start(ComfyMode::NeverFinishes).await;
+        let provider = ComfyUiGenerationProvider::new(&server.base_url(), test_template())
+            .expect("provider")
+            .with_poll_interval(Duration::from_millis(10));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let lease_ok = Arc::new(AtomicBool::new(true));
+        let lease_flag = lease_ok.clone();
+        let lease: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(move || lease_flag.load(std::sync::atomic::Ordering::SeqCst));
+        let request = GenerationRequest::text("a slow house", "job-comfy-lease");
+        let progress: ProgressCallback = Arc::new(|_| {});
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let handle = tokio::spawn(async move {
+            provider
+                .generate_glb(&request, &cancelled, &progress, &hook, &lease)
+                .await
+        });
+        for _ in 0..100 {
+            if server.last_prompt_body().await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        lease_ok.store(false, std::sync::atomic::Ordering::SeqCst);
+        let error = tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("lease loss stops polling")
+            .expect("task")
+            .expect_err("lease lost expected");
+        assert!(
+            error.to_string().contains("no longer owns the job"),
+            "error: {error}"
+        );
+        assert_eq!(
+            server.interrupt_count().await,
+            0,
+            "no global interrupt sent"
+        );
+        assert!(
+            server.queue_delete_count().await >= 1,
+            "own prompt delete sent"
+        );
     }
 
     #[test]

@@ -55,7 +55,9 @@ fn plain_kind_error(kind: &str) -> String {
 /// stricter secret-in-address rules are Molly-action-only (see
 /// [`checked_molly_address`]).
 fn checked_base_url(raw: &str) -> Result<String, String> {
-    let base_url = raw.trim().trim_end_matches('/').to_string();
+    // Trailing slashes come off the path part only; a slash inside
+    // a query value (`?path=a/`) is data and is preserved.
+    let base_url = crate::net::normalize_base_url(raw);
     if base_url.is_empty() {
         return Err("Add the service address for this connection.".to_string());
     }
@@ -83,22 +85,6 @@ fn checked_base_url(raw: &str) -> Result<String, String> {
     Ok(base_url)
 }
 
-/// Query-parameter names that look like they carry a secret. Only
-/// the Molly add-connection action rejects these; manual Settings
-/// saving keeps today's behaviour (query parameters allowed).
-const SECRET_QUERY_KEYS: &[&str] = &[
-    "token",
-    "key",
-    "apikey",
-    "api_key",
-    "secret",
-    "password",
-    "auth",
-    "signature",
-    "access_token",
-    "sig",
-];
-
 /// The stricter address rule for connections Molly adds herself:
 /// the shared checks plus no embedded credentials (userinfo) and
 /// no secret-looking query parameters — keys belong in the
@@ -119,8 +105,10 @@ fn checked_molly_address(raw: &str) -> Result<String, String> {
     }
     if let Some((_, query)) = base_url.split_once('?') {
         for pair in query.split('&') {
-            let key = pair.split('=').next().unwrap_or("").trim().to_lowercase();
-            if SECRET_QUERY_KEYS.contains(&key.as_str()) {
+            let raw_key = pair.split('=').next().unwrap_or("");
+            // Compare decoded/normalized names so encoded
+            // spellings (`api%5Fkey`) cannot slip past.
+            if crate::net::query_key_is_credential(raw_key) {
                 return Err(
                     "That address has a secret-looking part in it. Enter keys in \
                      Settings → Models instead — never put a key or token in the address."
@@ -218,7 +206,14 @@ pub fn save_profile(
         .map(str::trim)
         .filter(|key| !key.is_empty());
     let profile_id = profile.id.clone();
-    let previous_key = saved_key_before(&profile_id, secrets);
+    // Snapshot only when a replacement key is about to be written,
+    // and propagate read errors: treating a failed read as "no
+    // previous key" could delete the real key on rollback.
+    let previous_key = if new_key.is_some() {
+        saved_key_before(&profile_id, secrets)?
+    } else {
+        None
+    };
     if let Some(key) = new_key {
         secrets
             .set_secret(&secret_name(&profile_id), key)
@@ -237,12 +232,19 @@ pub fn save_profile(
 }
 
 /// The key saved for a profile right now (compensation snapshot).
-fn saved_key_before(profile_id: &str, secrets: &dyn SecretStore) -> Option<String> {
-    secrets
-        .get_secret(&secret_name(profile_id))
-        .ok()
-        .flatten()
-        .filter(|key| !key.trim().is_empty())
+/// A genuine absence (`NotFound` / empty) is `Ok(None)`; any other
+/// credential-store read error propagates so callers do not act
+/// on a guessed snapshot.
+fn saved_key_before(profile_id: &str, secrets: &dyn SecretStore) -> Result<Option<String>, String> {
+    match secrets.get_secret(&secret_name(profile_id)) {
+        Ok(Some(key)) if !key.trim().is_empty() => Ok(Some(key)),
+        Ok(_) => Ok(None),
+        Err(SecretError::NotFound(_)) => Ok(None),
+        Err(error) => Err(format!(
+            "Molly couldn't read the saved key for that connection just now ({error}). \
+             Nothing was changed — try again."
+        )),
+    }
 }
 
 /// Best-effort key restore after a failed profile write: put the
@@ -259,29 +261,38 @@ fn restore_key(profile_id: &str, previous: Option<&str>, secrets: &dyn SecretSto
     }
 }
 
-/// Deletes a profile, its catalog, and its saved key. The key is
-/// removed first: if credential cleanup fails (other than the key
-/// already being gone), the profile stays put and deletion can be
-/// retried — success is never reported with the key left behind.
+/// Deletes a profile, its catalog, and its saved key. The key
+/// snapshot is taken first (read errors abort before anything is
+/// touched); the profile row is removed next, and only then is
+/// the credential deleted — so a database failure leaves the
+/// saved connection's key intact (restored defensively if the
+/// row removal fails after any partial step). Success is never
+/// reported while credential cleanup remains incomplete: if the
+/// credential delete fails after the row went, the error says so
+/// and a retry of the whole deletion finishes the cleanup.
 pub fn delete_profile(
     store: &Store,
     secrets: &dyn SecretStore,
     profile_id: &str,
 ) -> Result<(), String> {
+    let key_snapshot = saved_key_before(profile_id, secrets)?;
+    if let Err(error) = store.delete_profile(profile_id) {
+        if let Some(key) = &key_snapshot {
+            let _ = secrets.set_secret(&secret_name(profile_id), key);
+        }
+        return Err(error.to_string());
+    }
     match secrets.delete_secret(&secret_name(profile_id)) {
         Ok(()) => {}
         Err(SecretError::NotFound(_)) => {}
         Err(error) => {
             return Err(format!(
-                "That connection wasn't removed because its saved key \
-                 couldn't be removed from this computer's credential \
-                 store just now ({error}). Try again."
+                "That connection was removed, but its saved key couldn't be \
+                 removed from this computer's credential store just now \
+                 ({error}). Try removing the connection again to finish cleanup."
             ));
         }
     }
-    store
-        .delete_profile(profile_id)
-        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -382,6 +393,31 @@ fn with_role(options_json: &str, role: &str) -> String {
     value.to_string()
 }
 
+/// Options for a split's 3D copy: role "model" plus a stable
+/// `splitFrom` marker naming the source profile id. The marker
+/// is the copy's migration identity — a retry after an
+/// interruption finds and resumes the same copy instead of
+/// creating another one.
+fn split_copy_options(options_json: &str, source_id: &str) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(options_json).unwrap_or(serde_json::Value::Null);
+    if !value.is_object() {
+        value = serde_json::json!({});
+    }
+    value["role"] = serde_json::Value::String("model".to_string());
+    value["splitFrom"] = serde_json::Value::String(source_id.to_string());
+    value.to_string()
+}
+
+fn split_source_id(profile: &ConnectionProfile) -> Option<String> {
+    let options: serde_json::Value =
+        serde_json::from_str(&profile.options_json).unwrap_or(serde_json::Value::Null);
+    options
+        .get("splitFrom")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
 /// Migrates legacy shared generation profiles (one profile saved
 /// with role `"both"` for both the picture and 3D cards) into two
 /// independent profiles: the original keeps its id and becomes the
@@ -400,21 +436,41 @@ pub fn split_shared_generation_profiles(
         if profile.kind != KIND_GENERATION || profile_role(profile).as_deref() != Some("both") {
             continue;
         }
-        let key = profile_key(secrets, &profile.id);
+        // Fallible key read: only a genuine absence (NotFound)
+        // means "no key to copy". A read error aborts the whole
+        // split with the source still "both", so the next startup
+        // retries instead of silently losing the 3D copy's key.
+        let key = saved_key_before(&profile.id, secrets)?;
+        // Resume the same copy on retry: an earlier interrupted
+        // attempt's 3D copy carries the `splitFrom` marker naming
+        // this source. Creating a fresh copy each time would pile
+        // up duplicates whose incomplete catalogs could win 3D
+        // resolution.
+        let resume_id = profiles
+            .iter()
+            .find(|p| {
+                p.id != profile.id
+                    && profile_role(p).as_deref() == Some("model")
+                    && split_source_id(p).as_deref() == Some(profile.id.as_str())
+            })
+            .map(|p| p.id.clone());
         // Copy first: if anything here fails, the original "both"
         // profile is untouched and the next startup retries.
+        // Catalog replacement (below) is transactional and the
+        // original is narrowed only after it, so a resumed copy
+        // is completed before the source leaves "both".
         let copy = save_profile(
             store,
             secrets,
             &SaveProfileInput {
-                id: None,
+                id: resume_id,
                 label: profile.label.clone(),
                 kind: profile.kind.clone(),
                 base_url: profile.base_url.clone(),
                 model_id: profile.model_id.clone(),
-                clear_model: false,
+                clear_model: profile.model_id.is_none(),
                 adapter: Some(profile.adapter.clone()),
-                options_json: Some(with_role(&profile.options_json, "model")),
+                options_json: Some(split_copy_options(&profile.options_json, &profile.id)),
                 api_key: key,
             },
         )?;
@@ -564,34 +620,52 @@ pub fn redacted_connections(store: &Store, secrets: &dyn SecretStore) -> Vec<Red
 /// said plainly ("not connected yet"). Safe to hand to a prompt:
 /// built only from [`RedactedConnection`] data.
 pub fn connection_status_lines(connections: &[RedactedConnection]) -> Vec<String> {
-    let find = |slot: &str| {
-        connections.iter().find(|c| match slot {
+    // Role-aware selection mirroring `resolve_image_profile` /
+    // `resolve_model_profile`, as far as the redacted kinds carry
+    // it: a dedicated card profile (exact kind) wins over an older
+    // combined/no-role entry (the combined kind) for its slot, so
+    // a legacy entry saved first cannot override the dedicated 3D
+    // (or picture) profile the resolvers would actually use.
+    let pick = |slot: &str| -> Option<usize> {
+        let exact = |c: &RedactedConnection| match slot {
+            "chat" => c.kind == "chat",
+            "image" => c.kind == "reference pictures",
+            _ => c.kind == "3D models",
+        };
+        let contains = |c: &RedactedConnection| match slot {
             "chat" => c.kind == "chat",
             "image" => c.kind.contains("reference pictures"),
             _ => c.kind.contains("3D models"),
-        })
+        };
+        connections
+            .iter()
+            .position(exact)
+            .or_else(|| connections.iter().position(contains))
     };
     let mut lines = Vec::new();
-    match find("chat") {
-        Some(c) => lines.push(c.prompt_line()),
+    let mut picked: Vec<usize> = Vec::new();
+    match pick("chat") {
+        Some(index) => {
+            picked.push(index);
+            lines.push(connections[index].prompt_line());
+        }
         None => lines.push("Chat service: not connected yet.".to_string()),
     }
-    match find("image") {
-        Some(c) => lines.push(c.prompt_line()),
+    match pick("image") {
+        Some(index) => {
+            picked.push(index);
+            lines.push(connections[index].prompt_line());
+        }
         None => lines.push("Reference picture service: not connected yet.".to_string()),
     }
-    match find("model") {
-        Some(c) => {
-            if c.kind.contains("reference pictures") && lines.len() > 1 {
-                // A combined picture+3D service was already named
-                // on the picture line; name its 3D side too unless
-                // it is the very same entry already listed.
-                let already = lines.iter().any(|l| l.contains(&format!("'{}'", c.name)));
-                if !already {
-                    lines.push(c.prompt_line());
-                }
-            } else {
-                lines.push(c.prompt_line());
+    match pick("model") {
+        Some(index) => {
+            // Deduplicate by entry identity (slice index), never
+            // by display name: two distinct connections may share
+            // a label, and one combined entry already named on
+            // the picture line is not named twice.
+            if !picked.contains(&index) {
+                lines.push(connections[index].prompt_line());
             }
         }
         None => lines.push("3D service: not connected yet.".to_string()),
@@ -793,10 +867,20 @@ pub fn switch_generation_model_to(
             )
         });
     }
-    let mut updated = profile;
-    updated.model_id = Some(model_id.to_string());
-    updated.updated_at_ms = crate::clock::system_now_ms();
-    store.upsert_profile(updated).map_err(|e| e.to_string())
+    // Update-only, in one transaction against the current row:
+    // catalog membership is re-verified by the writer, only the
+    // model + timestamp change (a concurrent Settings save of
+    // the address is preserved), and a since-deleted profile is
+    // never recreated from this snapshot.
+    match store.update_profile_model(&profile.id, model_id, crate::clock::system_now_ms()) {
+        Ok(Some(updated)) => Ok(updated),
+        Ok(None) => Err(format!(
+            "'{model_id}' isn't listed by your {noun} \"{}\" anymore. Fetch its \
+             models in Settings → Models, then ask me again.",
+            profile.label
+        )),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// The profile that makes 3D models: the one saved on the 3D asset
@@ -1203,6 +1287,43 @@ mod tests {
     }
 
     #[test]
+    fn status_lines_prefer_dedicated_profiles_and_dedupe_by_identity() {
+        let legacy = RedactedConnection {
+            name: "Fast".to_string(),
+            kind: "reference pictures and 3D models".to_string(),
+            connected: true,
+            model: Some("legacy-model".to_string()),
+            key_saved: true,
+            address: None,
+        };
+        let dedicated = RedactedConnection {
+            name: "Fast".to_string(),
+            kind: "3D models".to_string(),
+            connected: true,
+            model: Some("shaper-3d".to_string()),
+            key_saved: true,
+            address: None,
+        };
+        // The older combined entry must not override the dedicated
+        // 3D profile (same display name, different identity):
+        // both are named, once each.
+        let lines = connection_status_lines(&[legacy.clone(), dedicated]);
+        let fast_lines: Vec<&String> = lines.iter().filter(|l| l.contains("'Fast'")).collect();
+        assert_eq!(fast_lines.len(), 2, "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("shaper-3d")),
+            "dedicated 3D profile must be the 3D line: {lines:?}"
+        );
+        // A lone combined entry is named once, not twice.
+        let lines = connection_status_lines(&[legacy]);
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("'Fast'")).count(),
+            1,
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn switch_generation_model_only_uses_listed_models_and_freezes_running_jobs() {
         let (store, secrets, root) = setup();
         let created = save_profile(
@@ -1491,7 +1612,8 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("molly-profiles-del-{}", uuid::Uuid::new_v4()));
         let store = Store::open(root.clone()).expect("store");
-        // Cleanup failure: error reported, profile survives, retryable.
+        // Cleanup failure after row removal: error reported (never
+        // success), key retained, whole deletion retryable.
         let failing = FailingDelete {
             inner: MemorySecretStore::default(),
             mode: 1,
@@ -1510,10 +1632,19 @@ mod tests {
         .expect("create");
         let error = delete_profile(&store, &failing, &created.id)
             .expect_err("cleanup failure must be reported");
-        assert!(error.contains("wasn't removed"), "error: {error}");
+        // Staged deletion: the row is removed first, so a failed
+        // credential cleanup after that reports "removed but key
+        // cleanup incomplete" (never success), the key is still
+        // there for a retry, and the profile row itself is gone.
+        assert!(error.contains("was removed"), "error: {error}");
         assert!(
-            store.get_profile(&created.id).expect("get").is_some(),
-            "profile remains after failed cleanup"
+            store.get_profile(&created.id).expect("get").is_none(),
+            "profile row is removed before credential cleanup"
+        );
+        assert_eq!(
+            profile_key(&failing, &created.id).as_deref(),
+            Some("keep"),
+            "the key remains for the retry to finish cleanup"
         );
         // Already-missing key counts as deleted: profile goes.
         let missing = FailingDelete {

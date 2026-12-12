@@ -21,7 +21,7 @@
 //! asset's blob lives independently in the blob store.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -204,9 +204,13 @@ fn strip_outer_fence(text: &str) -> &str {
 /// first parse.
 fn extract_single_review_object(text: &str) -> Result<serde_json::Value, String> {
     let unwrapped = strip_outer_fence(text);
-    let Some(start) = unwrapped.find('{') else {
-        return Err("no JSON object in the reply".to_string());
-    };
+    // The whole (unfenced) reply must be the object: content before
+    // the opening brace is rejected like trailing content is below,
+    // so prose cannot smuggle a verdict in front of the object.
+    if !unwrapped.starts_with('{') {
+        return Err("the review reply was not a single JSON object".to_string());
+    }
+    let start = 0usize;
     let mut depth = 0i32;
     let mut in_string = false;
     let mut escaped = false;
@@ -866,15 +870,44 @@ pub struct CreatorReviewer {
 /// Releases a scheduler ticket when the review future is dropped
 /// (the conversation loop abandons a review on cancel without
 /// waiting for it). Disarmed once the ticket finished normally.
+/// Settlement mirrors the paths in `review_candidate_cancellable`:
+/// a ticket that was still queued is cancelled (its reservation is
+/// released, no usage charged), while a dispatched ticket — one
+/// that was granted its turn and may already have incurred tokens —
+/// is finished with the tokens recorded so far, exactly once,
+/// through the same finish + usage-record settlement as the normal
+/// and inner-cancellation paths.
 struct TicketRelease {
     scheduler: Arc<LlmScheduler>,
     ticket: Option<Ticket>,
+    /// Tokens incurred so far, kept current by the review body at
+    /// every await point (the guard needs them if the future is
+    /// dropped mid-review).
+    tokens_used: Arc<AtomicI64>,
+    store: Store,
+    workspace_id: String,
+    job_id: String,
 }
 
 impl Drop for TicketRelease {
     fn drop(&mut self) {
         if let Some(ticket) = self.ticket.take() {
-            self.scheduler.cancel_ticket(&ticket);
+            if self.scheduler.is_running_ticket(ticket.seq) {
+                let tokens = self.tokens_used.load(Ordering::SeqCst);
+                self.scheduler.finish(&ticket, tokens);
+                if tokens > 0 {
+                    let _ = self.store.record_usage(
+                        Some(&self.workspace_id),
+                        Some(&self.job_id),
+                        None,
+                        "llm_tokens",
+                        tokens,
+                        "tokens",
+                    );
+                }
+            } else {
+                self.scheduler.cancel_ticket(&ticket);
+            }
         }
     }
 }
@@ -972,9 +1005,14 @@ impl Reviewer for CreatorReviewer {
         )?;
         // If this future is dropped on cancel, the guard releases
         // the ticket (queued or running) instead of leaking it.
+        let release_tokens = Arc::new(AtomicI64::new(0));
         let mut release = TicketRelease {
             scheduler: self.scheduler.clone(),
             ticket: Some(ticket.clone()),
+            tokens_used: release_tokens.clone(),
+            store: self.store.clone(),
+            workspace_id: workspace_id.to_string(),
+            job_id: job_id.to_string(),
         };
         if !self
             .scheduler
@@ -994,10 +1032,12 @@ impl Reviewer for CreatorReviewer {
         // The recorded total carries the initial request's prompt
         // tokens and image allowance from the start.
         let mut tokens_used = prompt_tokens(&messages) + REVIEW_IMAGE_TOKEN_ALLOWANCE * image_count;
+        release_tokens.store(tokens_used, Ordering::SeqCst);
         let first = collect_reply_cancellable(&self.provider, &messages, cancelled).await;
         let outcome: Result<ReviewOutcome, String> = match first {
             Ok(first_text) => {
                 tokens_used += estimate_tokens(&first_text);
+                release_tokens.store(tokens_used, Ordering::SeqCst);
                 match parse(&first_text) {
                     Ok(review) => Ok(review),
                     Err(_) => {
@@ -1006,6 +1046,11 @@ impl Reviewer for CreatorReviewer {
                         // its prompt tokens plus a fresh image
                         // allowance must fit what is left of the
                         // budget after everything already incurred.
+                        // Admission atomically replaces this ticket's
+                        // reservation with incurred + repair estimate,
+                        // so queued requests account for the repair
+                        // while it runs; finish() reconciles it with
+                        // actual use at the end.
                         let mut repair = messages.clone();
                         repair.push(ChatMessage::user(
                             "Your previous reply was not valid. Return only one JSON \
@@ -1013,22 +1058,22 @@ impl Reviewer for CreatorReviewer {
                         ));
                         let repair_estimate =
                             prompt_tokens(&repair) + REVIEW_IMAGE_TOKEN_ALLOWANCE * image_count;
-                        if !self.scheduler.can_admit(
-                            &scope,
-                            repair_estimate,
-                            tokens_used,
-                            Some(ticket.seq),
-                        ) {
+                        if !self
+                            .scheduler
+                            .replace_reservation(&ticket, tokens_used + repair_estimate)
+                        {
                             Err("the review could not be read: the token budget \
                                  does not cover a second look"
                                 .to_string())
                         } else {
                             tokens_used += repair_estimate;
+                            release_tokens.store(tokens_used, Ordering::SeqCst);
                             match collect_reply_cancellable(&self.provider, &repair, cancelled)
                                 .await
                             {
                                 Ok(second_text) => {
                                     tokens_used += estimate_tokens(&second_text);
+                                    release_tokens.store(tokens_used, Ordering::SeqCst);
                                     parse(&second_text)
                                         .map_err(|e| format!("the review could not be read: {e}"))
                                 }
@@ -1207,6 +1252,9 @@ mod tests {
         // Trailing prose and a second (contradictory) verdict are
         // both rejected instead of being silently ignored.
         assert!(parse_review(&format!("{exact} looks good"), &must_haves).is_err());
+        // Leading prose is rejected too: the whole reply must be
+        // the one object (bare or properly fenced, both above).
+        assert!(parse_review(&format!("Here is my verdict: {exact}"), &must_haves).is_err());
         let second = review_json(&[("curved lid", "unmet")], &["wrong lid"], 10);
         assert!(parse_review(&format!("{exact} {second}"), &must_haves).is_err());
         // One outer code fence is fine.
@@ -1696,6 +1744,95 @@ mod tests {
             !scheduler.is_running(),
             "the scheduler ticket is released on cancel"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_running_review_settles_its_ticket_once_and_a_queued_one_charges_nothing() {
+        let root = std::env::temp_dir().join(format!("molly-review-drop-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(root.clone()).expect("store");
+        let workspace = store.create_workspace("R").expect("workspace");
+        let brief = brief_with(&["curved lid"]);
+        let views: Vec<(ReviewView, Vec<u8>)> =
+            ReviewView::ALL.iter().map(|v| (*v, vec![9u8; 8])).collect();
+        let scheduler = Arc::new(LlmScheduler::with_default_budget());
+        let reviewer = CreatorReviewer {
+            provider: Arc::new(HangingChat),
+            scheduler: scheduler.clone(),
+            store: store.clone(),
+        };
+
+        // Running: dropping the review future settles the dispatched
+        // ticket through finish with the tokens incurred so far.
+        let spawn_review = |job_id: &str| {
+            let reviewer = CreatorReviewer {
+                provider: reviewer.provider.clone(),
+                scheduler: reviewer.scheduler.clone(),
+                store: reviewer.store.clone(),
+            };
+            let brief = brief.clone();
+            let views = views.clone();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let workspace_id = workspace.id.clone();
+            let job_id = job_id.to_string();
+            tokio::spawn(async move {
+                reviewer
+                    .review_candidate_cancellable(
+                        &workspace_id,
+                        &job_id,
+                        &brief,
+                        &views,
+                        None,
+                        &cancelled,
+                    )
+                    .await
+            })
+        };
+        let running = spawn_review("job-dropped-running");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(scheduler.is_running(), "review holds the model");
+        running.abort();
+        let _ = running.await;
+        assert!(!scheduler.is_running(), "dropped ticket is released");
+        assert!(
+            scheduler.job_tokens("job-dropped-running") > 0,
+            "a dispatched review records its incurred tokens on drop"
+        );
+
+        // Queued behind an occupant: dropping releases the
+        // reservation without charging any usage.
+        let occupant = scheduler
+            .enqueue(
+                RolePriority::MainChat,
+                "occupant",
+                TokenScope {
+                    conversation_id: Some(workspace.id.clone()),
+                    job_id: None,
+                },
+                1,
+            )
+            .expect("occupant");
+        assert_eq!(scheduler.next_runnable().expect("picked").seq, occupant.seq);
+        let queued = spawn_review("job-dropped-queued");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            scheduler.queued_count(),
+            1,
+            "review waits behind the occupant"
+        );
+        queued.abort();
+        let _ = queued.await;
+        assert_eq!(
+            scheduler.queued_count(),
+            0,
+            "dropped queued ticket leaves the queue"
+        );
+        assert_eq!(
+            scheduler.job_tokens("job-dropped-queued"),
+            0,
+            "a queued cancellation charges no usage"
+        );
+        scheduler.finish(&occupant, 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
