@@ -183,7 +183,7 @@ pub fn save_profile(
                     model_id.or(existing.model_id)
                 },
                 adapter,
-                options_json,
+                options_json: carry_split_marker(&existing.options_json, options_json),
                 created_at_ms: existing.created_at_ms,
                 updated_at_ms: now_ms,
             }
@@ -372,7 +372,12 @@ pub fn first_profile_of_kind(
 
 /// The generation profile to use: the requested one when given,
 /// otherwise the profile saved for making 3D models, otherwise the
-/// first saved generation profile.
+/// first saved generation profile. An explicitly requested profile
+/// passes the same role policy as the fallback: a picture-only
+/// connection is never silently reused for 3D models, no matter
+/// which IPC caller named it. Legacy roles still answer for both
+/// (`"model"` and `"both"` plus profiles saved before cards
+/// existed, which carry no role).
 pub fn resolve_generation_profile(
     store: &Store,
     requested_id: Option<&str>,
@@ -385,6 +390,14 @@ pub fn resolve_generation_profile(
                 .ok_or_else(|| "That connection no longer exists.".to_string())?;
             if profile.kind != KIND_GENERATION {
                 return Err("That connection isn't a generation service.".to_string());
+            }
+            if !profile_role(&profile)
+                .as_deref()
+                .is_none_or(|role| role == "model" || role == "both")
+            {
+                return Err("That connection makes pictures, not 3D models. \
+                     Connect a 3D service in Settings → Models."
+                    .to_string());
             }
             Ok(Some(profile))
         }
@@ -439,6 +452,45 @@ fn with_role(options_json: &str, role: &str) -> String {
     value.to_string()
 }
 
+/// Migration identity is system-owned, not an editable option: if
+/// the saved row carries a `splitFrom` marker and the incoming
+/// options omit it (a Settings save rebuilds `{role,
+/// connectionType, ...}` from the form), the marker is carried over
+/// instead of dropped — otherwise the next startup cannot resume
+/// this copy and creates a second 3D profile.
+fn carry_split_marker(existing_json: &str, incoming_json: String) -> String {
+    let existing: serde_json::Value =
+        serde_json::from_str(existing_json).unwrap_or(serde_json::Value::Null);
+    let Some(marker) = existing
+        .get("splitFrom")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    else {
+        return incoming_json;
+    };
+    let mut incoming: serde_json::Value =
+        serde_json::from_str(&incoming_json).unwrap_or(serde_json::json!({}));
+    if !incoming.is_object() {
+        incoming = serde_json::json!({});
+    }
+    if incoming.get("splitFrom").is_none() {
+        incoming["splitFrom"] = serde_json::Value::String(marker);
+    }
+    incoming.to_string()
+}
+
+/// Re-attaches the `splitFrom` marker to a successor row's own
+/// options, keeping every other field untouched.
+fn add_split_marker(options_json: &str, source_id: &str) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(options_json).unwrap_or(serde_json::json!({}));
+    if !value.is_object() {
+        value = serde_json::json!({});
+    }
+    value["splitFrom"] = serde_json::Value::String(source_id.to_string());
+    value.to_string()
+}
+
 /// Options for a split's 3D copy: role "model" plus a stable
 /// `splitFrom` marker naming the source profile id. The marker
 /// is the copy's migration identity — a retry after an
@@ -482,55 +534,122 @@ pub fn split_shared_generation_profiles(
         if profile.kind != KIND_GENERATION || profile_role(profile).as_deref() != Some("both") {
             continue;
         }
-        // Fallible key read: only a genuine absence (NotFound)
-        // means "no key to copy". A read error aborts the whole
-        // split with the source still "both", so the next startup
-        // retries instead of silently losing the 3D copy's key.
-        let key = saved_key_before(&profile.id, secrets)?;
-        // Resume the same copy on retry: an earlier interrupted
-        // attempt's 3D copy carries the `splitFrom` marker naming
-        // this source. Creating a fresh copy each time would pile
-        // up duplicates whose incomplete catalogs could win 3D
-        // resolution.
-        let resume_id = profiles
-            .iter()
-            .find(|p| {
-                p.id != profile.id
-                    && profile_role(p).as_deref() == Some("model")
-                    && split_source_id(p).as_deref() == Some(profile.id.as_str())
-            })
-            .map(|p| p.id.clone());
+        // Fallible key read, only when a fresh copy needs the
+        // source's key: only a genuine absence (NotFound) means "no
+        // key to copy". A read error aborts the whole split with the
+        // source still "both", so the next startup retries instead
+        // of silently losing the 3D copy's key. Adopted rows keep
+        // their own saved key untouched.
+        // Resolve this source's 3D successor row without
+        // duplicating it: an interrupted copy (the `splitFrom`
+        // marker), else a single same-label model-role successor
+        // (its marker predates preservation, e.g. dropped by an
+        // earlier Settings save), else a fresh copy. Several
+        // same-label successors is ambiguous: make nothing and
+        // leave the shared source for the operator to resolve in
+        // Settings, rather than piling up a third row and then
+        // narrowing the source onto an unverified handoff.
+        let successor_id: Option<String> = match profiles.iter().find(|p| {
+            p.id != profile.id
+                && profile_role(p).as_deref() == Some("model")
+                && split_source_id(p).as_deref() == Some(profile.id.as_str())
+        }) {
+            Some(found) => Some(found.id.clone()),
+            None => {
+                let mut same_label = profiles.iter().filter(|p| {
+                    p.id != profile.id
+                        && p.kind == KIND_GENERATION
+                        && profile_role(p).as_deref() == Some("model")
+                        && p.label == profile.label
+                });
+                match (same_label.next(), same_label.next()) {
+                    (Some(one), None) => Some(one.id.clone()),
+                    (Some(_), Some(_)) => continue,
+                    (None, _) => None,
+                }
+            }
+        };
         // Copy first: if anything here fails, the original "both"
         // profile is untouched and the next startup retries.
         // Catalog replacement (below) is transactional and the
         // original is narrowed only after it, so a resumed copy
         // is completed before the source leaves "both".
-        let copy = save_profile(
-            store,
-            secrets,
-            &SaveProfileInput {
-                id: resume_id,
-                label: profile.label.clone(),
-                kind: profile.kind.clone(),
-                base_url: profile.base_url.clone(),
-                model_id: profile.model_id.clone(),
-                clear_model: profile.model_id.is_none(),
-                adapter: Some(profile.adapter.clone()),
-                options_json: Some(split_copy_options(&profile.options_json, &profile.id)),
-                api_key: key,
-            },
-        )?;
-        let catalog = store.list_catalog(&profile.id).map_err(|e| e.to_string())?;
-        let copied: Vec<crate::store::CatalogModel> = catalog
-            .into_iter()
-            .map(|m| crate::store::CatalogModel {
-                profile_id: copy.id.clone(),
-                ..m
-            })
-            .collect();
-        store
-            .replace_catalog(&copy.id, copied)
-            .map_err(|e| e.to_string())?;
+        let _copy = match successor_id {
+            Some(id) => {
+                // Adopt the existing row: re-attach the marker while
+                // keeping every operator edit (label, address,
+                // model, key). Nothing is overwritten from the
+                // source, so an edit made while the source was
+                // still shared survives in its row.
+                let current = store
+                    .get_profile(&id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "That connection no longer exists. Add it again.".to_string())?;
+                let adopted = save_profile(
+                    store,
+                    secrets,
+                    &SaveProfileInput {
+                        id: Some(current.id.clone()),
+                        label: current.label.clone(),
+                        kind: current.kind.clone(),
+                        base_url: current.base_url.clone(),
+                        model_id: current.model_id.clone(),
+                        clear_model: current.model_id.is_none(),
+                        adapter: Some(current.adapter.clone()),
+                        options_json: Some(add_split_marker(&current.options_json, &profile.id)),
+                        api_key: None,
+                    },
+                )?;
+                // The source catalog is only copied onto an
+                // identical endpoint: provider rows from the old
+                // endpoint must never authorize an edited address.
+                // (Manual rows always survive either way.)
+                if adopted.base_url == profile.base_url && adopted.adapter == profile.adapter {
+                    let catalog = store.list_catalog(&profile.id).map_err(|e| e.to_string())?;
+                    let copied: Vec<crate::store::CatalogModel> = catalog
+                        .into_iter()
+                        .map(|m| crate::store::CatalogModel {
+                            profile_id: adopted.id.clone(),
+                            ..m
+                        })
+                        .collect();
+                    store
+                        .replace_catalog(&adopted.id, copied)
+                        .map_err(|e| e.to_string())?;
+                }
+                adopted
+            }
+            None => {
+                let key = saved_key_before(&profile.id, secrets)?;
+                let fresh = save_profile(
+                    store,
+                    secrets,
+                    &SaveProfileInput {
+                        id: None,
+                        label: profile.label.clone(),
+                        kind: profile.kind.clone(),
+                        base_url: profile.base_url.clone(),
+                        model_id: profile.model_id.clone(),
+                        clear_model: profile.model_id.is_none(),
+                        adapter: Some(profile.adapter.clone()),
+                        options_json: Some(split_copy_options(&profile.options_json, &profile.id)),
+                        api_key: key,
+                    },
+                )?;
+                let catalog = store.list_catalog(&profile.id).map_err(|e| e.to_string())?;
+                let copied: Vec<crate::store::CatalogModel> = catalog
+                    .into_iter()
+                    .map(|m| crate::store::CatalogModel {
+                        profile_id: fresh.id.clone(),
+                        ..m
+                    })
+                    .collect();
+                store
+                    .replace_catalog(&fresh.id, copied)
+                    .map_err(|e| e.to_string())?;
+                fresh
+            }
+        };
         // Then narrow the original to the picture card only.
         save_profile(
             store,
@@ -1462,6 +1581,228 @@ mod tests {
         );
         // The chat card is never a generation-switch target.
         assert!(switch_generation_model_to(&store, "chat", "flux-pro").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_generation_selection_refuses_picture_only_connections() {
+        let (store, _secrets, root) = setup();
+        let save = |label: &str, role: Option<&str>| {
+            save_profile(
+                &store,
+                &_secrets,
+                &SaveProfileInput {
+                    label: label.to_string(),
+                    kind: KIND_GENERATION.to_string(),
+                    base_url: "http://localhost:8000".to_string(),
+                    adapter: Some(ADAPTER_PROTOCOL.to_string()),
+                    options_json: Some(match role {
+                        Some(role) => {
+                            format!("{{\"role\":\"{role}\",\"connectionType\":\"protocol\"}}")
+                        }
+                        None => "{}".to_string(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .expect("save")
+        };
+        let image = save("Pictures", Some("image"));
+        let model = save("Models", Some("model"));
+        let both = save("Shared", Some("both"));
+        let legacy = save("Legacy", None);
+        // Explicit selection enforces the fallback role policy:
+        // picture-only connections are refused, legacy roles pass.
+        let error = resolve_generation_profile(&store, Some(&image.id)).expect_err("image refused");
+        assert!(error.contains("pictures"), "{error}");
+        for allowed in [&model, &both, &legacy] {
+            let resolved = resolve_generation_profile(&store, Some(&allowed.id))
+                .expect("allowed")
+                .expect("found");
+            assert_eq!(resolved.id, allowed.id);
+        }
+        // Unknown ids and non-generation kinds stay refused.
+        assert!(resolve_generation_profile(&store, Some("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_save_keeps_the_split_marker() {
+        let (store, secrets, root) = setup();
+        let shared = save_profile(
+            &store,
+            &secrets,
+            &SaveProfileInput {
+                label: "SharedGen".to_string(),
+                kind: KIND_GENERATION.to_string(),
+                base_url: "http://localhost:8000".to_string(),
+                adapter: Some(ADAPTER_PROTOCOL.to_string()),
+                options_json: Some(
+                    "{\"role\":\"both\",\"connectionType\":\"protocol\"}".to_string(),
+                ),
+                ..Default::default()
+            },
+        )
+        .expect("shared");
+        assert_eq!(
+            split_shared_generation_profiles(&store, &secrets).expect("split"),
+            1
+        );
+        let model_id = resolve_model_profile(&store)
+            .expect("resolve")
+            .expect("found")
+            .id;
+        // A Settings-style save rebuilds the options from the form
+        // (no marker field): the system-owned marker must survive.
+        let edited = save_profile(
+            &store,
+            &secrets,
+            &SaveProfileInput {
+                id: Some(model_id.clone()),
+                label: "Shaper".to_string(),
+                kind: KIND_GENERATION.to_string(),
+                base_url: "http://localhost:8000".to_string(),
+                adapter: Some(ADAPTER_PROTOCOL.to_string()),
+                options_json: Some(
+                    "{\"role\":\"model\",\"connectionType\":\"protocol\"}".to_string(),
+                ),
+                api_key: None,
+                ..Default::default()
+            },
+        )
+        .expect("settings save");
+        assert_eq!(edited.label, "Shaper");
+        let reread = store.get_profile(&model_id).expect("get").expect("row");
+        assert_eq!(
+            split_source_id(&reread).as_deref(),
+            Some(shared.id.as_str()),
+            "marker dropped: {}",
+            reread.options_json
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn split_reconciles_a_markerless_successor_instead_of_duplicating() {
+        let (store, secrets, root) = setup();
+        let shared = save_profile(
+            &store,
+            &secrets,
+            &SaveProfileInput {
+                label: "SharedGen".to_string(),
+                kind: KIND_GENERATION.to_string(),
+                base_url: "http://localhost:8000".to_string(),
+                model_id: Some("gen-model".to_string()),
+                adapter: Some(ADAPTER_PROTOCOL.to_string()),
+                options_json: Some(
+                    "{\"role\":\"both\",\"connectionType\":\"protocol\"}".to_string(),
+                ),
+                ..Default::default()
+            },
+        )
+        .expect("shared");
+        // A successor that lost its marker before preservation
+        // existed (e.g. an earlier Settings save), with an
+        // operator edit the split must not overwrite.
+        let successor = save_profile(
+            &store,
+            &secrets,
+            &SaveProfileInput {
+                label: "Shaper".to_string(),
+                kind: KIND_GENERATION.to_string(),
+                base_url: "http://localhost:8000".to_string(),
+                adapter: Some(ADAPTER_PROTOCOL.to_string()),
+                options_json: Some(
+                    "{\"role\":\"model\",\"connectionType\":\"protocol\"}".to_string(),
+                ),
+                ..Default::default()
+            },
+        )
+        .expect("successor");
+        // Same label as the source, so the split adopts it.
+        let relabelled_source = save_profile(
+            &store,
+            &secrets,
+            &SaveProfileInput {
+                id: Some(shared.id.clone()),
+                label: "Shaper".to_string(),
+                kind: KIND_GENERATION.to_string(),
+                base_url: "http://localhost:8000".to_string(),
+                model_id: Some("gen-model".to_string()),
+                adapter: Some(ADAPTER_PROTOCOL.to_string()),
+                options_json: Some(
+                    "{\"role\":\"both\",\"connectionType\":\"protocol\"}".to_string(),
+                ),
+                ..Default::default()
+            },
+        )
+        .expect("relabel");
+        assert_eq!(relabelled_source.label, "Shaper");
+        assert_eq!(
+            split_shared_generation_profiles(&store, &secrets).expect("split"),
+            1
+        );
+        let profiles = store.list_profiles().expect("list");
+        assert_eq!(
+            profiles.len(),
+            2,
+            "no second copy may be created: {profiles:?}"
+        );
+        // The operator's row is the successor, marker re-attached,
+        // source narrowed to pictures.
+        let adopted = store.get_profile(&successor.id).expect("get").expect("row");
+        assert_eq!(
+            split_source_id(&adopted).as_deref(),
+            Some(shared.id.as_str())
+        );
+        assert_eq!(profile_role(&adopted).as_deref(), Some("model"));
+        let narrowed = store.get_profile(&shared.id).expect("get").expect("row");
+        assert_eq!(profile_role(&narrowed).as_deref(), Some("image"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn split_leaves_ambiguous_successors_for_the_operator() {
+        let (store, secrets, root) = setup();
+        let shared = save_profile(
+            &store,
+            &secrets,
+            &SaveProfileInput {
+                label: "SharedGen".to_string(),
+                kind: KIND_GENERATION.to_string(),
+                base_url: "http://localhost:8000".to_string(),
+                adapter: Some(ADAPTER_PROTOCOL.to_string()),
+                options_json: Some(
+                    "{\"role\":\"both\",\"connectionType\":\"protocol\"}".to_string(),
+                ),
+                ..Default::default()
+            },
+        )
+        .expect("shared");
+        for label in ["SharedGen", "SharedGen"] {
+            save_profile(
+                &store,
+                &secrets,
+                &SaveProfileInput {
+                    label: label.to_string(),
+                    kind: KIND_GENERATION.to_string(),
+                    base_url: "http://localhost:8001".to_string(),
+                    adapter: Some(ADAPTER_PROTOCOL.to_string()),
+                    options_json: Some(
+                        "{\"role\":\"model\",\"connectionType\":\"protocol\"}".to_string(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .expect("successor");
+        }
+        assert_eq!(
+            split_shared_generation_profiles(&store, &secrets).expect("split"),
+            0
+        );
+        assert_eq!(store.list_profiles().expect("list").len(), 3);
+        let untouched = store.get_profile(&shared.id).expect("get").expect("row");
+        assert_eq!(profile_role(&untouched).as_deref(), Some("both"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
