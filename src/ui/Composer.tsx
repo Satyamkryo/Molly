@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
-import { ArrowUpIcon, ChevronUpIcon, MonitorIcon, PlusIcon, StopIcon } from "./icons";
+import { useEffect, useRef, type DragEvent, type ReactNode } from "react";
+import { ArrowUpIcon, MonitorIcon, PlusIcon, StopIcon } from "./icons";
 
 /** What pressing Enter in the composer should do. */
 export function sendKeyAction(key: string, shiftKey: boolean): "send" | "newline" | null {
@@ -10,27 +10,6 @@ export function sendKeyAction(key: string, shiftKey: boolean): "send" | "newline
 /** Send is available only with text and while no reply is streaming. */
 export function canSendNow(draft: string, streaming: boolean): boolean {
   return draft.trim().length > 0 && !streaming;
-}
-
-export interface ModelMenuModel {
-  modelId: string;
-  note: string;
-}
-
-export interface ModelMenuGroup {
-  profileId: string;
-  heading: string;
-  models: ModelMenuModel[];
-}
-
-export interface ModelMenu {
-  currentModelId: string | null;
-  groups: ModelMenuGroup[];
-  onPick: (profileId: string, modelId: string) => void;
-  onOpenSettings: () => void;
-  /** Called when the menu is opened, so the caller can load the
-   * real catalogs before listing them. */
-  onRequestOpen?: () => void;
 }
 
 interface Props {
@@ -46,8 +25,6 @@ interface Props {
   /** A dropped file (browser delivery) or a dropped path (desktop). */
   onDropFile: (file: File) => void;
   onDropPath: (path: string) => void;
-  /** Main-screen two-tier composer: dropdown model menu. */
-  modelMenu?: ModelMenu | null;
   /** Context row shown above the card on the main screen. */
   topRow?: ReactNode;
   /** Increment to move focus into the field (new chat, chip pick). */
@@ -62,11 +39,12 @@ function droppedPath(file: File): string | null {
 
 /**
  * The floating composer used on every chat field: + attach on the
- * left, the message field, and (on the main screen) the model
- * dropdown plus the round send button on the right. While Molly
- * replies, Send becomes Stop reply. Enter sends; Shift+Enter
- * starts a new line. The draft lives in the caller and is never
- * touched by background job events.
+ * left, the message field, and the round send button on the
+ * right. There is deliberately no model picker here — the chat
+ * model is chosen in Settings → Models. While Molly replies,
+ * Send becomes Stop reply. Enter sends; Shift+Enter starts a new
+ * line. The draft lives in the caller and is never touched by
+ * background job events.
  */
 export default function Composer(props: Props) {
   const {
@@ -80,12 +58,10 @@ export default function Composer(props: Props) {
     onAttach,
     onDropFile,
     onDropPath,
-    modelMenu = null,
     topRow = null,
     focusNonce = 0,
     autoFocus = false,
   } = props;
-  const [menuOpen, setMenuOpen] = useState(false);
   const areaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Grow with the text (one to about six lines), then scroll.
@@ -109,74 +85,10 @@ export default function Composer(props: Props) {
     else onDropFile(file);
   };
 
-  const toggleMenu = () => {
-    const next = !menuOpen;
-    setMenuOpen(next);
-    if (next) modelMenu?.onRequestOpen?.();
-  };
-
-  const pickModel = (profileId: string, modelId: string) => {
-    setMenuOpen(false);
-    modelMenu?.onPick(profileId, modelId);
-  };
-
   return (
     <div className="composer-shell" onDragOver={(e) => e.preventDefault()} onDrop={handleDrop}>
       {topRow ? <div className="composer-toprow">{topRow}</div> : null}
       <div className={topRow ? "composer-card composer-card-main" : "composer-card"}>
-        {menuOpen && modelMenu ? (
-          <div className="model-menu" role="listbox" aria-label="Choose a model">
-            {modelMenu.groups.length === 0 ||
-            modelMenu.groups.every((g) => g.models.length === 0) ? (
-              <>
-                <div className="model-menu-heading">No model connected yet</div>
-                <div className="model-menu-note">
-                  Connect a vision-capable language model in Settings to see models here.
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-primary model-menu-settings"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    modelMenu.onOpenSettings();
-                  }}
-                >
-                  Open Settings → Models
-                </button>
-              </>
-            ) : (
-              <>
-                {modelMenu.groups
-                  .filter((g) => g.models.length > 0)
-                  .map((group) => (
-                    <div key={group.profileId} className="model-menu-group">
-                      <div className="model-menu-heading">{group.heading}</div>
-                      {group.models.map((model) => {
-                        const selected = model.modelId === modelMenu.currentModelId;
-                        return (
-                          <button
-                            key={`${group.profileId}:${model.modelId}`}
-                            type="button"
-                            role="option"
-                            aria-selected={selected}
-                            className={selected ? "model-menu-item selected" : "model-menu-item"}
-                            onClick={() => pickModel(group.profileId, model.modelId)}
-                          >
-                            <span className="model-menu-name">{model.modelId}</span>
-                            <span className="model-menu-note-inline">{model.note}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ))}
-                <div className="model-menu-foot">
-                  Only models that accept image input are listed. Add an API key in Settings to
-                  see more services.
-                </div>
-              </>
-            )}
-          </div>
-        ) : null}
         <label className="sr-only" htmlFor="composer-field">
           {ariaLabel}
         </label>
@@ -207,19 +119,6 @@ export default function Composer(props: Props) {
         />
         <div className="composer-actions">
           <div className="composer-spacer" />
-          {modelMenu ? (
-            <button
-              type="button"
-              className="model-btn"
-              aria-haspopup="listbox"
-              aria-expanded={menuOpen}
-              aria-label="Choose a model"
-              onClick={toggleMenu}
-            >
-              <span className="model-btn-name">{modelMenu.currentModelId ?? "Choose a model"}</span>
-              <ChevronUpIcon size={14} />
-            </button>
-          ) : null}
           {streaming && onStop ? (
             <button
               type="button"

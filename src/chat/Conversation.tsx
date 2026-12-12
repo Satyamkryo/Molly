@@ -148,7 +148,7 @@ export default function Conversation(props: Props) {
           <ConnectionBanner
             key={item.id}
             tone="warning"
-            title="Molly needs a connection"
+            title={item.title ?? "Molly needs a connection"}
             message={item.text}
             actionLabel="Open Settings → Models"
             onAction={onOpenSettings}

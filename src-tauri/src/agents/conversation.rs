@@ -918,6 +918,18 @@ impl ConversationCore {
                             if app_action_consented(action, user_text) {
                                 match self.resolve_app_action(action) {
                                     AppActionResolution::Action(resolved) => {
+                                        // A newly added connection still
+                                        // needs its key entered in
+                                        // Settings: say so in chat too
+                                        // (with the Open Settings button),
+                                        // not only on the Settings card.
+                                        if let ResolvedAppAction::AddConnection { label, .. } =
+                                            &resolved
+                                        {
+                                            result.app_action_notice = Some(format!(
+                                                "Added \"{label}\". Add your key here to finish."
+                                            ));
+                                        }
                                         result.app_action = Some(resolved);
                                     }
                                     AppActionResolution::Notice(message) => {
@@ -2839,6 +2851,11 @@ mod tests {
         };
         assert_eq!(label, "Drawings");
         assert_eq!(card, "image");
+        let notice = outcome.app_action_notice.expect("added notice");
+        assert!(
+            notice.contains("Drawings") && notice.contains("key"),
+            "{notice}"
+        );
         let created = harness
             .store
             .get_profile(profile_id)

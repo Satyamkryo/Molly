@@ -78,7 +78,7 @@ export type ChatItem =
       /** Plain final wording (what matched/mismatched), when done. */
       message: string | null;
     }
-  | { type: "notice"; id: string; text: string; settingsAction: boolean };
+  | { type: "notice"; id: string; text: string; settingsAction: boolean; title?: string };
 
 export interface ChatState {
   items: ChatItem[];
@@ -110,7 +110,7 @@ export type ChatAction =
   | { type: "token"; text: string }
   | { type: "reply_ended" }
   | { type: "brief_proposed"; brief: Brief }
-  | { type: "notice_added"; id: string; text: string; settingsAction?: boolean }
+  | { type: "notice_added"; id: string; text: string; settingsAction?: boolean; title?: string }
   | {
       type: "cards_loaded";
       cards: {
@@ -439,7 +439,13 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         ...state,
         items: [
           ...state.items,
-          { type: "notice", id: action.id, text: action.text, settingsAction: action.settingsAction ?? false },
+          {
+            type: "notice",
+            id: action.id,
+            text: action.text,
+            settingsAction: action.settingsAction ?? false,
+            title: action.title,
+          },
         ],
       };
     case "history_loaded": {

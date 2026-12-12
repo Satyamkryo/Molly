@@ -34,6 +34,12 @@ body {
   background: var(--surface-raised);
   border-radius: var(--radius-sm);
 }
+/* Keep only the bar: no arrow buttons at either end. */
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
 
 .sr-only {
   position: absolute;
@@ -156,6 +162,12 @@ button:disabled {
 }
 
 .main-panel-scroll {
+  /* Block, not the flex column from .main-panel: a flex scroll
+     container clips the bottom padding of its tall item, so the
+     last Settings card sat flush at full scroll. Block layout
+     lets that padding extend the scrollable area. (Only the
+     Settings screen uses this class.) */
+  display: block;
   overflow-y: auto;
 }
 
@@ -737,98 +749,6 @@ body.panel-resizing * {
   flex: none;
 }
 
-.model-btn {
-  min-height: 44px;
-  padding: 0 var(--space-3);
-  border-radius: 22px;
-  background: transparent;
-  color: var(--ink-muted);
-  border: none;
-  font-size: 13px;
-  display: flex;
-  align-items: center;
-  gap: var(--space-1);
-}
-.model-btn:hover {
-  background: var(--surface);
-  color: var(--ink);
-}
-.model-btn-name {
-  max-width: 220px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.model-menu {
-  position: absolute;
-  right: 64px;
-  bottom: 74px;
-  width: 320px;
-  max-width: calc(100vw - 48px);
-  background: var(--surface-raised);
-  border-radius: var(--radius-lg);
-  padding: var(--space-2);
-  box-shadow: var(--shadow-modal);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  z-index: 20;
-}
-
-.model-menu-heading {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink-muted);
-  padding: var(--space-2) var(--space-2) 2px;
-}
-
-.model-menu-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  min-height: 44px;
-  padding: 0 var(--space-3);
-  border-radius: var(--radius-md);
-  background: transparent;
-  border: none;
-  color: var(--ink);
-  text-align: left;
-  width: 100%;
-}
-.model-menu-item:hover {
-  background: var(--surface);
-}
-.model-menu-item.selected {
-  background: var(--accent-soft);
-}
-.model-menu-name {
-  font-size: 14px;
-  font-weight: 500;
-}
-.model-menu-note-inline {
-  font-size: 12px;
-  color: var(--ink-muted);
-}
-.model-menu-note {
-  font-size: 12px;
-  line-height: 17px;
-  color: var(--ink-muted);
-  padding: var(--space-2) var(--space-2) var(--space-1);
-}
-.model-menu-foot {
-  font-size: 12px;
-  line-height: 17px;
-  color: var(--ink-muted);
-  padding: var(--space-2) var(--space-2) var(--space-1);
-  margin-top: var(--space-1);
-  background: var(--surface);
-  border-radius: var(--radius-md);
-}
-.model-menu-settings {
-  margin: var(--space-2);
-}
-
 .conversation-composer {
   flex: none;
   padding: var(--space-3) 40px var(--space-5);
@@ -1156,20 +1076,37 @@ body.panel-resizing * {
 }
 
 .connection-banner {
-  flex: 1;
+  /* Sized to its content: in the transcript column this must not
+     grow with the leftover column height (flex: 1 made a giant
+     empty card). Inside a job row it grows horizontally instead. */
+  flex: none;
   min-width: 0;
   background: var(--surface);
   border-radius: var(--radius-lg);
-  padding: 14px var(--space-4);
+  padding: var(--space-4);
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: var(--space-4);
   box-shadow: var(--shadow-card);
 }
 .job-card .connection-banner {
+  flex: 1;
   background: transparent;
   padding: 0;
   box-shadow: none;
+}
+/* Plain notices (no button) wear the same card as the banners
+   above, so every similar card in the transcript matches. */
+.notice-message {
+  align-self: stretch;
+  max-width: none;
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+  box-shadow: var(--shadow-card);
+  color: var(--ink-muted);
+  font-size: 14px;
+  line-height: 21px;
 }
 .transcript-column > .connection-banner {
   align-self: stretch;
@@ -1260,7 +1197,10 @@ body.panel-resizing * {
 /* Settings */
 
 .settings-screen {
-  padding: var(--space-6) var(--space-7);
+  /* Bottom padding (not a margin on the last card, which flex
+     scroll clipping can drop): breathing room below the last
+     card when scrolled fully down. */
+  padding: var(--space-6) var(--space-7) var(--space-7);
   display: flex;
   flex-direction: column;
   gap: 20px;
@@ -1271,10 +1211,7 @@ body.panel-resizing * {
   width: min(calc(1000px + var(--space-7) * 2), 100%);
   margin-inline: auto;
 }
-/* Breathing room below the last card when scrolled to the end. */
-.settings-screen > :last-child {
-  margin-bottom: var(--space-6);
-}
+
 
 .settings-head {
   display: flex;

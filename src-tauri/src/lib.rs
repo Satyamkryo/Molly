@@ -449,9 +449,9 @@ const NO_CHAT_MODEL_MESSAGE: &str =
     "Connect a model in Settings → Models, and then I can chat with you here.";
 
 /// Picks the chat profile to use: the persisted active choice
-/// (`chat_profile_id`, set by the composer menu and by saving a
-/// chat profile with a model in Settings) wins; otherwise the
-/// first saved chat connection that names a model.
+/// (`chat_profile_id`, set by saving a chat profile with a model
+/// in Settings — the only place the chat model is chosen) wins;
+/// otherwise the first saved chat connection that names a model.
 fn pick_chat_profile<'a>(
     profiles: &'a [ConnectionProfile],
     preferred_id: Option<&str>,
@@ -881,49 +881,6 @@ fn set_theme(state: tauri::State<'_, AppState>, theme: String) -> Result<(), Str
         .map_err(|e| e.to_string())
 }
 
-/// Chooses the chat model from the composer menu: saves the model
-/// on its profile and remembers that profile as the one to chat
-/// with, so later replies use the choice.
-#[tauri::command]
-fn set_chat_model(
-    state: tauri::State<'_, AppState>,
-    profile_id: String,
-    model_id: String,
-) -> Result<ProfileDto, String> {
-    let model_id = model_id.trim().to_string();
-    if model_id.is_empty() {
-        return Err("Choose a model first.".to_string());
-    }
-    let existing = state
-        .store
-        .get_profile(&profile_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "That connection no longer exists.".to_string())?;
-    if existing.kind != models::profiles::KIND_CHAT {
-        return Err("That connection isn't a chat model.".to_string());
-    }
-    let saved = models::profiles::save_profile(
-        &state.store,
-        state.secrets.as_ref(),
-        &models::profiles::SaveProfileInput {
-            id: Some(existing.id.clone()),
-            label: existing.label.clone(),
-            kind: existing.kind.clone(),
-            base_url: existing.base_url.clone(),
-            model_id: Some(model_id),
-            clear_model: false,
-            adapter: Some(existing.adapter.clone()),
-            options_json: Some(existing.options_json.clone()),
-            api_key: None,
-        },
-    )?;
-    state
-        .store
-        .set_setting("chat_profile_id", &saved.id)
-        .map_err(|e| e.to_string())?;
-    Ok(profile_dto(&state, &saved))
-}
-
 /// Imports a picture the user picked (the composer's + button) as
 /// a ready reference-image card in this workspace: the bytes are
 /// stored as a new image version and the card points at it, so the
@@ -1290,8 +1247,7 @@ fn save_profile(
         },
     )?;
     // Saving a chat connection with a model chosen makes it the
-    // active one to chat with (the same choice the composer menu
-    // persists), so Settings and the resolver agree.
+    // active one to chat with, so Settings and the resolver agree.
     if saved.kind == models::profiles::KIND_CHAT
         && saved
             .model_id
@@ -2481,7 +2437,6 @@ pub fn run() {
             list_jobs,
             get_theme,
             set_theme,
-            set_chat_model,
             import_reference_image,
             list_assets,
             run_generate,

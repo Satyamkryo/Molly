@@ -24,7 +24,7 @@ import ResizeHandle, {
   SIDEBAR_WIDTH_MIN,
   type PanelWidths,
 } from "./ui/ResizeHandle";
-import Composer, { ComposerContextRow, type ModelMenuGroup } from "./ui/Composer";
+import Composer, { ComposerContextRow } from "./ui/Composer";
 import Gallery, {
   buildGalleryItems,
   type GalleryAssetItem,
@@ -151,8 +151,7 @@ export default function App() {
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [bundles, setBundles] = useState<AssetBundle[]>([]);
   const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
-  const [catalogs, setCatalogs] = useState<Record<string, { modelId: string; visionCapable: boolean }[]>>({});
-  const [selectedChat, setSelectedChat] = useState<{ profileId: string; modelId: string } | null>(null);
+  const [selectedChat] = useState<{ profileId: string; modelId: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [announce, setAnnounce] = useState("");
@@ -856,6 +855,8 @@ export default function App() {
             id: `app-action-${Date.now()}`,
             text: dto.appActionNotice,
             settingsAction: true,
+            title:
+              dto.appAction?.action === "add_connection" ? "Connection added" : undefined,
           });
         }
         if (dto.appAction) {
@@ -1137,72 +1138,6 @@ export default function App() {
     [refreshAssets, viewVersion],
   );
 
-  // --- Model menu (real catalog) ------------------------------------
-
-  const loadCatalogs = useCallback(async () => {
-    const chats = profiles.filter((p) => p.kind === "chat");
-    const entries = await Promise.all(
-      chats.map(async (p) => {
-        try {
-          const models = await invoke<{ modelId: string; visionCapable: boolean }[]>(
-            "list_model_catalog",
-            { profileId: p.id },
-          );
-          return [p.id, models] as const;
-        } catch {
-          return [p.id, [] as { modelId: string; visionCapable: boolean }[]] as const;
-        }
-      }),
-    );
-    setCatalogs(Object.fromEntries(entries));
-  }, [profiles]);
-
-  const pickChatModel = useCallback(
-    async (profileId: string, modelId: string) => {
-      try {
-        const saved = await invoke<ProfileSummary>("set_chat_model", {
-          profileId,
-          modelId,
-        });
-        setProfiles((prev) => prev.map((p) => (p.id === saved.id ? saved : p)));
-        // The command returns the DTO without options; keep the merge.
-        setSelectedChat({ profileId: saved.id, modelId });
-        setAnnounce(`Chatting with ${modelId} now.`);
-      } catch (error) {
-        setAnnounce(`That model couldn't be chosen: ${String(error)}`);
-      }
-    },
-    [],
-  );
-
-  const modelMenu = useMemo(() => {
-    const groups: ModelMenuGroup[] = chatProfiles.map((p) => {
-      const catalog = catalogs[p.id] ?? [];
-      const vision = catalog.filter((m) => m.visionCapable);
-      const models =
-        vision.length > 0
-          ? vision.map((m) => ({ modelId: m.modelId, note: "Image + text" }))
-          : p.modelId
-            ? [{ modelId: p.modelId, note: "Saved model" }]
-            : [];
-      return {
-        profileId: p.id,
-        heading: `${p.label}${p.hasKey ? " · API key set" : " · No API key"}`,
-        models,
-      };
-    });
-    return {
-      currentModelId: chatProfile?.modelId ?? null,
-      groups,
-      onPick: (profileId: string, modelId: string) => void pickChatModel(profileId, modelId),
-      onOpenSettings: () => {
-        setScreen("settings");
-        setSettingsTab("models");
-      },
-      onRequestOpen: () => void loadCatalogs(),
-    };
-  }, [chatProfiles, catalogs, chatProfile, pickChatModel, loadCatalogs]);
-
   // --- Attach / import a reference picture ---------------------------
 
   const onImportedCard = useCallback(
@@ -1433,7 +1368,6 @@ export default function App() {
       onAttach={() => void pickReferenceImage()}
       onDropFile={(file) => void importByFile(file)}
       onDropPath={(path) => void importByPath(path)}
-      modelMenu={modelMenu}
       topRow={<ComposerContextRow connected={chatProfile !== null} />}
       focusNonce={composerFocusNonce}
     />

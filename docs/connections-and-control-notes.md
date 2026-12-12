@@ -18,8 +18,8 @@ bonus: the no-info shape fills the picker with ids in no built-in list.
 The banner now keys only off `selectChatProfile`
 (`src/ui/chatModel.ts`, unit-tested): it shows only when no chat
 profile names a selected model. Generation-only connections never
-dismiss it, and the moment Settings saves a chat model (or the
-composer menu selects one) `loadProfiles`/local state updates make
+dismiss it, and the moment Settings saves a chat model
+`loadProfiles`/local state updates make
 it disappear with no restart, revealing the designed home screen
 (composer + “A worn treasure chest…” / “A little robot…” chips, as in
 `design/ui/screens/Main.dc.html`). The text no longer implies a 3D
@@ -105,8 +105,9 @@ choices).
   plain-words pointer is shown in chat (`CHAT_MODEL_SWITCH_MESSAGE`):
   change it in Settings → Models, on the Vision compatible
   language model card. The chat model is changed only by the user
-  there (the composer-menu `set_chat_model` command remains a
-  user-only path and is no longer reachable from Molly).
+  there: the composer has **no model picker** (removed entirely —
+  component, App wiring, styles, and the `set_chat_model` command
+  gone with it), so Settings is the only place it is chosen.
 - `switch_image_model` / `switch_3d_model` change the chosen
   model on the Image / 3D card, applied by the resolver
   (`profiles::switch_generation_model_to`) only among models
@@ -137,7 +138,9 @@ choices).
   there is no edit/delete path. After creating, the app opens
   that card in Settings with the new connection selected and the
   status “Add your key here to finish.” (App `settingsFocus` →
-  `ModelsSettings` `focusRequest`). The redacted view picks the
+  `ModelsSettings` `focusRequest`); the chat turn also carries an
+  “Added …” notice card with an Open Settings → Models button.
+  The redacted view picks the
   new connection up automatically (name/kind/status, no secret
   fields), so Molly can describe it next turn.
 - Resolver refusals that need words (unlisted model, duplicate,
