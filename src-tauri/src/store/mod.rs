@@ -26,11 +26,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::clock::system_now_ms;
+use crate::clock::{system_now_ms, Clock};
 use crate::inspector::AssetTraits;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -41,6 +41,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (3, include_str!("migrations/0003_profiles.sql")),
     (4, include_str!("migrations/0004_conversation.sql")),
+    (5, include_str!("migrations/0005_job_revision.sql")),
 ];
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -119,6 +120,14 @@ pub struct AssetVersion {
     pub created_at_ms: i64,
     /// Absolute blob path on disk, filled in when read from the store.
     pub path: String,
+    /// Whether this version is a delivered (default) one, computed
+    /// on read: a completed job persisted it as its result version
+    /// (`jobs.result_version_id`, written when the delivery event
+    /// completes), or it was stored directly with no job (import /
+    /// seed). Candidate versions of a still-running, failed or
+    /// cancelled run are not delivered, so the viewer never falls
+    /// back to a later rejected attempt over the delivered one.
+    pub delivered: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +229,11 @@ pub struct JobRow {
     pub params_json: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// Optimistic-concurrency revision: incremented by every
+    /// mutation; conditional transitions must match the revision
+    /// that was read (unlike `updated_at`, it cannot collide when
+    /// two writes land in the same millisecond).
+    pub revision: i64,
 }
 
 /// Default store root: `MOLLY_HOME` if set, else `%USERPROFILE%\.molly`.
@@ -290,25 +304,28 @@ enum Request {
         reply: SyncSender<Result<()>>,
     },
     /// Conditional job transition: applies only when status, lease
-    /// token, updated_at (and optionally lease expiry) still match
-    /// the snapshot the caller validated — lease validation and
-    /// mutation are one atomic compare-and-swap in the writer.
+    /// token and revision still match the snapshot the caller
+    /// validated — lease validation (against the writer's clock,
+    /// read inside the transaction) and mutation are one atomic
+    /// compare-and-swap in the writer.
     UpdateJobTransition {
         row: JobRow,
         expected_status: String,
         expected_token: Option<String>,
-        expected_updated_at: i64,
-        unexpired_at: Option<i64>,
+        expected_revision: i64,
+        require_unexpired: bool,
+        clock: Arc<dyn Clock>,
         reply: SyncSender<Result<bool>>,
     },
     /// Atomically (one transaction): verify the job's lease, insert
-    /// the new version, and mark the job succeeded with that result.
+    /// the new version, and mark the job succeeded with that result,
+    /// returning both the version and the completed job row.
     PublishVersion {
         new_version: NewVersion,
         job_id: String,
         lease_token: String,
-        now_ms: i64,
-        reply: SyncSender<Result<Option<AssetVersion>>>,
+        clock: Arc<dyn Clock>,
+        reply: SyncSender<Result<Option<(AssetVersion, JobRow)>>>,
     },
     InsertExport {
         id: String,
@@ -332,6 +349,16 @@ enum Request {
         profile: ConnectionProfile,
         now_ms: i64,
         reply: SyncSender<Result<ConnectionProfile>>,
+    },
+    /// Model-only profile update: verifies catalog membership and
+    /// updates just the chosen model + timestamp, in one
+    /// transaction. `Ok(None)` when the profile no longer exists
+    /// or the model is not (or no longer) listed for it.
+    UpdateProfileModel {
+        profile_id: String,
+        model_id: String,
+        now_ms: i64,
+        reply: SyncSender<Result<Option<ConnectionProfile>>>,
     },
     DeleteProfile {
         id: String,
@@ -588,7 +615,11 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, asset_id, workspace_id, version_number, parent_version_id, \
              blob_hash, kind, mime, tool_id, job_id, params_json, traits_json, \
-             byte_len, created_at FROM asset_versions \
+             byte_len, created_at, \
+             CASE WHEN job_id IS NULL \
+                  OR EXISTS (SELECT 1 FROM jobs WHERE jobs.result_version_id = asset_versions.id) \
+                  THEN 1 ELSE 0 END \
+             FROM asset_versions \
              WHERE asset_id = ?1 ORDER BY version_number",
         )?;
         let rows = stmt.query_map(params![asset_id], |row| self.row_to_version(row))?;
@@ -621,7 +652,11 @@ impl Store {
         match conn.query_row(
             "SELECT id, asset_id, workspace_id, version_number, parent_version_id, \
              blob_hash, kind, mime, tool_id, job_id, params_json, traits_json, \
-             byte_len, created_at FROM asset_versions WHERE id = ?1",
+             byte_len, created_at, \
+             CASE WHEN job_id IS NULL \
+                  OR EXISTS (SELECT 1 FROM jobs WHERE jobs.result_version_id = asset_versions.id) \
+                  THEN 1 ELSE 0 END \
+             FROM asset_versions WHERE id = ?1",
             params![id],
             |row| self.row_to_version(row),
         ) {
@@ -651,6 +686,7 @@ impl Store {
             created_at_ms: row.get(13)?,
             path: self.blob_path(&blob_hash).to_string_lossy().into_owned(),
             blob_hash,
+            delivered: row.get::<_, i64>(14)? != 0,
         })
     }
 
@@ -745,17 +781,21 @@ impl Store {
     }
 
     /// Atomic compare-and-swap job transition: the row is rewritten
-    /// only if its status, lease token and updated_at still equal
-    /// the expected snapshot and (when `unexpired_at` is given) its
-    /// lease has not expired by then. Returns whether it applied —
-    /// a stale snapshot can never overwrite a concurrent transition.
+    /// only if its status, lease token and revision still equal
+    /// the expected snapshot and (when `require_unexpired`) its
+    /// lease has not expired at the time the writer applies the
+    /// transition — the expiry time is read from `clock` inside
+    /// the writer transaction, not captured by the caller.
+    /// Returns whether it applied — a stale snapshot can never
+    /// overwrite a concurrent transition.
     pub fn update_job_transition(
         &self,
         row: &JobRow,
         expected_status: &str,
         expected_token: Option<&str>,
-        expected_updated_at: i64,
-        unexpired_at: Option<i64>,
+        expected_revision: i64,
+        require_unexpired: bool,
+        clock: Arc<dyn Clock>,
     ) -> Result<bool> {
         let row = row.clone();
         let expected_status = expected_status.to_string();
@@ -764,39 +804,43 @@ impl Store {
             row,
             expected_status,
             expected_token,
-            expected_updated_at,
-            unexpired_at,
+            expected_revision,
+            require_unexpired,
+            clock,
             reply,
         })
     }
 
     /// Atomically inserts `new_version` and marks the job succeeded
     /// with it, provided the lease token still matches the running
-    /// job and has not expired at `now_ms`. `Ok(None)` means the
-    /// lease check failed and nothing was written.
+    /// job and has not expired at the time the writer applies the
+    /// transaction (read from `clock` inside it). Returns the new
+    /// version and the completed job row from that same
+    /// transaction. `Ok(None)` means the lease check failed and
+    /// nothing was written.
     pub fn publish_version_and_complete(
         &self,
         new_version: NewVersion,
         job_id: &str,
         lease_token: &str,
-        now_ms: i64,
-    ) -> Result<Option<AssetVersion>> {
+        clock: Arc<dyn Clock>,
+    ) -> Result<Option<(AssetVersion, JobRow)>> {
         let job_id = job_id.to_string();
         let lease_token = lease_token.to_string();
         self.send(move |reply| Request::PublishVersion {
             new_version,
             job_id,
             lease_token,
-            now_ms,
+            clock,
             reply,
         })
         .map(|maybe| {
-            maybe.map(|mut version| {
+            maybe.map(|(mut version, job)| {
                 version.path = self
                     .blob_path(&version.blob_hash)
                     .to_string_lossy()
                     .into_owned();
-                version
+                (version, job)
             })
         })
     }
@@ -807,7 +851,7 @@ impl Store {
             "SELECT id, workspace_id, tool_id, status, lease_token, \
              lease_expires_at, input_version_id, result_version_id, \
              submission_unknown, external_job_id, attempt, max_attempts, \
-             next_retry_at, last_error, params_json, created_at, updated_at \
+             next_retry_at, last_error, params_json, created_at, updated_at, revision \
              FROM jobs WHERE id = ?1",
             params![id],
             row_to_job,
@@ -822,7 +866,7 @@ impl Store {
             "SELECT id, workspace_id, tool_id, status, lease_token, \
              lease_expires_at, input_version_id, result_version_id, \
              submission_unknown, external_job_id, attempt, max_attempts, \
-             next_retry_at, last_error, params_json, created_at, updated_at \
+             next_retry_at, last_error, params_json, created_at, updated_at, revision \
              FROM jobs WHERE status = ?1 ORDER BY created_at, id",
         )?;
         let rows = stmt.query_map(params![status], row_to_job)?;
@@ -839,7 +883,7 @@ impl Store {
             "SELECT id, workspace_id, tool_id, status, lease_token, \
              lease_expires_at, input_version_id, result_version_id, \
              submission_unknown, external_job_id, attempt, max_attempts, \
-             next_retry_at, last_error, params_json, created_at, updated_at \
+             next_retry_at, last_error, params_json, created_at, updated_at, revision \
              FROM jobs WHERE workspace_id = ?1 ORDER BY created_at, id",
         )?;
         let rows = stmt.query_map(params![workspace_id], row_to_job)?;
@@ -919,6 +963,28 @@ impl Store {
         let now_ms = profile.updated_at_ms;
         self.send(move |reply| Request::UpsertProfile {
             profile,
+            now_ms,
+            reply,
+        })
+    }
+
+    /// Updates only a profile's chosen model (and timestamp), and
+    /// only when the model is listed in that profile's catalog —
+    /// catalog membership and the update commit in one writer
+    /// transaction against the current row, so no stale snapshot
+    /// can resurrect a deleted profile or overwrite fields saved
+    /// since the caller read it. `Ok(None)` when nothing updated.
+    pub fn update_profile_model(
+        &self,
+        profile_id: &str,
+        model_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<ConnectionProfile>> {
+        let profile_id = profile_id.to_string();
+        let model_id = model_id.to_string();
+        self.send(move |reply| Request::UpdateProfileModel {
+            profile_id,
+            model_id,
             now_ms,
             reply,
         })
@@ -1238,6 +1304,7 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         params_json: row.get(14)?,
         created_at_ms: row.get(15)?,
         updated_at_ms: row.get(16)?,
+        revision: row.get(17)?,
     })
 }
 
@@ -1261,8 +1328,8 @@ fn insert_job_row(conn: &Connection, row: &JobRow, op: &str) -> Result<()> {
         "INSERT INTO jobs (id, workspace_id, tool_id, status, lease_token, \
          lease_expires_at, input_version_id, result_version_id, \
          submission_unknown, external_job_id, attempt, max_attempts, \
-         next_retry_at, last_error, params_json, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+         next_retry_at, last_error, params_json, created_at, updated_at, revision) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             row.id,
             row.workspace_id,
@@ -1281,6 +1348,7 @@ fn insert_job_row(conn: &Connection, row: &JobRow, op: &str) -> Result<()> {
             row.params_json,
             row.created_at_ms,
             row.updated_at_ms,
+            row.revision,
         ],
     )?;
     log_change(conn, "job", &row.id, op, row.updated_at_ms)?;
@@ -1291,7 +1359,8 @@ fn update_job_row(conn: &Connection, row: &JobRow) -> Result<()> {
     let changed = conn.execute(
         "UPDATE jobs SET status = ?2, lease_token = ?3, lease_expires_at = ?4, \
          result_version_id = ?5, submission_unknown = ?6, external_job_id = ?7, \
-         attempt = ?8, next_retry_at = ?9, last_error = ?10, updated_at = ?11 \
+         attempt = ?8, next_retry_at = ?9, last_error = ?10, updated_at = ?11, \
+         revision = revision + 1 \
          WHERE id = ?1",
         params![
             row.id,
@@ -1318,18 +1387,32 @@ fn update_job_row(conn: &Connection, row: &JobRow) -> Result<()> {
 /// Runs on the single writer connection, so the predicate check
 /// and the rewrite are atomic with respect to every other write.
 fn update_job_transition_row(
-    conn: &Connection,
+    conn: &mut Connection,
     row: &JobRow,
     expected_status: &str,
     expected_token: Option<&str>,
-    expected_updated_at: i64,
-    unexpired_at: Option<i64>,
+    expected_revision: i64,
+    require_unexpired: bool,
+    clock: &dyn Clock,
 ) -> rusqlite::Result<bool> {
-    let changed = conn.execute(
+    // The conditional update and its change-log entry commit
+    // together: a failed log insert rolls the update back, so the
+    // caller (e.g. cancel) can retry against the unchanged row.
+    // The lease-expiry time is read from the clock only after the
+    // write transaction begins, so queued requests are judged at
+    // the moment they are applied, not when the caller queued them.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let unexpired_at = if require_unexpired {
+        Some(clock.now_ms())
+    } else {
+        None
+    };
+    let changed = tx.execute(
         "UPDATE jobs SET status = ?2, lease_token = ?3, lease_expires_at = ?4, \
          result_version_id = ?5, submission_unknown = ?6, external_job_id = ?7, \
-         attempt = ?8, next_retry_at = ?9, last_error = ?10, updated_at = ?11 \
-         WHERE id = ?1 AND status = ?12 AND updated_at = ?13 \
+         attempt = ?8, next_retry_at = ?9, last_error = ?10, updated_at = ?11, \
+         revision = revision + 1 \
+         WHERE id = ?1 AND status = ?12 AND revision = ?13 \
          AND lease_token IS ?14 \
          AND (?15 IS NULL OR lease_expires_at IS NULL OR lease_expires_at > ?15)",
         params![
@@ -1345,14 +1428,15 @@ fn update_job_transition_row(
             row.last_error,
             row.updated_at_ms,
             expected_status,
-            expected_updated_at,
+            expected_revision,
             expected_token,
             unexpired_at,
         ],
     )?;
     if changed > 0 {
-        log_change(conn, "job", &row.id, "update", row.updated_at_ms)?;
+        log_change(&tx, "job", &row.id, "update", row.updated_at_ms)?;
     }
+    tx.commit()?;
     Ok(changed > 0)
 }
 
@@ -1364,9 +1448,18 @@ fn publish_version_in_writer(
     new_version: &NewVersion,
     job_id: &str,
     lease_token: &str,
-    now_ms: i64,
-) -> Result<Option<AssetVersion>> {
-    let lease_row: Option<(String, Option<String>, Option<i64>)> = conn
+    clock: &dyn Clock,
+) -> Result<Option<(AssetVersion, JobRow)>> {
+    // IMMEDIATE takes the write lock before the lease is read, so
+    // a cancel committed between the lease check and the publish
+    // cannot slip in and then be overwritten with a success: the
+    // lease query and the publish run in this one transaction.
+    // The expiry time is read from the clock inside it, at apply
+    // time, and the completed job row is read back in the same
+    // transaction so callers never need a separate follow-up read.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now_ms = clock.now_ms();
+    let lease_row: Option<(String, Option<String>, Option<i64>)> = tx
         .query_row(
             "SELECT status, lease_token, lease_expires_at FROM jobs WHERE id = ?1",
             params![job_id],
@@ -1382,18 +1475,27 @@ fn publish_version_in_writer(
     if !lease_valid {
         return Ok(None);
     }
-    let tx = conn.transaction()?;
     let version = create_version_in_writer(&tx, new_version)?;
     tx.execute(
         "UPDATE jobs SET status = 'succeeded', result_version_id = ?2, \
          lease_token = NULL, lease_expires_at = NULL, submission_unknown = 0, \
-         next_retry_at = NULL, last_error = NULL, updated_at = ?3 \
+         next_retry_at = NULL, last_error = NULL, updated_at = ?3, \
+         revision = revision + 1 \
          WHERE id = ?1",
         params![job_id, version.id, now_ms],
     )?;
     log_change(&tx, "job", job_id, "update", now_ms)?;
+    let job_row: JobRow = tx.query_row(
+        "SELECT id, workspace_id, tool_id, status, lease_token, \
+         lease_expires_at, input_version_id, result_version_id, \
+         submission_unknown, external_job_id, attempt, max_attempts, \
+         next_retry_at, last_error, params_json, created_at, updated_at, revision \
+         FROM jobs WHERE id = ?1",
+        params![job_id],
+        row_to_job,
+    )?;
     tx.commit()?;
-    Ok(Some(version))
+    Ok(Some((version, job_row)))
 }
 
 fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result<()>>) {
@@ -1441,37 +1543,35 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                 now_ms,
                 reply,
             } => {
-                let updated = conn.execute(
-                    "UPDATE workspaces SET title = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![id, title, now_ms],
-                );
-                let result = match updated {
-                    Ok(0) => Err(StoreError::NotFound(format!("workspace {id}"))),
-                    Ok(_) => log_change(&conn, "workspace", &id, "rename", now_ms)
-                        .and_then(|_| {
-                            conn.query_row(
-                                "SELECT created_at, \
-                                 (SELECT COUNT(*) FROM messages WHERE workspace_id = workspaces.id) \
-                                 FROM workspaces WHERE id = ?1",
-                                params![id],
-                                |row| {
-                                    Ok((
-                                        row.get::<_, i64>(0)?,
-                                        row.get::<_, i64>(1)?,
-                                    ))
-                                },
-                            )
-                        })
-                        .map(|(created_at_ms, message_count)| Workspace {
-                            id: id.clone(),
-                            title: title.clone(),
-                            created_at_ms,
-                            updated_at_ms: now_ms,
-                            message_count,
-                        })
-                        .map_err(StoreError::from),
-                    Err(e) => Err(StoreError::from(e)),
-                };
+                // Update, log entry and result query in one
+                // transaction: any failure rolls the title change
+                // back with it instead of leaving it applied.
+                let result: Result<Workspace> = (|| {
+                    let tx = conn.transaction()?;
+                    let updated = tx.execute(
+                        "UPDATE workspaces SET title = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![id, title, now_ms],
+                    )?;
+                    if updated == 0 {
+                        return Err(StoreError::NotFound(format!("workspace {id}")));
+                    }
+                    log_change(&tx, "workspace", &id, "rename", now_ms)?;
+                    let (created_at_ms, message_count): (i64, i64) = tx.query_row(
+                        "SELECT created_at, \
+                         (SELECT COUNT(*) FROM messages WHERE workspace_id = workspaces.id) \
+                         FROM workspaces WHERE id = ?1",
+                        params![id],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                    )?;
+                    tx.commit()?;
+                    Ok(Workspace {
+                        id: id.clone(),
+                        title: title.clone(),
+                        created_at_ms,
+                        updated_at_ms: now_ms,
+                        message_count,
+                    })
+                })();
                 let _ = reply.send(result);
             }
             Request::CreateAsset {
@@ -1515,14 +1615,19 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
             }
             Request::DeleteAssetIfEmpty { id, now_ms, reply } => {
                 let result: Result<bool> = (|| -> Result<bool> {
-                    let deleted = conn.execute(
+                    // Delete and log insert commit together; a
+                    // failed log rolls the deletion back. Assets
+                    // with versions match no row (the no-op case).
+                    let tx = conn.transaction()?;
+                    let deleted = tx.execute(
                         "DELETE FROM assets WHERE id = ?1 AND NOT EXISTS \
                          (SELECT 1 FROM asset_versions WHERE asset_id = ?1)",
                         params![id],
                     )?;
                     if deleted > 0 {
-                        log_change(&conn, "asset", &id, "delete", now_ms)?;
+                        log_change(&tx, "asset", &id, "delete", now_ms)?;
                     }
+                    tx.commit()?;
                     Ok(deleted > 0)
                 })();
                 let _ = reply.send(result);
@@ -1543,17 +1648,19 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                 row,
                 expected_status,
                 expected_token,
-                expected_updated_at,
-                unexpired_at,
+                expected_revision,
+                require_unexpired,
+                clock,
                 reply,
             } => {
                 let result = update_job_transition_row(
-                    &conn,
+                    &mut conn,
                     &row,
                     &expected_status,
                     expected_token.as_deref(),
-                    expected_updated_at,
-                    unexpired_at,
+                    expected_revision,
+                    require_unexpired,
+                    clock.as_ref(),
                 )
                 .map_err(StoreError::from);
                 let _ = reply.send(result);
@@ -1562,7 +1669,7 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                 new_version,
                 job_id,
                 lease_token,
-                now_ms,
+                clock,
                 reply,
             } => {
                 let result = publish_version_in_writer(
@@ -1570,7 +1677,7 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                     &new_version,
                     &job_id,
                     &lease_token,
-                    now_ms,
+                    clock.as_ref(),
                 );
                 let _ = reply.send(result);
             }
@@ -1630,8 +1737,13 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                 now_ms,
                 reply,
             } => {
-                let result = conn
-                    .execute(
+                // Row write and change-log insert commit or roll
+                // back together: an error therefore always means
+                // the profile update did not commit (callers'
+                // key-restore compensation relies on that).
+                let result: Result<ConnectionProfile> = (|| {
+                    let tx = conn.transaction()?;
+                    tx.execute(
                         "INSERT INTO connection_profiles \
                          (id, label, kind, base_url, model_id, adapter, options_json, created_at, updated_at) \
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
@@ -1650,24 +1762,66 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                             profile.created_at_ms,
                             profile.updated_at_ms,
                         ],
-                    )
-                    .and_then(|_| log_change(&conn, "connection_profile", &profile.id, "upsert", now_ms))
-                    .map(|()| profile.clone())
-                    .map_err(StoreError::from);
+                    )?;
+                    log_change(&tx, "connection_profile", &profile.id, "upsert", now_ms)?;
+                    tx.commit()?;
+                    Ok(profile.clone())
+                })();
+                let _ = reply.send(result);
+            }
+            Request::UpdateProfileModel {
+                profile_id,
+                model_id,
+                now_ms,
+                reply,
+            } => {
+                // One transaction: catalog membership is verified
+                // and only model_id + updated_at change on the
+                // current row. No row updated (profile gone or
+                // model unlisted) rolls back to `Ok(None)` and
+                // never recreates the profile.
+                let result: Result<Option<ConnectionProfile>> = (|| {
+                    let tx = conn.transaction()?;
+                    let changed = tx.execute(
+                        "UPDATE connection_profiles SET model_id = ?2, updated_at = ?3 \
+                         WHERE id = ?1 AND EXISTS \
+                         (SELECT 1 FROM catalog_models \
+                          WHERE profile_id = ?1 AND model_id = ?2)",
+                        params![profile_id, model_id, now_ms],
+                    )?;
+                    if changed == 0 {
+                        return Ok(None);
+                    }
+                    log_change(
+                        &tx,
+                        "connection_profile",
+                        &profile_id,
+                        "update_model",
+                        now_ms,
+                    )?;
+                    let updated: ConnectionProfile = tx.query_row(
+                        "SELECT id, label, kind, base_url, model_id, adapter, options_json, \
+                         created_at, updated_at FROM connection_profiles WHERE id = ?1",
+                        params![profile_id],
+                        row_to_profile,
+                    )?;
+                    tx.commit()?;
+                    Ok(Some(updated))
+                })();
                 let _ = reply.send(result);
             }
             Request::DeleteProfile { id, now_ms, reply } => {
-                let result = conn
-                    .execute(
+                let result: Result<()> = (|| {
+                    let tx = conn.transaction()?;
+                    tx.execute(
                         "DELETE FROM catalog_models WHERE profile_id = ?1",
                         params![id],
-                    )
-                    .and_then(|_| {
-                        conn.execute("DELETE FROM connection_profiles WHERE id = ?1", params![id])
-                    })
-                    .and_then(|_| log_change(&conn, "connection_profile", &id, "delete", now_ms))
-                    .map(|_| ())
-                    .map_err(StoreError::from);
+                    )?;
+                    tx.execute("DELETE FROM connection_profiles WHERE id = ?1", params![id])?;
+                    log_change(&tx, "connection_profile", &id, "delete", now_ms)?;
+                    tx.commit()?;
+                    Ok(())
+                })();
                 let _ = reply.send(result);
             }
             Request::ReplaceCatalog {
@@ -1676,11 +1830,17 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                 now_ms,
                 reply,
             } => {
-                let result = catalog_replace(&conn, &profile_id, &models)
-                    .and_then(|()| {
-                        log_change(&conn, "catalog_model", &profile_id, "replace", now_ms)
-                    })
-                    .map_err(StoreError::from);
+                // Manual-row lookup, provider-row replacement and
+                // the log entry run in one transaction: readers
+                // never observe a half-replaced catalog, and a
+                // failed insert rolls the deletions back.
+                let result: Result<()> = (|| {
+                    let tx = conn.transaction()?;
+                    catalog_replace(&tx, &profile_id, &models)?;
+                    log_change(&tx, "catalog_model", &profile_id, "replace", now_ms)?;
+                    tx.commit()?;
+                    Ok(())
+                })();
                 let _ = reply.send(result);
             }
             Request::UpsertCatalogModel {
@@ -1910,6 +2070,9 @@ fn create_version_in_writer(conn: &Connection, new: &NewVersion) -> Result<Asset
         byte_len: new.byte_len,
         created_at_ms: new.created_at_ms,
         path: String::new(),
+        // Just inserted: no completed job has delivered it yet.
+        // The flag is computed on read (see `AssetVersion::delivered`).
+        delivered: false,
     })
 }
 
@@ -1977,10 +2140,10 @@ mod tests {
     fn migrations_from_empty_are_idempotent() {
         let root = temp_root("migrations");
         let store = Store::open(root.clone()).expect("open fresh store");
-        assert_eq!(store.schema_version().expect("version"), 4);
+        assert_eq!(store.schema_version().expect("version"), 5);
         drop(store);
         let reopened = Store::open(root.clone()).expect("reopen store");
-        assert_eq!(reopened.schema_version().expect("version"), 4);
+        assert_eq!(reopened.schema_version().expect("version"), 5);
         drop(reopened);
         let _ = fs::remove_dir_all(&root);
     }
@@ -2025,6 +2188,7 @@ mod tests {
             params_json: "{}".to_string(),
             created_at_ms: 10,
             updated_at_ms: 10,
+            revision: 0,
         };
         store.insert_job(row.clone()).expect("insert job");
         row.id = "job-2".to_string();
@@ -2057,6 +2221,73 @@ mod tests {
             .expect("journal_mode");
         assert_eq!(mode.to_lowercase(), "wal");
         drop(conn);
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delivered_flag_follows_the_completed_job_result() {
+        let root = temp_root("delivered");
+        let store = Store::open(root.clone()).expect("open store");
+        let workspace = store.create_workspace("Test").expect("workspace");
+        let asset = store.create_asset(&workspace.id, "Chest").expect("asset");
+        let hash = store.store_blob(b"bytes").expect("blob");
+        // Two candidates of one run: neither is delivered while the
+        // job is still running, and a cancelled job (result cleared)
+        // leaves both undelivered.
+        let mut first = new_version(&asset.id, &workspace.id, &hash, 5);
+        first.job_id = Some("job-1".to_string());
+        let v1 = store.create_version(first).expect("candidate 1");
+        let mut second = new_version(&asset.id, &workspace.id, &hash, 5);
+        second.job_id = Some("job-1".to_string());
+        second.parent_version_id = Some(v1.id.clone());
+        let v2 = store.create_version(second).expect("candidate 2");
+        let listed = store.list_versions(&asset.id).expect("list");
+        assert!(!listed[0].delivered && !listed[1].delivered);
+
+        // The job completes with the first candidate as its result:
+        // only that version becomes the delivered default, even
+        // though a later (rejected) candidate exists.
+        let mut row = JobRow {
+            id: "job-1".to_string(),
+            workspace_id: workspace.id.clone(),
+            tool_id: "generate".to_string(),
+            status: "succeeded".to_string(),
+            lease_token: None,
+            lease_expires_at: None,
+            input_version_id: None,
+            result_version_id: Some(v1.id.clone()),
+            submission_unknown: false,
+            external_job_id: None,
+            attempt: 1,
+            max_attempts: 3,
+            next_retry_at: None,
+            last_error: None,
+            params_json: "{}".to_string(),
+            created_at_ms: 10,
+            updated_at_ms: 10,
+            revision: 0,
+        };
+        store.insert_job(row.clone()).expect("insert job");
+        let listed = store.list_versions(&asset.id).expect("list");
+        assert!(listed[0].delivered, "completed result is delivered");
+        assert!(!listed[1].delivered, "later rejected candidate is not");
+        assert_eq!(listed[1].id, v2.id);
+
+        // A directly stored version (no job) counts as delivered.
+        let direct = store
+            .create_version(new_version(&asset.id, &workspace.id, &hash, 5))
+            .expect("direct version");
+        let read = store.get_version(&direct.id).expect("read").expect("row");
+        assert!(read.delivered);
+
+        // Cancelling the run clears its result: nothing from it is
+        // delivered any more.
+        row.status = "cancelled".to_string();
+        row.result_version_id = None;
+        store.update_job(&row).expect("cancel job");
+        let listed = store.list_versions(&asset.id).expect("list");
+        assert!(!listed[0].delivered && !listed[1].delivered);
         drop(store);
         let _ = fs::remove_dir_all(&root);
     }

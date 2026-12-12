@@ -78,6 +78,8 @@ pub struct Job {
     pub params_json: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// Optimistic-concurrency revision (see `store::JobRow`).
+    pub revision: i64,
 }
 
 impl From<&JobRow> for Job {
@@ -100,6 +102,7 @@ impl From<&JobRow> for Job {
             params_json: row.params_json.clone(),
             created_at_ms: row.created_at_ms,
             updated_at_ms: row.updated_at_ms,
+            revision: row.revision,
         }
     }
 }
@@ -124,6 +127,7 @@ impl From<&Job> for JobRow {
             params_json: job.params_json.clone(),
             created_at_ms: job.created_at_ms,
             updated_at_ms: job.updated_at_ms,
+            revision: job.revision,
         }
     }
 }
@@ -209,31 +213,31 @@ impl JobEngine {
 
     /// Atomic transition: writes `mutated` only if the stored row
     /// still equals the validated snapshot (`expected_status`,
-    /// `expected_token`, `expected_updated_at`), optionally also
-    /// requiring the stored lease to be unexpired at `now`. This is
-    /// what makes lease validation + mutation atomic: a concurrent
-    /// cancel or reclaim between load and save loses the race here
-    /// instead of being overwritten by a stale snapshot.
+    /// `expected_token`, `expected_revision`), optionally also
+    /// requiring the stored lease to be unexpired when the writer
+    /// applies it (the writer reads this engine's clock inside
+    /// its transaction). This is what makes lease validation +
+    /// mutation atomic: a concurrent cancel or reclaim between
+    /// load and save loses the race here instead of being
+    /// overwritten by a stale snapshot. On success the in-memory
+    /// job's revision moves to the stored successor revision.
     fn save_transition(
         &self,
-        mutated: &Job,
+        mutated: &mut Job,
         expected_status: JobStatus,
         expected_token: Option<&str>,
-        expected_updated_at: i64,
+        expected_revision: i64,
         require_unexpired: bool,
     ) -> Result<bool> {
-        let unexpired_at = if require_unexpired {
-            Some(self.now())
-        } else {
-            None
-        };
+        mutated.revision = expected_revision + 1;
         self.store
             .update_job_transition(
-                &JobRow::from(mutated),
+                &JobRow::from(&*mutated),
                 expected_status.as_str(),
                 expected_token,
-                expected_updated_at,
-                unexpired_at,
+                expected_revision,
+                require_unexpired,
+                self.clock.clone(),
             )
             .map_err(|e| JobError::Store(e.to_string()))
     }
@@ -265,6 +269,7 @@ impl JobEngine {
             params_json: params_json.to_string(),
             created_at_ms: now,
             updated_at_ms: now,
+            revision: 0,
         };
         self.store
             .insert_job(JobRow::from(&job))
@@ -289,12 +294,17 @@ impl JobEngine {
             if job.status != JobStatus::Pending {
                 return Ok(None);
             }
+            if job.attempt >= job.max_attempts {
+                // Attempts exhausted: never claim (or increment past
+                // the cap) — the reaper settles such jobs instead.
+                return Ok(None);
+            }
             if let Some(retry_at) = job.next_retry_at {
                 if retry_at > now {
                     return Ok(None);
                 }
             }
-            let snapshot_updated_at = job.updated_at_ms;
+            let snapshot_revision = job.revision;
             let token = uuid::Uuid::new_v4().to_string();
             job.status = JobStatus::Running;
             job.attempt += 1;
@@ -302,7 +312,7 @@ impl JobEngine {
             job.lease_expires_at = Some(now + lease_duration_ms);
             job.next_retry_at = None;
             job.updated_at_ms = now;
-            if self.save_transition(&job, JobStatus::Pending, None, snapshot_updated_at, false)? {
+            if self.save_transition(&mut job, JobStatus::Pending, None, snapshot_revision, false)? {
                 return Ok(Some(Claim {
                     job,
                     lease_token: token,
@@ -345,14 +355,14 @@ impl JobEngine {
         if self.validate_lease(&job, token).is_err() {
             return false;
         }
-        let snapshot_updated_at = job.updated_at_ms;
+        let snapshot_revision = job.revision;
         job.lease_expires_at = Some(self.now() + lease_duration_ms);
         job.updated_at_ms = self.now();
         self.save_transition(
-            &job,
+            &mut job,
             JobStatus::Running,
             Some(token),
-            snapshot_updated_at,
+            snapshot_revision,
             true,
         )
         .unwrap_or(false)
@@ -369,14 +379,14 @@ impl JobEngine {
         for _ in 0..2 {
             let mut job = self.load(job_id)?;
             self.validate_lease(&job, token)?;
-            let snapshot_updated_at = job.updated_at_ms;
+            let snapshot_revision = job.revision;
             mutate(&mut job);
             job.updated_at_ms = self.now();
             if self.save_transition(
-                &job,
+                &mut job,
                 JobStatus::Running,
                 Some(token),
-                snapshot_updated_at,
+                snapshot_revision,
                 true,
             )? {
                 return Ok(job);
@@ -422,10 +432,13 @@ impl JobEngine {
             .ok_or_else(|| JobError::Store("publish needs a job id".to_string()))?;
         let published = self
             .store
-            .publish_version_and_complete(new_version.clone(), &job_id, token, self.now())
+            .publish_version_and_complete(new_version.clone(), &job_id, token, self.clock.clone())
             .map_err(|e| JobError::Store(e.to_string()))?;
         match published {
-            Some(version) => Ok((version, self.load(&job_id)?)),
+            // The completed job row comes from the publication
+            // transaction itself: no separate read can fail after
+            // the publish has already committed.
+            Some((version, job_row)) => Ok((version, Job::from(&job_row))),
             None => {
                 let fresh = self.load(&job_id)?;
                 self.validate_lease(&fresh, token)?;
@@ -464,17 +477,17 @@ impl JobEngine {
             }
             let expected_status = job.status;
             let expected_token = job.lease_token.clone();
-            let snapshot_updated_at = job.updated_at_ms;
+            let snapshot_revision = job.revision;
             job.status = JobStatus::Cancelled;
             job.lease_token = None;
             job.lease_expires_at = None;
             job.next_retry_at = None;
             job.updated_at_ms = self.now();
             if self.save_transition(
-                &job,
+                &mut job,
                 expected_status,
                 expected_token.as_deref(),
-                snapshot_updated_at,
+                snapshot_revision,
                 false,
             )? {
                 return Ok(job);
@@ -524,13 +537,19 @@ impl JobEngine {
                 .map(|expires| expires <= now)
                 .unwrap_or(false);
             if expired {
-                let snapshot_updated_at = job.updated_at_ms;
+                let snapshot_revision = job.revision;
                 let snapshot_token = job.lease_token.clone();
                 job.lease_token = None;
                 job.lease_expires_at = None;
                 job.updated_at_ms = now;
                 if job.submission_unknown {
                     job.status = JobStatus::NeedsRecovery;
+                } else if job.attempt >= job.max_attempts {
+                    // Attempts exhausted: settle terminally rather
+                    // than returning the job to Pending to be
+                    // claimed past its cap.
+                    job.status = JobStatus::Failed;
+                    job.next_retry_at = None;
                 } else {
                     job.status = JobStatus::Pending;
                     job.next_retry_at = Some(now);
@@ -538,10 +557,10 @@ impl JobEngine {
                 // CAS on the snapshot: a heartbeat that renewed the
                 // lease after listing wins, and this row is skipped.
                 if self.save_transition(
-                    &job,
+                    &mut job,
                     JobStatus::Running,
                     snapshot_token.as_deref(),
-                    snapshot_updated_at,
+                    snapshot_revision,
                     false,
                 )? {
                     changed.push(job);
@@ -564,7 +583,7 @@ impl JobEngine {
             .map_err(|e| JobError::Store(e.to_string()))?
         {
             let mut job = Job::from(&row);
-            let snapshot_updated_at = job.updated_at_ms;
+            let snapshot_revision = job.revision;
             let snapshot_token = job.lease_token.clone();
             job.lease_token = None;
             job.lease_expires_at = None;
@@ -572,15 +591,18 @@ impl JobEngine {
             if job.submission_unknown {
                 job.status = JobStatus::NeedsRecovery;
                 job.next_retry_at = None;
+            } else if job.attempt >= job.max_attempts {
+                job.status = JobStatus::Failed;
+                job.next_retry_at = None;
             } else {
                 job.status = JobStatus::Pending;
                 job.next_retry_at = Some(now);
             }
             if self.save_transition(
-                &job,
+                &mut job,
                 JobStatus::Running,
                 snapshot_token.as_deref(),
-                snapshot_updated_at,
+                snapshot_revision,
                 false,
             )? {
                 changed.push(job);
@@ -598,7 +620,7 @@ impl JobEngine {
             if job.status != JobStatus::NeedsRecovery {
                 return Err(JobError::NotRunning(job.id.clone()));
             }
-            let snapshot_updated_at = job.updated_at_ms;
+            let snapshot_revision = job.revision;
             job.updated_at_ms = self.now();
             if requeue {
                 job.status = JobStatus::Pending;
@@ -610,10 +632,10 @@ impl JobEngine {
                 job.next_retry_at = None;
             }
             if self.save_transition(
-                &job,
+                &mut job,
                 JobStatus::NeedsRecovery,
                 None,
-                snapshot_updated_at,
+                snapshot_revision,
                 false,
             )? {
                 return Ok(job);
@@ -640,7 +662,7 @@ mod tests {
 
     #[test]
     fn stale_snapshot_cannot_overwrite_concurrent_cancellation() {
-        let (engine, _clock, workspace_id, root) = setup(40_000);
+        let (engine, clock, workspace_id, root) = setup(40_000);
         let job = engine
             .submit(&workspace_id, "generate", "{}", None)
             .expect("submit");
@@ -657,21 +679,65 @@ mod tests {
         stale_row.updated_at_ms = 40_001;
         engine.cancel(&job.id).expect("cancel");
         // The CAS the engine's transitions use must refuse: the
-        // expected running/token/updated_at no longer matches.
+        // expected running/token/revision no longer matches.
         let applied = engine
             .store
             .update_job_transition(
                 &stale_row,
                 "running",
                 Some(&claim.lease_token),
-                claim.job.updated_at_ms,
-                Some(40_001),
+                claim.job.revision,
+                true,
+                clock.clone() as Arc<dyn Clock>,
             )
             .expect("transition");
         assert!(!applied, "stale snapshot must not overwrite the cancel");
         let saved = engine.get(&job.id).expect("get").expect("exists");
         assert_eq!(saved.status, JobStatus::Cancelled);
         assert_eq!(saved.result_version_id, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_revision_cannot_overwrite_mark_submission_unknown_in_the_same_millisecond() {
+        let (engine, clock, workspace_id, root) = setup(50_000);
+        let job = engine
+            .submit(&workspace_id, "generate", "{}", None)
+            .expect("submit");
+        let claim = engine
+            .claim(&job.id, 60_000)
+            .expect("claim")
+            .expect("claimed");
+        // Snapshot the row exactly as a heartbeat worker loaded it
+        // before the mark. The fake clock never advances, so every
+        // write shares one updated_at millisecond — updated_at
+        // alone could not distinguish these snapshots.
+        let mut stale_row = crate::store::JobRow::from(&claim.job);
+        stale_row.lease_expires_at = Some(400_000);
+        engine
+            .mark_submission_unknown(&job.id, &claim.lease_token, Some("ext-1"))
+            .expect("mark unknown");
+        let applied = engine
+            .store
+            .update_job_transition(
+                &stale_row,
+                "running",
+                Some(&claim.lease_token),
+                claim.job.revision,
+                true,
+                clock.clone() as Arc<dyn Clock>,
+            )
+            .expect("transition");
+        assert!(!applied, "stale revision must not overwrite the mark");
+        let saved = engine.get(&job.id).expect("get").expect("exists");
+        assert!(
+            saved.submission_unknown,
+            "the mark survives the stale write"
+        );
+        assert_eq!(
+            saved.updated_at_ms, claim.job.updated_at_ms,
+            "both writes share the same millisecond (the revision is what differs)"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -822,6 +888,43 @@ mod tests {
             .fail(&job.id, &third.lease_token, "again", true)
             .expect("fail 3");
         assert_eq!(failed3.status, JobStatus::Failed);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn expired_exhausted_jobs_are_settled_not_requeued() {
+        let (engine, clock, workspace_id, root) = setup(300_000);
+        let job = engine
+            .submit(&workspace_id, "generate", "{}", None)
+            .expect("submit");
+        // Burn all three attempts by expiring each lease; reaping
+        // requeues while attempts remain.
+        for expected_attempt in 1..=2 {
+            let claim = engine
+                .claim(&job.id, 1_000)
+                .expect("claim")
+                .expect("claimed");
+            assert_eq!(claim.job.attempt, expected_attempt);
+            clock.advance_ms(2_000);
+            let reaped = engine.reap_expired_leases().expect("reap");
+            assert_eq!(reaped[0].status, JobStatus::Pending);
+        }
+        let third = engine
+            .claim(&job.id, 1_000)
+            .expect("claim")
+            .expect("third claim");
+        assert_eq!(third.job.attempt, 3);
+        clock.advance_ms(2_000);
+        let reaped = engine.reap_expired_leases().expect("reap exhausted");
+        assert_eq!(
+            reaped[0].status,
+            JobStatus::Failed,
+            "an exhausted expired job settles instead of returning to Pending"
+        );
+        assert!(
+            engine.claim(&job.id, 1_000).expect("claim").is_none(),
+            "an exhausted job is never claimed past its cap"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

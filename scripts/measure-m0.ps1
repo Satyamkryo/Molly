@@ -84,6 +84,10 @@ Write-Host "launched pid=$($proc.Id) exe=$exePath"
 $idleSamples = @()
 $loadedSamples = @()
 $fpsValues = @()
+# Lines already consumed from the measure log, so each poll only
+# processes newly appended entries (counting every FPS line once,
+# even when consecutive values are identical).
+$consumedMeasureLines = 0
 $chatFirst = $null; $chatTotal = $null
 $renderMs = $null; $renderPeakMB = $null; $renderTris = $null
 $loadedAt = $null
@@ -98,7 +102,10 @@ try {
             $idleSamples += Get-TreeMemory $proc.Id
         }
 
-        foreach ($line in (Get-MeasureLines)) {
+        $allMeasureLines = @(Get-MeasureLines)
+        $newMeasureLines = @($allMeasureLines | Select-Object -Skip $consumedMeasureLines)
+        $consumedMeasureLines = $allMeasureLines.Count
+        foreach ($line in $newMeasureLines) {
             if ($line -match 'glb_loaded_triangles_rust=([0-9]+)') { $loadedTris = $Matches[1] }
             if ($line -match 'chat_first_token_ms=([0-9.]+)') { $chatFirst = [double]$Matches[1] }
             if ($line -match 'chat_total_ms=([0-9.]+)') { $chatTotal = [double]$Matches[1] }

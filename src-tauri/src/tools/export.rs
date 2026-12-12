@@ -26,20 +26,41 @@ pub const EXPORT_DIR_SETTING: &str = "export_dir";
 /// then the `MOLLY_EXPORT_DIR` value, then the system's Downloads
 /// folder from the known-folder lookup. Pure so the precedence can
 /// be unit tested.
+/// Absolutizes a chosen export directory against the current
+/// working directory (so the path written, recorded and returned
+/// to the UI is absolute even for a relative `MOLLY_EXPORT_DIR`)
+/// and rejects a path that already exists as a file.
+fn absolutize_export_dir(candidate: &Path) -> std::result::Result<PathBuf, String> {
+    let absolute = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("could not find the current folder: {e}"))?
+            .join(candidate)
+    };
+    if absolute.is_file() {
+        return Err(format!(
+            "{} is a file, not a folder. Choose a folder for exports.",
+            absolute.display()
+        ));
+    }
+    Ok(absolute)
+}
+
 pub fn resolve_export_dir_with(
     explicit: Option<&Path>,
     setting: Option<&Path>,
     env_dir: Option<&str>,
 ) -> std::result::Result<PathBuf, String> {
     if let Some(dir) = explicit {
-        return Ok(dir.to_path_buf());
+        return absolutize_export_dir(dir);
     }
     if let Some(dir) = setting {
-        return Ok(dir.to_path_buf());
+        return absolutize_export_dir(dir);
     }
     if let Some(env_dir) = env_dir {
         if !env_dir.trim().is_empty() {
-            return Ok(PathBuf::from(env_dir));
+            return absolutize_export_dir(Path::new(env_dir.trim()));
         }
     }
     downloads_folder()
@@ -149,10 +170,26 @@ pub fn export_file_name(stem: &str, ext: &str, attempt: u32) -> String {
     } else {
         format!("-{attempt}")
     };
-    let reserved = suffix.chars().count() + 1 + ext.chars().count();
+    // A trailing `-v{n}` version suffix is part of the name, not
+    // expendable stem text: reserve it first-class (with the
+    // collision suffix and extension) and truncate only the base
+    // name, so the exported filename always retains the complete
+    // `-v12.glb`-style ending.
+    let (base, version_suffix) = match stem.rfind("-v") {
+        Some(pos)
+            if pos > 0
+                && !stem[pos + 2..].is_empty()
+                && stem[pos + 2..].chars().all(|c| c.is_ascii_digit()) =>
+        {
+            (&stem[..pos], &stem[pos..])
+        }
+        _ => (stem, ""),
+    };
+    let reserved =
+        suffix.chars().count() + version_suffix.chars().count() + 1 + ext.chars().count();
     let budget = 255usize.saturating_sub(reserved);
-    let truncated: String = stem.chars().take(budget).collect();
-    format!("{truncated}{suffix}.{ext}")
+    let truncated: String = base.chars().take(budget).collect();
+    format!("{truncated}{version_suffix}{suffix}.{ext}")
 }
 
 fn choose_and_create(
@@ -374,10 +411,15 @@ mod tests {
         // Short names are untouched, collision suffix appended.
         assert_eq!(export_file_name("boat", "glb", 0), "boat.glb");
         assert_eq!(export_file_name("boat", "glb", 3), "boat-3.glb");
-        // A version-suffixed stem keeps its suffix within budget.
+        // A version-suffixed stem keeps its complete suffix within
+        // budget: only the base name is truncated.
         let versioned = format!("{}-v12", "y".repeat(300));
         let name = export_file_name(&versioned, "glb", 0);
         assert_eq!(name.chars().count(), 255);
+        assert!(name.ends_with("-v12.glb"), "version suffix lost: {name}");
+        let collided = export_file_name(&versioned, "glb", 3);
+        assert!(collided.ends_with("-v12-3.glb"), "name: {collided}");
+        assert!(collided.chars().count() <= 255);
     }
 
     #[test]
@@ -525,9 +567,20 @@ mod tests {
             resolve_export_dir_with(None, None, Some(r"C:\env")).expect("resolve"),
             PathBuf::from(r"C:\env")
         );
-        // Blank env is ignored and falls through to Downloads.
-        let resolved = resolve_export_dir_with(None, None, Some("  ")).expect("resolve");
-        assert!(resolved.ends_with("Downloads"), "got {resolved:?}");
+        // Blank env is ignored and falls through to Downloads —
+        // compared with the platform lookup itself rather than a
+        // literal "Downloads" suffix, so relocated/renamed
+        // Downloads folders pass. Platforms without a Downloads
+        // resolution error instead (handled separately).
+        match crate::platform::downloads::downloads_folder() {
+            Ok(expected) => {
+                let resolved = resolve_export_dir_with(None, None, Some("  ")).expect("resolve");
+                assert_eq!(resolved, expected);
+            }
+            Err(_) => {
+                assert!(resolve_export_dir_with(None, None, Some("  ")).is_err());
+            }
+        }
     }
 
     #[tokio::test]

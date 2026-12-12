@@ -232,6 +232,91 @@ where
     }
 }
 
+/// Query-parameter names that look like they carry a credential,
+/// after percent-decoding and lowercasing — `api%5Fkey`,
+/// `API_KEY`, and `api_key` are the same name to this check.
+const CREDENTIAL_QUERY_KEYS: &[&str] = &[
+    "key",
+    "apikey",
+    "api_key",
+    "token",
+    "access_token",
+    "secret",
+    "password",
+    "passwd",
+    "auth",
+    "authorization",
+    "signature",
+    "sig",
+];
+
+/// Decodes one raw query-parameter name (`%XX` escapes and `+`
+/// for space) and reports whether it names a credential.
+pub fn query_key_is_credential(raw_key: &str) -> bool {
+    let bytes = raw_key.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                decoded.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    (Some(hi), Some(lo)) => {
+                        decoded.push((hi << 4) | lo);
+                        i += 3;
+                    }
+                    _ => {
+                        decoded.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b => {
+                decoded.push(b);
+                i += 1;
+            }
+        }
+    }
+    let name = String::from_utf8_lossy(&decoded).trim().to_lowercase();
+    CREDENTIAL_QUERY_KEYS.contains(&name.as_str())
+}
+
+/// True when the URL's query string carries a credential-named
+/// parameter (percent-encoded spellings included). Ordinary
+/// non-secret parameters do not match.
+pub fn url_has_credential_query(url: &str) -> bool {
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    let query = query.split('#').next().unwrap_or(query);
+    query
+        .split('&')
+        .any(|pair| query_key_is_credential(pair.split('=').next().unwrap_or("")))
+}
+
+/// Normalizes a configured base address: trims surrounding
+/// whitespace and trailing slashes from the part **before** any
+/// `?` query delimiter only, so a slash that is part of a query
+/// value (`?path=a/`) survives untouched.
+pub fn normalize_base_url(base: &str) -> String {
+    let base = base.trim();
+    match base.split_once('?') {
+        Some((head, query)) => format!("{}?{}", head.trim_end_matches('/'), query),
+        None => base.trim_end_matches('/').to_string(),
+    }
+}
+
 /// Joins a configured base URL with a path, tolerating a trailing
 /// slash on the base and a leading slash on the path. A query string
 /// on the base stays last: the endpoint path is inserted before it
@@ -273,6 +358,19 @@ mod tests {
     #[test]
     fn masking_ignores_empty_secret() {
         assert_eq!(mask_secrets("hello", &[""]), "hello");
+    }
+
+    #[test]
+    fn normalize_base_url_trims_path_slashes_but_preserves_query_slashes() {
+        assert_eq!(normalize_base_url("  http://x/v1//  "), "http://x/v1");
+        assert_eq!(
+            normalize_base_url("http://x/v1/?path=a/"),
+            "http://x/v1?path=a/"
+        );
+        assert_eq!(
+            normalize_base_url("http://x/v1?path=a/"),
+            "http://x/v1?path=a/"
+        );
     }
 
     #[test]
