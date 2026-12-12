@@ -1,0 +1,2238 @@
+/* Molly app styles. Colours, spacing and radii come only from the
+   design tokens. Sections are set apart by spacing and tone; the
+   single allowed separator is the hairline between the icon rail
+   and the chat list in the sidebar. */
+
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--surface-raised) transparent;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--podium);
+  color: var(--ink);
+  font-family: var(--font-body);
+  overflow: hidden;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--surface-raised);
+  border-radius: var(--radius-sm);
+}
+/* Keep only the bar: no arrow buttons at either end. */
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+
+button,
+input,
+select,
+textarea,
+a {
+  font-family: inherit;
+}
+button {
+  cursor: pointer;
+  /* Buttons do not inherit colour by default; without this, labels
+     inside buttons render in the UA default instead of the token
+     colour set on their container (the invisible sidebar titles). */
+  color: inherit;
+}
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Buttons (design-system Button) */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-height: 44px;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 500;
+  border: none;
+}
+.btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+.btn-primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent);
+  opacity: 0.88;
+}
+.btn-ghost {
+  background: transparent;
+  color: var(--ink-muted);
+}
+.btn-ghost:hover:not(:disabled) {
+  background: var(--surface-raised);
+  color: var(--ink);
+}
+.btn-danger-ghost {
+  background: transparent;
+  color: var(--danger);
+}
+.btn-danger-ghost:hover:not(:disabled) {
+  background: var(--surface-raised);
+}
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: 0;
+  background: transparent;
+  color: var(--ink);
+  border: none;
+  border-radius: var(--radius-md);
+}
+.icon-btn:hover:not(:disabled) {
+  background: var(--surface-raised);
+}
+
+/* App shell: dark window, inset rounded main panel */
+
+.app-shell {
+  display: flex;
+  align-items: stretch;
+  height: 100vh;
+  background: var(--podium);
+  color: var(--ink);
+}
+
+.main-panel {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  /* Same explicit height as the podium card, so the two cards
+     always share top and bottom edges at any window size. */
+  height: calc(100vh - var(--space-2) * 2);
+  margin: var(--space-2) var(--space-2) var(--space-2) 0;
+  border-radius: 14px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+/* Settings scrolling lives in .settings-scroll below, so the
+   panel itself never scrolls as a whole. */
+
+.main-head {
+  height: 52px;
+  flex: none;
+  padding: 0 var(--space-3) 0 var(--space-5);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.main-head-title {
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.main-head-toggle {
+  width: 44px;
+  height: 44px;
+  flex: none;
+  color: var(--ink-muted);
+  border-radius: var(--radius-md);
+}
+
+/* Sidebar: icon rail, separator line, chat list */
+
+.sidebar {
+  flex: none;
+  width: var(--sidebar-w, 320px);
+  display: flex;
+  min-height: 0;
+  position: relative;
+}
+
+.app-shell.podium-open .sidebar {
+  width: 248px;
+}
+
+.sidebar-collapsed {
+  width: 52px;
+}
+
+/* Podium full view: the chat-list panel collapses away too, so
+   only the icon rail (the page tabs) stays on the far left and
+   the podium takes the whole main screen. */
+.app-shell.podium-full .sidebar {
+  width: 52px;
+}
+.app-shell.podium-full .sidebar .chat-list-panel,
+.app-shell.podium-full .sidebar .rail-separator {
+  display: none;
+}
+
+/* Drag handles between panels: an invisible sash over the seam.
+   No separator is ever drawn; the col-resize cursor on hover and
+   during the drag is the only feedback. */
+.panel-resize-handle {
+  flex: none;
+  width: 8px;
+  margin: 0 -4px;
+  position: relative;
+  z-index: 30;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+.app-shell.podium-full .panel-resize-handle {
+  display: none;
+}
+/* Keyboard focus on the sash stays visibly indicated. */
+.panel-resize-handle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+body.panel-resizing,
+body.panel-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+.rail {
+  width: 52px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: var(--space-3) 0;
+  gap: var(--space-1);
+}
+
+.rail-btn {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-md);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  color: var(--ink-muted);
+  border: none;
+  padding: 0;
+}
+.rail-btn:hover {
+  background: var(--surface);
+  color: var(--ink);
+}
+/* The Chats drawer button only exists at narrow widths (shown in
+   the 1024px block below); at wider widths the chat list panel
+   sits beside the rail as usual. */
+.rail-chats-btn {
+  display: none;
+}
+/* No permanent active highlight: the current tab reads normal
+   like the others and only highlights on hover (aria-current
+   still marks it for assistive tech). */
+
+.rail-spacer {
+  flex: 1;
+}
+
+/* The one allowed separator in the app: a 1px line between the
+   icon rail and the chat list. No fade, and no line anywhere else. */
+.rail-separator {
+  width: 1px;
+  flex: none;
+  background: var(--line);
+}
+
+.chat-list-panel {
+  flex: 1;
+  min-width: 0;
+  padding: 14px var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow: hidden;
+}
+
+.sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 var(--space-2);
+  height: var(--space-6);
+  flex: none;
+}
+
+.wordmark {
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 22px;
+}
+
+.sidebar-head-actions {
+  display: flex;
+  gap: 0;
+  color: var(--ink-muted);
+}
+
+.sidebar-icon-btn {
+  width: 36px;
+  height: 36px;
+  color: var(--ink-muted);
+  border-radius: var(--radius-md);
+}
+.sidebar-icon-btn:hover {
+  color: var(--ink);
+}
+
+.sidebar-search {
+  width: 100%;
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+  font-size: 14px;
+  border: none;
+}
+
+.new-chat-btn {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 0 var(--space-3);
+  height: 36px;
+  border-radius: var(--radius-md);
+  /* Plain at rest; the raised background is a hover highlight. */
+  background: transparent;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 500;
+  border: none;
+  flex: none;
+  width: 100%;
+  text-align: left;
+}
+.new-chat-btn:hover {
+  background: var(--surface-raised);
+}
+
+.chat-list {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+}
+
+.chat-list-caption {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  padding: 10px var(--space-3) var(--space-1);
+}
+
+.chat-list-empty {
+  font-size: 13px;
+  color: var(--ink-muted);
+  padding: var(--space-2) var(--space-3);
+  margin: 0;
+}
+
+.chat-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 0 var(--space-3);
+  height: 36px;
+  border-radius: var(--radius-md);
+  color: var(--ink-muted);
+}
+.chat-row:hover {
+  background: var(--surface);
+}
+/* Current chat row stays highlighted while you are in that chat:
+   raised surface plus full ink, distinct from the muted rows
+   (hover uses the same surface but keeps the muted colour). */
+.chat-row.active {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.chat-row-main {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  text-align: left;
+  color: inherit;
+}
+.chat-row-title {
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: inherit;
+}
+
+.chat-row-status {
+  font-size: 12px;
+  flex: none;
+}
+.chat-row-status.tone-running {
+  color: var(--running);
+}
+.chat-row-status.tone-success {
+  /* The success token falls below 4.5:1 on the light theme's sidebar
+     background, so the word carries the state in ink instead. */
+  color: var(--ink);
+}
+.chat-row-status.tone-muted {
+  color: var(--ink-muted);
+}
+
+.chat-rename-btn {
+  width: 0;
+  height: 28px;
+  flex: none;
+  color: var(--ink-muted);
+  opacity: 0;
+  overflow: hidden;
+}
+.chat-row:hover .chat-rename-btn,
+.chat-row:focus-within .chat-rename-btn {
+  width: 28px;
+  opacity: 1;
+}
+
+.chat-rename-input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--ink);
+  border-radius: var(--radius-sm);
+  padding: var(--space-1) var(--space-2);
+  font-size: 14px;
+  border: none;
+}
+
+/* Opening screen */
+
+.opening {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.opening-center {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  padding: 0 var(--space-6) 140px;
+}
+
+/* No model connected: the connect card is the whole surface,
+   centred without the composer clearance above. */
+.opening-center-connect {
+  padding-bottom: 0;
+}
+
+.opening-icon {
+  width: 56px;
+  height: 56px;
+  border-radius: 18px;
+  background: var(--surface);
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: var(--shadow-card);
+}
+
+.opening-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-weight: 400;
+  font-size: 32px;
+  line-height: 40px;
+  text-align: center;
+}
+
+.example-chips {
+  display: flex;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  justify-content: center;
+  max-width: 720px;
+}
+
+.example-chip {
+  min-height: 44px;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+  border: none;
+  font-size: 14px;
+  color: var(--ink-muted);
+}
+.example-chip:hover {
+  background: var(--surface-raised);
+  color: var(--ink);
+}
+
+.opening-composer {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 14px;
+  display: flex;
+  justify-content: center;
+  padding: 0 var(--space-5);
+}
+
+.connect-card {
+  width: min(736px, 100%);
+  background: var(--surface-raised);
+  border-radius: 20px;
+  padding: 22px var(--space-5);
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  box-shadow: var(--shadow-card);
+}
+
+.connect-card-text {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.connect-card-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.connect-card-body {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--ink-muted);
+}
+
+.connect-card-btn {
+  min-height: 44px;
+  padding: 0 22px;
+  border-radius: var(--radius-xl);
+  font-size: 15px;
+  white-space: nowrap;
+  flex: none;
+}
+
+/* Composer (every chat field) */
+
+.composer-shell {
+  width: min(736px, 100%);
+  position: relative;
+}
+
+.composer-toprow {
+  margin: 0 var(--space-3);
+  background: var(--surface);
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  padding: 10px var(--space-4) 18px;
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+
+.composer-context-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--line);
+  flex: none;
+}
+.status-dot-ok {
+  background: var(--success);
+}
+
+.composer-card {
+  position: relative;
+  background: var(--surface-raised);
+  border-radius: 20px;
+  padding: 14px;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-1);
+  box-shadow: var(--shadow-card);
+}
+.composer-card-main {
+  margin-top: -10px;
+  box-shadow: var(--shadow-modal);
+  column-gap: var(--space-1);
+  row-gap: 14px;
+}
+.composer-card-main .composer-area {
+  order: 1;
+  flex: 1 1 100%;
+}
+.composer-card-main .composer-attach {
+  order: 2;
+}
+.composer-card-main .composer-actions {
+  order: 3;
+  flex: 1;
+}
+/* No focus highlight around the composer card: clicking into it
+   shows no outline or ring; the text caret is the indicator. */
+
+.conversation-composer .composer-card,
+.gallery-composer .composer-card {
+  border-radius: var(--radius-xl);
+  padding: var(--space-2);
+  box-shadow: var(--shadow-card);
+}
+.conversation-composer .composer-area,
+.gallery-composer .composer-area {
+  line-height: 24px;
+  padding: 10px 0;
+}
+.conversation-composer .composer-actions,
+.gallery-composer .composer-actions {
+  min-height: 0;
+}
+
+.composer-area {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  resize: none;
+  background: transparent;
+  font-size: 15px;
+  line-height: 22px;
+  color: var(--ink);
+  padding: 0 var(--space-1);
+  max-height: 144px;
+}
+.composer-area::placeholder {
+  color: var(--ink-muted);
+}
+.composer-area:focus-visible {
+  /* No frame while typing — neither inner nor outer. */
+  outline: none;
+}
+
+.composer-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 48px;
+}
+
+.composer-spacer {
+  flex: 1;
+}
+
+.composer-attach {
+  margin-left: -8px;
+  width: 48px;
+  height: 48px;
+  border-radius: var(--radius-xl);
+  flex: none;
+}
+.conversation-composer .composer-attach,
+.gallery-composer .composer-attach {
+  margin-left: 0;
+  width: 44px;
+  height: 44px;
+}
+
+.composer-send {
+  width: 48px;
+  height: 48px;
+  border-radius: var(--radius-xl);
+  background: var(--accent);
+  color: var(--accent-ink);
+  flex: none;
+}
+.composer-send:hover:not(:disabled) {
+  background: var(--accent);
+  opacity: 0.88;
+}
+.composer-send:disabled {
+  background: var(--surface);
+  color: var(--ink-muted);
+  opacity: 1;
+}
+.conversation-composer .composer-send,
+.gallery-composer .composer-send {
+  width: 44px;
+  height: 44px;
+}
+
+.composer-stop {
+  min-height: 44px;
+  height: 44px;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  flex: none;
+}
+
+.conversation-composer {
+  flex: none;
+  padding: var(--space-3) 40px var(--space-5);
+  display: flex;
+  justify-content: center;
+}
+.conversation-composer .composer-shell {
+  width: min(760px, 100%);
+}
+
+/* Conversation */
+
+.transcript {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  justify-content: center;
+  padding: var(--space-5) 40px 0;
+}
+
+.transcript-column {
+  width: min(760px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding-bottom: var(--space-4);
+}
+
+.message {
+  font-size: 15px;
+  line-height: 22px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.user-message {
+  align-self: flex-end;
+  max-width: 520px;
+  background: var(--accent-soft);
+  border-radius: var(--radius-lg) var(--radius-lg) var(--space-1) var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
+}
+
+.assistant-message {
+  align-self: flex-start;
+  max-width: 640px;
+  line-height: 23px;
+  padding: 0;
+}
+
+.badge {
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--surface-raised);
+  color: var(--ink-muted);
+  border-radius: var(--radius-md);
+  padding: 3px var(--space-3);
+  white-space: nowrap;
+}
+.badge-success {
+  color: var(--success);
+  background: var(--accent-soft);
+}
+.badge-warning {
+  color: var(--warning);
+}
+.badge-muted {
+  color: var(--ink-muted);
+}
+
+/* Brief card */
+
+.brief-card {
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4) 18px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  box-shadow: var(--shadow-card);
+}
+
+.brief-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.brief-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.brief-making {
+  margin: 0;
+  font-size: 14px;
+  color: var(--ink-muted);
+}
+
+.brief-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2) var(--space-5);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.brief-cell-label {
+  color: var(--ink-muted);
+}
+
+.brief-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+.brief-field input,
+.brief-field textarea {
+  width: 100%;
+  background: var(--surface-raised);
+  color: var(--ink);
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+  font-size: 14px;
+  line-height: 20px;
+  border: none;
+  resize: vertical;
+}
+
+.brief-row {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.brief-row .brief-field {
+  flex: 1;
+  min-width: 110px;
+}
+
+.brief-actions {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  margin-top: var(--space-1);
+}
+
+/* Reference image card */
+
+.reference-card {
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: 14px;
+  display: flex;
+  gap: 18px;
+  box-shadow: var(--shadow-card);
+}
+
+.reference-thumb {
+  width: 236px;
+  height: 168px;
+  flex: none;
+  border-radius: var(--radius-md);
+  background: var(--podium);
+  padding: 0;
+  border: none;
+  overflow: hidden;
+  display: flex;
+}
+.reference-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.reference-thumb:hover {
+  background: var(--podium);
+}
+
+.reference-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  justify-content: center;
+}
+
+.reference-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.reference-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.reference-note {
+  margin: 0;
+  font-size: 14px;
+  line-height: 21px;
+  color: var(--ink-muted);
+}
+.reference-error {
+  color: var(--danger);
+}
+
+.reference-actions {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  margin-top: var(--space-1);
+  flex-wrap: wrap;
+}
+
+.reference-versions {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.silhouette {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  overflow: hidden;
+  background: var(--surface-raised);
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--radius-md);
+}
+.silhouette::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--accent-soft);
+  animation: molly-pulse 1.8s ease-in-out infinite;
+}
+.silhouette-static::after {
+  animation: none;
+  opacity: 0.35;
+}
+
+/* Job card + connection banner */
+
+.job-card {
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: 14px var(--space-4);
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  box-shadow: var(--shadow-card);
+}
+
+.job-dots {
+  display: flex;
+  gap: var(--space-1);
+  flex: none;
+}
+.job-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+.job-dot:nth-child(2) {
+  animation-delay: 0.2s;
+}
+.job-dot:nth-child(3) {
+  animation-delay: 0.4s;
+}
+.job-dots .job-dot {
+  animation: molly-pulse 1.4s ease-in-out infinite;
+}
+
+.job-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.job-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+.job-stage {
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.job-bar {
+  display: block;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--line);
+  overflow: hidden;
+  margin-top: var(--space-2);
+  position: relative;
+}
+.job-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--running);
+  border-radius: var(--radius-pill);
+}
+.job-bar-slide {
+  display: block;
+  height: 100%;
+  width: 40%;
+  background: var(--running);
+  border-radius: var(--radius-pill);
+  animation: molly-slide 1.6s ease-in-out infinite;
+}
+
+.connection-banner {
+  /* Sized to its content: in the transcript column this must not
+     grow with the leftover column height (flex: 1 made a giant
+     empty card). Inside a job row it grows horizontally instead. */
+  flex: none;
+  min-width: 0;
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  box-shadow: var(--shadow-card);
+}
+.job-card .connection-banner {
+  flex: 1;
+  background: transparent;
+  padding: 0;
+  box-shadow: none;
+}
+/* Plain notices (no button) wear the same card as the banners
+   above, so every similar card in the transcript matches. */
+.notice-message {
+  align-self: stretch;
+  max-width: none;
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+  box-shadow: var(--shadow-card);
+  color: var(--ink-muted);
+  font-size: 14px;
+  line-height: 21px;
+}
+.transcript-column > .connection-banner {
+  align-self: stretch;
+}
+
+.connection-banner-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.connection-banner-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+.connection-banner-title.tone-warning {
+  color: var(--warning);
+}
+.connection-banner-title.tone-danger {
+  color: var(--danger);
+}
+.connection-banner-title.tone-info {
+  color: var(--running);
+}
+.connection-banner-message {
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--ink-muted);
+}
+
+@keyframes molly-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+@keyframes molly-slide {
+  0% {
+    margin-left: -40%;
+  }
+  100% {
+    margin-left: 100%;
+  }
+}
+
+/* Screens shared */
+
+.screen-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-weight: 500;
+  font-size: 24px;
+  line-height: 32px;
+}
+
+.screen-muted {
+  color: var(--ink-muted);
+  font-size: 14px;
+}
+
+.pill-tabs {
+  display: flex;
+  gap: var(--space-1);
+}
+.pill-tab {
+  min-height: 44px;
+  padding: 0 18px;
+  border-radius: 22px;
+  background: transparent;
+  border: none;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+.pill-tab:hover {
+  background: var(--surface);
+  color: var(--ink);
+}
+.pill-tab.active {
+  background: var(--surface-raised);
+  color: var(--ink);
+}
+
+/* Settings */
+
+.settings-screen {
+  /* Fixed header on top, scrolling cards below (see
+     .settings-scroll): the head never scrolls away, and the
+     scrollbar only spans the card area under it, at the panel's
+     right edge. No separator line under the head — spacing and
+     tone set it apart. Full-bleed width so the scroll area's
+     right edge is the panel edge; the centred 1000px column
+     (plus side padding) lives on the head and scroll children. */
+  padding-top: var(--space-6);
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  height: 100%;
+  min-height: 0;
+  width: 100%;
+}
+
+.settings-head {
+  flex: none;
+  width: min(calc(1000px + var(--space-7) * 2), 100%);
+  margin-inline: auto;
+  padding-inline: var(--space-7);
+}
+
+/* The card area that scrolls under the fixed header. Its right
+   edge is the panel edge, so the scrollbar sits there; cards
+   are centred in the padded content box. The bottom space
+   below the last card equals the gap between cards (the
+   ::after item below, since container bottom padding is
+   clipped at full scroll in a flex scroll container). */
+.settings-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding-inline: var(--space-7);
+}
+.settings-scroll > * {
+  width: min(1000px, 100%);
+  margin-inline: auto;
+}
+.settings-scroll::after {
+  content: "";
+  flex: none;
+  height: var(--space-5);
+  margin-top: calc(var(--space-5) * -1);
+}
+
+
+.settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+}
+
+.settings-intro {
+  margin: 0;
+  margin-inline: auto;
+  font-size: 15px;
+  line-height: 22px;
+  color: var(--ink-muted);
+  max-width: 1000px;
+}
+
+.model-card {
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4) 20px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  max-width: 1000px;
+  box-shadow: var(--shadow-card);
+}
+
+.model-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.model-card-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+.model-card-subtitle {
+  margin: 2px 0 0;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+.model-card-intro {
+  margin: 0;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--ink-muted);
+}
+.model-card-note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--ink-muted);
+  background: var(--bg);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+}
+
+.model-fields {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-3) var(--space-4);
+}
+
+.model-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.model-field label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+.model-field input,
+.model-field select,
+.model-manual-input {
+  background: var(--bg);
+  color: var(--ink);
+  min-height: 44px;
+  width: 100%;
+  border-radius: var(--radius-md);
+  padding: 0 14px;
+  font-size: 14px;
+  border: none;
+}
+.model-field-hint {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.model-field-hint input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  min-height: 0;
+  padding: 0;
+  margin-right: 4px;
+  vertical-align: -2px;
+}
+
+.model-card-tools {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  flex-wrap: wrap;
+}
+.model-manual-input {
+  flex: 1;
+  min-width: 160px;
+  width: auto;
+}
+
+.model-card-status {
+  margin: 0;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--ink-muted);
+}
+
+.model-card-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.model-card-actions-left,
+.model-card-actions-right {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+/* Appearance themes */
+
+.theme-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-4);
+  max-width: 1000px;
+}
+
+.theme-card {
+  text-align: left;
+  padding: var(--space-3);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--ink);
+  border: none;
+  display: flex;
+  flex-direction: column;
+  box-shadow: var(--shadow-card);
+  width: 100%;
+}
+.theme-card:hover {
+  background: var(--surface);
+}
+.theme-card.selected {
+  box-shadow: inset 0 0 0 2px var(--accent), var(--shadow-card);
+}
+
+.theme-preview {
+  height: 130px;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  display: flex;
+  width: 100%;
+}
+.theme-preview-rail {
+  width: 30px;
+  flex: none;
+}
+.theme-preview-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: var(--space-3);
+  min-width: 0;
+}
+.theme-preview-bubble {
+  width: 60%;
+  height: 22px;
+  border-radius: var(--radius-sm);
+}
+.theme-preview-composer {
+  height: 28px;
+  border-radius: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 var(--space-1);
+}
+.theme-preview-send {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-pill);
+}
+
+.theme-card-labels {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-3) var(--space-1) var(--space-1);
+  width: 100%;
+}
+.theme-card-name {
+  font-size: 14px;
+  font-weight: 600;
+}
+.theme-card-note {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+/* Gallery */
+
+.gallery-screen {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.gallery-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 40px var(--space-7) var(--space-5);
+}
+.gallery-scroll .pill-tabs {
+  margin: 22px 0 28px;
+}
+
+.gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-4);
+}
+
+.gallery-tile {
+  position: relative;
+  aspect-ratio: 1 / 1;
+  border-radius: var(--radius-lg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border: none;
+  padding: 0;
+}
+.gallery-tile:hover {
+  background: var(--surface-raised);
+}
+.gallery-tile-image {
+  background: var(--surface);
+}
+.gallery-tile-image img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.gallery-tile-3d {
+  background: var(--podium);
+  color: var(--ink-muted);
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.gallery-tile-3d:hover {
+  background: var(--podium);
+  color: var(--ink);
+}
+
+.gallery-badge {
+  position: absolute;
+  left: var(--space-3);
+  top: var(--space-3);
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--bg);
+  color: var(--ink);
+  border-radius: var(--radius-md);
+  padding: 3px var(--space-3);
+  z-index: 1;
+}
+
+.gallery-tile-caption {
+  position: absolute;
+  left: var(--space-3);
+  right: var(--space-3);
+  bottom: var(--space-3);
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  background: var(--podium);
+  opacity: 0.88;
+  border-radius: var(--radius-sm);
+  padding: var(--space-1) var(--space-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gallery-tile-3d .gallery-tile-caption {
+  position: static;
+  background: transparent;
+  opacity: 1;
+  text-align: center;
+}
+
+.gallery-composer {
+  flex: none;
+  padding: var(--space-3) var(--space-5) 20px;
+  display: flex;
+  justify-content: center;
+}
+.gallery-composer .composer-shell {
+  width: min(640px, 100%);
+}
+
+.empty-state {
+  margin-top: var(--space-7);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-3);
+  text-align: center;
+  color: var(--ink-muted);
+}
+.empty-state-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.empty-state-text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 21px;
+  max-width: 420px;
+}
+
+/* Podium */
+
+.podium {
+  flex: 0 1 var(--podium-w, 560px);
+  min-width: 320px;
+  min-height: 0;
+  height: calc(100vh - var(--space-2) * 2);
+  margin: var(--space-2) var(--space-2) var(--space-2) 0;
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--podium);
+  position: relative;
+  display: flex;
+}
+
+.podium-full {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.podium-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+}
+.viewer-host {
+  position: absolute;
+  inset: 0;
+}
+
+.podium-topbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 5;
+  padding: var(--space-3) var(--space-3) 0 20px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  pointer-events: none;
+}
+.podium-topbar > * {
+  pointer-events: auto;
+}
+
+.podium-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.podium-name {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 44px;
+  color: var(--ink);
+  text-shadow: 0 1px 10px var(--podium);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.podium-meta {
+  font-size: 12px;
+  color: var(--ink-muted);
+  text-shadow: 0 1px 8px var(--podium);
+}
+
+.podium-name-pill {
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  font-size: 14px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  color: var(--ink);
+}
+
+.podium-top-actions {
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+
+.podium-float-btn {
+  min-height: 44px;
+  padding: 0 var(--space-3);
+  border-radius: 22px;
+  background: transparent;
+  border: none;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  text-shadow: 0 1px 8px var(--podium);
+}
+.podium-float-btn:hover {
+  background: var(--surface-raised);
+}
+.podium-version-btn {
+  padding: 0 14px 0 18px;
+}
+.version-picker {
+  position: relative;
+}
+.version-menu {
+  position: absolute;
+  top: calc(100% + var(--space-2));
+  right: 0;
+  z-index: 6;
+  min-width: 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--surface-raised);
+  border-radius: var(--radius-lg);
+  padding: var(--space-2);
+  box-shadow: var(--shadow-modal);
+}
+.version-menu button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  background: transparent;
+  border: none;
+  color: var(--ink);
+  text-align: left;
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  font-weight: 500;
+}
+.version-menu button:hover {
+  background: var(--surface);
+}
+.version-menu button.selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.version-menu-meta {
+  font-size: 12px;
+  color: var(--ink-muted);
+  font-weight: 400;
+}
+
+/* Empty state: the white surface fills the podium panel exactly
+   (flush on every side, clipped by the panel's radius), so the
+   podium card is the same height as the main chat card — just as
+   the viewer fills the panel when an asset exists. The message
+   centres on it; the topbar buttons float over it. */
+.podium-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  z-index: 2;
+  pointer-events: none;
+}
+.podium-empty-card {
+  flex: 1;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  text-align: center;
+  padding: var(--space-5);
+}
+.podium-empty-icon {
+  color: var(--ink-muted);
+  display: flex;
+}
+.podium-empty-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.podium-empty-text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 21px;
+  color: var(--ink-muted);
+  max-width: 320px;
+}
+
+.podium-controls {
+  position: absolute;
+  left: var(--space-4);
+  right: var(--space-4);
+  bottom: var(--space-4);
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  pointer-events: none;
+}
+.podium-controls > * {
+  pointer-events: auto;
+}
+
+.podium-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-3);
+}
+.podium-row .btn {
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-card);
+}
+.podium-row .btn-primary {
+  background: var(--accent);
+}
+.podium-export {
+  min-height: 48px;
+  padding: 0 22px;
+  border-radius: var(--radius-xl);
+  font-size: 15px;
+}
+
+.export-confirmation {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  justify-content: center;
+  background: var(--surface-raised);
+  color: var(--ink);
+  border-radius: var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
+  font-size: 14px;
+  line-height: 20px;
+  box-shadow: var(--shadow-card);
+}
+
+.hud {
+  position: absolute;
+  left: var(--space-4);
+  bottom: 120px;
+  z-index: 3;
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+  font-size: 13px;
+  line-height: 18px;
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+}
+
+/* Image modal */
+
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: var(--podium);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+  padding: var(--space-5);
+  overflow-y: auto;
+}
+
+.modal-panel {
+  /* Centering via auto margins: centered when it fits, flush with
+     the overlay's top padding (and scroll-reachable) when tall. */
+  margin: auto;
+  width: min(1120px, 100%);
+  height: min(720px, calc(100vh - 48px));
+  background: var(--surface);
+  border-radius: 20px;
+  display: flex;
+  overflow: hidden;
+  box-shadow: var(--shadow-modal);
+}
+
+.modal-left {
+  flex: 1;
+  min-width: 0;
+  background: var(--podium);
+  display: flex;
+  flex-direction: column;
+}
+
+.modal-left-head {
+  min-height: 56px;
+  padding: 0 var(--space-4) 0 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.modal-left-title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.modal-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.modal-left-actions {
+  display: flex;
+  gap: var(--space-1);
+  align-items: center;
+}
+.modal-mark-btn,
+.modal-version-btn {
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: var(--radius-md);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.modal-frame-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 20px;
+}
+
+.modal-frame {
+  position: relative;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--surface-raised);
+  touch-action: none;
+  cursor: crosshair;
+  display: inline-block;
+  max-width: 100%;
+}
+.modal-frame img {
+  display: block;
+  max-width: 100%;
+  max-height: min(480px, 58vh);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+}
+
+.modal-silhouette {
+  width: min(620px, 78vw);
+  height: min(440px, 55vh);
+}
+
+.region-box {
+  position: absolute;
+  background: var(--accent-soft);
+  opacity: 0.85;
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+  border-radius: var(--radius-md);
+  pointer-events: none;
+}
+.region-badge {
+  position: absolute;
+  top: -10px;
+  right: -10px;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 11px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.modal-hint {
+  min-height: 48px;
+  padding: 0 20px;
+  display: flex;
+  align-items: center;
+  font-size: 13px;
+  color: var(--ink-muted);
+  margin: 0;
+  flex: none;
+}
+
+.modal-right {
+  width: 340px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  padding: 20px;
+  gap: 14px;
+  background: var(--surface);
+  overflow-y: auto;
+}
+
+.modal-right-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.modal-comment-title {
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 500;
+}
+.modal-close {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-md);
+}
+
+.modal-marked {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+.marked-badge {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 11px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.modal-field {
+  font-size: 13px;
+  font-weight: 600;
+}
+.modal-textarea {
+  width: 100%;
+  background: var(--bg);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+  font-size: 15px;
+  line-height: 22px;
+  color: var(--ink);
+  resize: none;
+  border: none;
+}
+.modal-info {
+  margin: 0;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--ink-muted);
+  background: var(--bg);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+}
+.modal-spacer {
+  flex: 1;
+}
+.modal-send {
+  min-height: 48px;
+  border-radius: var(--radius-md);
+  font-size: 15px;
+  width: 100%;
+}
+.modal-approve,
+.modal-cancel {
+  min-height: 44px;
+  border-radius: var(--radius-md);
+  width: 100%;
+}
+
+/* Responsive down to the 900x600 minimum window */
+
+@media (max-width: 1100px) {
+  /* Expanded sidebar only: a collapsed rail keeps its 52px width
+     at these widths too (.sidebar-collapsed sets it, and this
+     later block must not override it). */
+  .sidebar:not(.sidebar-collapsed) {
+    width: min(var(--sidebar-w, 320px), 260px);
+  }
+  .app-shell.podium-open .sidebar:not(.sidebar-collapsed) {
+    width: min(var(--sidebar-w, 320px), 232px);
+  }
+  .podium {
+    flex-basis: min(var(--podium-w, 560px), 440px);
+  }
+  .theme-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .model-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .gallery-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 1024px) {
+  /* Rail only: the chat list would starve the main panel and podium.
+     (After the 1100px block so its sidebar widths do not win.) */
+  .sidebar,
+  .app-shell.podium-open .sidebar {
+    width: 52px;
+  }
+  .sidebar .chat-list-panel,
+  .sidebar .rail-separator {
+    display: none;
+  }
+  /* Chat history stays reachable: the rail gains a Chats button
+     that opens the panel as a drawer over the main area. */
+  .rail-chats-btn {
+    display: flex;
+  }
+  .sidebar.chats-open .chat-list-panel {
+    display: flex;
+    position: absolute;
+    left: 52px;
+    top: 0;
+    bottom: 0;
+    width: min(280px, calc(100vw - 52px));
+    z-index: 60;
+    background: var(--surface-raised);
+  }
+  .panel-resize-handle {
+    display: none;
+  }
+  /* Share the small window: neither the chat nor the podium is
+     squeezed below a usable width at the 900px minimum. */
+  .main-panel {
+    min-width: 260px;
+  }
+  .podium {
+    min-width: 300px;
+    flex-basis: min(var(--podium-w, 560px), 340px);
+  }
+  /* Split view only: the preset row would wrap into the gizmo's
+     corner there, while orbit and the gizmo remain. In full view
+     the podium has the whole width, so presets and Fit to model
+     stay visible at this width. */
+  .app-shell:not(.podium-full) .podium-views {
+    display: none;
+  }
+}
+
+@media (max-width: 900px) {
+  .settings-screen {
+    padding-top: var(--space-5);
+  }
+  .settings-head,
+  .settings-scroll {
+    padding-inline: var(--space-5);
+  }
+  .gallery-scroll {
+    padding: 28px var(--space-5) var(--space-4);
+  }
+  .gallery-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .transcript {
+    padding: var(--space-5) var(--space-4) 0;
+  }
+  .conversation-composer {
+    padding: var(--space-3) var(--space-4) var(--space-4);
+  }
+  .reference-card {
+    flex-direction: column;
+  }
+  .reference-thumb {
+    width: 100%;
+    height: 180px;
+  }
+  .brief-grid {
+    grid-template-columns: 1fr;
+  }
+  .modal-panel {
+    flex-direction: column;
+    height: auto;
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
+  }
+  .modal-right {
+    width: 100%;
+  }
+  .modal-left {
+    min-height: 320px;
+  }
+  .opening-center {
+    padding: 0 var(--space-5) 150px;
+  }
+  .connect-card {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+/* Reduced motion: pulses and slides stop. */
+
+@media (prefers-reduced-motion: no-preference) {
+  .btn,
+  .icon-btn,
+  .rail-btn,
+  .chat-row,
+  .pill-tab,
+  .theme-card {
+    transition: background-color 120ms ease-in-out, color 120ms ease-in-out;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
