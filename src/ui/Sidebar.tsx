@@ -106,10 +106,10 @@ export default function Sidebar(props: Props) {
           >
             <PanelIcon size={18} />
           </button>
-          {railButton("Home", screen === "chat", onHome, <HomeIcon size={20} />)}
-          {railButton("Gallery", screen === "gallery", onGallery, <GalleryIcon size={20} />)}
+          {railButton("Home", screen === "chat", onHome, <HomeIcon size={24} />)}
+          {railButton("Gallery", screen === "gallery", onGallery, <GalleryIcon size={24} />)}
           <div className="rail-spacer" />
-          {railButton("Settings", screen === "settings", onSettings, <SettingsIcon size={20} />)}
+          {railButton("Settings", screen === "settings", onSettings, <SettingsIcon size={24} />)}
         </div>
       </nav>
     );
@@ -127,10 +127,10 @@ export default function Sidebar(props: Props) {
   return (
     <div className="sidebar">
       <nav className="rail" aria-label="Sections">
-        {railButton("Home", screen === "chat", onHome, <HomeIcon size={20} />)}
-        {railButton("Gallery", screen === "gallery", onGallery, <GalleryIcon size={20} />)}
+        {railButton("Home", screen === "chat", onHome, <HomeIcon size={24} />)}
+        {railButton("Gallery", screen === "gallery", onGallery, <GalleryIcon size={24} />)}
         <div className="rail-spacer" />
-        {railButton("Settings", screen === "settings", onSettings, <SettingsIcon size={20} />)}
+        {railButton("Settings", screen === "settings", onSettings, <SettingsIcon size={24} />)}
       </nav>
       <div className="rail-separator" role="separator" aria-orientation="vertical" aria-hidden="true" />
       <div className="chat-list-panel">
