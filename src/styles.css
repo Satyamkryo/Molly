@@ -636,9 +636,8 @@ body.panel-resizing * {
   order: 3;
   flex: 1;
 }
-.composer-card:focus-within {
-  box-shadow: var(--shadow-modal), 0 0 0 2px var(--accent);
-}
+/* No focus highlight around the composer card: clicking into it
+   shows no outline or ring; the text caret is the indicator. */
 
 .conversation-composer .composer-card,
 .gallery-composer .composer-card {
@@ -673,8 +672,7 @@ body.panel-resizing * {
   color: var(--ink-muted);
 }
 .composer-area:focus-visible {
-  /* No inner frame while typing: the composer card's own
-     :focus-within ring is the focus indicator. */
+  /* No frame while typing — neither inner nor outer. */
   outline: none;
 }
 
