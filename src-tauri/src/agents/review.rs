@@ -1066,12 +1066,18 @@ impl Reviewer for CreatorReviewer {
                                  does not cover a second look"
                                 .to_string())
                         } else {
-                            tokens_used += repair_estimate;
-                            release_tokens.store(tokens_used, Ordering::SeqCst);
+                            // The repair estimate stays reserved for
+                            // admission (above) but is not yet incurred:
+                            // only add it once the repair collector
+                            // actually runs. If cancellation makes the
+                            // collector return before the provider
+                            // starts, the repair prompt/images are not
+                            // charged.
                             match collect_reply_cancellable(&self.provider, &repair, cancelled)
                                 .await
                             {
                                 Ok(second_text) => {
+                                    tokens_used += repair_estimate;
                                     tokens_used += estimate_tokens(&second_text);
                                     release_tokens.store(tokens_used, Ordering::SeqCst);
                                     parse(&second_text)

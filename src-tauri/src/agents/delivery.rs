@@ -216,8 +216,32 @@ impl ConversationState {
     /// snapshot for the same card/job that this newer update
     /// supersedes — held starts and every non-progress event are
     /// preserved, so only the latest progress per target replays
-    /// on release.
-    fn push_held(&mut self, event: DeliveryEvent) {
+    /// on release. A newer progress without a percentage carries
+    /// forward the latest queued percentage for that target, so a
+    /// stage-only update never steps the bar backwards.
+    fn push_held(&mut self, mut event: DeliveryEvent) {
+        if let DeliveryKind::Progress { percent: None, .. } = &event.kind {
+            let latest = self
+                .held
+                .iter()
+                .rev()
+                .filter_map(|held| match &held.kind {
+                    DeliveryKind::Progress {
+                        percent: Some(p), ..
+                    } if (held.card_id.is_some() && held.card_id == event.card_id)
+                        || (held.job_id.is_some() && held.job_id == event.job_id) =>
+                    {
+                        Some(*p)
+                    }
+                    _ => None,
+                })
+                .next();
+            if let (Some(carried), DeliveryKind::Progress { percent, .. }) =
+                (latest, &mut event.kind)
+            {
+                *percent = Some(carried);
+            }
+        }
         if matches!(event.kind, DeliveryKind::Progress { .. }) {
             self.held.retain(|held| {
                 !(matches!(held.kind, DeliveryKind::Progress { .. })

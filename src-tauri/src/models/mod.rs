@@ -113,9 +113,14 @@ fn map_has_image(value: &Value) -> Option<bool> {
             || lower == "image"
             || (lower.contains("image") && lower.contains("input"));
         if input_scoped {
-            saw_image_key = true;
-            if val.as_bool() == Some(true) {
-                return Some(true);
+            // Only a real boolean counts as a report: explicit
+            // `false` is "reported text-only", while null and other
+            // non-boolean values are unknown, not a report.
+            if val.as_bool().is_some() {
+                saw_image_key = true;
+                if val.as_bool() == Some(true) {
+                    return Some(true);
+                }
             }
         }
     }
@@ -262,14 +267,16 @@ fn value_reports_word(value: &Value, words: &[&str]) -> Option<bool> {
         // Object keys count only when output-scoped (or the exact
         // direction-neutral word): an input-only key such as
         // `image_input` in a capabilities object must never mark
-        // a model as an image *generator*.
+        // a model as an image *generator*. Only a real boolean
+        // counts as a report: explicit `false` is reported,
+        // while null and other non-boolean values are unknown.
         let mut saw_word = false;
         for (key, val) in obj {
             let lower = key.trim().to_lowercase();
             let output_scoped = words
                 .iter()
                 .any(|w| lower == *w || (lower.contains(w) && lower.contains("output")));
-            if output_scoped {
+            if output_scoped && val.as_bool().is_some() {
                 saw_word = true;
                 if val.as_bool() == Some(true) {
                     return Some(true);

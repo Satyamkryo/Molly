@@ -270,16 +270,25 @@ fn replace_assignment_values(text: &str) -> (String, bool) {
             let value = &text[start..i];
             let core = &value[trim_token_edges(value).0..trim_token_edges(value).1];
             let min_len = if is_bearer { 6 } else { 4 };
-            let overlaps = ranges.iter().any(|&(s, e)| start < e && s < i);
+            // Ranges stay ordered by start offset: binary-search the
+            // insertion point and check only its predecessor and
+            // successor. Earlier (higher-priority) markers win, since
+            // their ranges are already stored and block overlapping
+            // later ones.
+            let pos = ranges
+                .binary_search_by_key(&start, |(s, _)| *s)
+                .unwrap_or_else(|p| p);
+            let overlaps =
+                (pos > 0 && ranges[pos - 1].1 > start) || (pos < ranges.len() && ranges[pos].0 < i);
             if core.len() >= min_len && !core.eq_ignore_ascii_case(SECRET_REMOVED) && !overlaps {
-                ranges.push((start, i));
+                ranges.insert(pos, (start, i));
             }
         }
     }
     if ranges.is_empty() {
         return (text.to_string(), false);
     }
-    ranges.sort_unstable();
+    // Already ordered by start (insertion invariant above).
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     for (start, end) in ranges {

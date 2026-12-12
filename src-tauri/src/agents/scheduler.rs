@@ -253,12 +253,20 @@ impl LlmScheduler {
     pub fn replace_reservation(&self, ticket: &Ticket, tokens: i64) -> bool {
         let tokens = tokens.max(0);
         let mut state = self.state.lock().expect("scheduler poisoned");
-        if Self::check_budget_locked(&state, &ticket.scope, tokens, 0, Some(ticket.seq)).is_err() {
+        // Only the currently running ticket with a live reservation
+        // may be replaced: a finished ticket must not resurrect one.
+        // The stored scope wins over the caller's copy so a stale
+        // scope cannot widen the budget check.
+        if state.running != Some(ticket.seq) {
             return false;
         }
-        state
-            .reserved
-            .insert(ticket.seq, (ticket.scope.clone(), tokens));
+        let Some((stored_scope, _)) = state.reserved.get(&ticket.seq).cloned() else {
+            return false;
+        };
+        if Self::check_budget_locked(&state, &stored_scope, tokens, 0, Some(ticket.seq)).is_err() {
+            return false;
+        }
+        state.reserved.insert(ticket.seq, (stored_scope, tokens));
         true
     }
 

@@ -1250,13 +1250,33 @@ fn set_export_dir(
     path: String,
 ) -> Result<ExportDirOutcome, String> {
     let trimmed = path.trim();
-    // Validate before saving: a path that already refers to a
-    // file can never be the export folder, and rejecting it
-    // leaves the existing setting unchanged.
-    if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
-        return Err(format!(
-            "{trimmed} is a file, not a folder. Choose a folder for exports."
-        ));
+    // Validate before saving: the path itself or its nearest
+    // existing ancestor must be a directory (a file, or a file as
+    // an ancestor, can never be the export folder). An empty path
+    // clears the setting; a path to a not-yet-created directory
+    // is allowed. Rejecting leaves the existing setting unchanged.
+    if !trimmed.is_empty() {
+        let candidate = std::path::Path::new(trimmed);
+        if candidate.is_file() {
+            return Err(format!(
+                "{trimmed} is a file, not a folder. Choose a folder for exports."
+            ));
+        }
+        let mut ancestor = candidate;
+        loop {
+            if ancestor.exists() {
+                if !ancestor.is_dir() {
+                    return Err(format!(
+                        "{trimmed} is inside a file, not a folder. Choose a folder for exports."
+                    ));
+                }
+                break;
+            }
+            match ancestor.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => ancestor = parent,
+                _ => break,
+            }
+        }
     }
     state
         .store
@@ -1763,11 +1783,25 @@ async fn connection_test_for(
         saved_id.as_deref().unwrap_or(""),
     )
     .await;
-    if result.ok && !result.models.is_empty() && saved_matches {
+    // Recheck after the network call: the saved profile may have
+    // changed (address, adapter, or deletion) while the test was
+    // in flight. Never overwrite the saved catalog from a stale
+    // match; the test result still returns to the form.
+    if result.ok && !result.models.is_empty() {
         if let Some(id) = &saved_id {
-            store
-                .replace_catalog(id, result.models.clone())
-                .map_err(|e| e.to_string())?;
+            let still_matches = store
+                .get_profile(id)
+                .map_err(|e| e.to_string())?
+                .is_some_and(|current| {
+                    net::normalize_base_url(&current.base_url)
+                        == net::normalize_base_url(&resolved_base)
+                        && current.adapter == resolved_adapter
+                });
+            if still_matches {
+                store
+                    .replace_catalog(id, result.models.clone())
+                    .map_err(|e| e.to_string())?;
+            }
         }
     }
     Ok(result)
@@ -2601,6 +2635,27 @@ mod tests {
     use super::*;
     use crate::clock::{Clock, FakeClock};
     use std::sync::Arc as StdArc;
+
+    #[test]
+    fn validate_picture_bytes_accepts_gif_and_webp_fixtures() {
+        use base64::Engine as _;
+        // Minimal 1x1 transparent GIF.
+        let gif = base64::engine::general_purpose::STANDARD
+            .decode("R0lGODlhAQABAIAAAP///////yH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==")
+            .expect("gif fixture");
+        assert_eq!(
+            validate_picture_bytes(&gif).expect("gif validates"),
+            "image/gif"
+        );
+        // Minimal 1x1 WebP (lossless).
+        let webp = base64::engine::general_purpose::STANDARD
+            .decode("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA")
+            .expect("webp fixture");
+        assert_eq!(
+            validate_picture_bytes(&webp).expect("webp validates"),
+            "image/webp"
+        );
+    }
 
     #[test]
     fn clean_chat_title_accepts_only_plain_short_titles() {

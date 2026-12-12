@@ -191,17 +191,16 @@ pub fn app_action_consented(action: &AppAction, user_text: &str) -> bool {
         }
         AppAction::SetTheme(id) => t.contains("theme") || t.contains(&id.to_lowercase()),
         AppAction::SwitchImageModel(model) => {
-            // Merely mentioning the model id is not consent: the
-            // user must ask to switch/use that specific model, or
-            // ask to switch the picture model in so many words.
+            // Merely mentioning the model id is not consent, and a
+            // generic "switch the picture model" is not consent to a
+            // specific model either: the user must ask to switch/use
+            // that specific model, otherwise confirmation is required.
             let wants_switch = t.contains("switch") || t.contains("change") || t.contains("use");
-            (wants_switch && t.contains(&model.to_lowercase()))
-                || (wants_switch && (t.contains("picture") || t.contains("image")))
+            wants_switch && t.contains(&model.to_lowercase())
         }
         AppAction::Switch3dModel(model) => {
             let wants_switch = t.contains("switch") || t.contains("change") || t.contains("use");
-            (wants_switch && t.contains(&model.to_lowercase()))
-                || (wants_switch && (t.contains("3d") || t.contains("model")))
+            wants_switch && t.contains(&model.to_lowercase())
         }
         AppAction::AddConnection(request) => {
             // The name, the address and the card must all be the
@@ -212,6 +211,11 @@ pub fn app_action_consented(action: &AppAction, user_text: &str) -> bool {
             // apart from the address itself, so an address like
             // https://images.example… cannot supply the card word
             // by substring.
+            // The address check is case-sensitive for path and
+            // query (a differently cased path is a different
+            // endpoint); scheme/host case differences are not
+            // accepted as the same endpoint here either.
+            let address_present = user_text.contains(&request.address);
             let spoken = t.replace(&request.address.to_lowercase(), " ");
             let card_named = match request.card.as_str() {
                 "chat" => spoken.contains("chat"),
@@ -226,7 +230,7 @@ pub fn app_action_consented(action: &AppAction, user_text: &str) -> bool {
                 || t.contains("connect")
                 || t.contains("new"))
                 && t.contains(&request.name.to_lowercase())
-                && t.contains(&request.address.to_lowercase())
+                && address_present
                 && card_named
         }
         AppAction::ReportStatus => {
@@ -1240,8 +1244,8 @@ impl ConversationCore {
                 // creation, card save) go through the same terminal
                 // handler as generation failures: the card settles
                 // failed with its previous version preserved, and
-                // CardMoved is emitted only after the updated card
-                // has actually been saved.
+                // CardMoved is emitted only after the version+card
+                // transaction below commits.
                 let persisted: Result<ImageCard, String> = (|| {
                     let mime = sniff_image_mime(&bytes).to_string();
                     let hash = self.store.store_blob(&bytes).map_err(|e| e.to_string())?;
@@ -1255,39 +1259,40 @@ impl ConversationCore {
                         }
                     };
                     let parent_version_id = edit.parent_version_id.clone();
-                    let version = self
-                        .store
-                        .create_version(NewVersion {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            asset_id: asset_id.clone(),
-                            workspace_id: workspace_id.clone(),
-                            parent_version_id,
-                            blob_hash: hash,
-                            kind: "image".to_string(),
-                            mime: mime.clone(),
-                            tool_id: "reference_image".to_string(),
-                            job_id: None,
-                            params_json: serde_json::json!({
-                                "prompt": artist_prompt,
-                                "localizedEdit": localized,
-                                "region": edit.region,
-                                "approved": false,
-                            })
-                            .to_string(),
-                            traits: Default::default(),
-                            byte_len: bytes.len() as i64,
-                            created_at_ms: crate::clock::system_now_ms(),
+                    let new_version = NewVersion {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        asset_id: asset_id.clone(),
+                        workspace_id: workspace_id.clone(),
+                        parent_version_id,
+                        blob_hash: hash,
+                        kind: "image".to_string(),
+                        mime: mime.clone(),
+                        tool_id: "reference_image".to_string(),
+                        job_id: None,
+                        params_json: serde_json::json!({
+                            "prompt": artist_prompt,
+                            "localizedEdit": localized,
+                            "region": edit.region,
+                            "approved": false,
                         })
-                        .map_err(|e| e.to_string())?;
-
+                        .to_string(),
+                        traits: Default::default(),
+                        byte_len: bytes.len() as i64,
+                        created_at_ms: crate::clock::system_now_ms(),
+                    };
                     current.asset_id = Some(asset_id);
-                    current.version_id = Some(version.id.clone());
+                    // The version id is known before the atomic
+                    // write, so the card update carries it; both
+                    // rows commit together or neither does.
+                    current.version_id = Some(new_version.id.clone());
                     current.state = "ready".to_string();
                     current.stage = "Reference image ready".to_string();
                     current.progress_percent = *seen_percent.lock().expect("lock");
                     current.updated_at_ms = crate::clock::system_now_ms();
+                    // One writer transaction: a failed card update
+                    // cannot leave the version visible in history.
                     self.store
-                        .upsert_image_card(&current)
+                        .persist_image_version_and_card(new_version, &current)
                         .map_err(|e| e.to_string())?;
                     Ok(current.clone())
                 })();
@@ -4576,9 +4581,12 @@ mod tests {
         let exported_rendered = render_views_for_glb_bytes(&exported_bytes, 128).await;
         let both_views = match (source_rendered, exported_rendered) {
             (Ok(source), Ok(exported)) => Some((source, exported)),
+            // Any other render failure fails the test, even when the
+            // other side simply has no adapter: skipping is only for
+            // adapter absence on its own.
+            (Err(RenderError::Other(msg)), _) => panic!("render source: {msg}"),
+            (_, Err(RenderError::Other(msg))) => panic!("render exported: {msg}"),
             (Err(RenderError::NoAdapter(_)), _) | (_, Err(RenderError::NoAdapter(_))) => None,
-            (Err(error), _) => panic!("render source: {error}"),
-            (_, Err(error)) => panic!("render exported: {error}"),
         };
         if let Some((source_views, exported_views)) = both_views {
             let front = |views: &[(ReviewView, Vec<u8>)]| {

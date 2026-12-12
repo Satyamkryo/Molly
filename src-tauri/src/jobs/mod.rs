@@ -622,13 +622,20 @@ impl JobEngine {
             }
             let snapshot_revision = job.revision;
             job.updated_at_ms = self.now();
-            if requeue {
+            if requeue && job.attempt < job.max_attempts {
                 job.status = JobStatus::Pending;
                 job.submission_unknown = false;
                 job.next_retry_at = Some(self.now());
             } else {
+                // No requeue requested, or attempts exhausted: settle
+                // terminally rather than committing a Pending job that
+                // could never be claimed past its cap.
                 job.status = JobStatus::Failed;
-                job.last_error = Some("submission status was unknown after a crash".to_string());
+                job.last_error = Some(if requeue {
+                    "that model request used up all its tries".to_string()
+                } else {
+                    "submission status was unknown after a crash".to_string()
+                });
                 job.next_retry_at = None;
             }
             if self.save_transition(

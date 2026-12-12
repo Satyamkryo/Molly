@@ -390,6 +390,18 @@ enum Request {
         card: ImageCard,
         reply: SyncSender<Result<()>>,
     },
+    /// Atomically persists one image version and its card update in
+    /// a single writer transaction: the version row and the card row
+    /// commit together, so a failed card save can never leave an
+    /// orphan version visible in history. `CardMoved` is emitted by
+    /// the caller only after this commits. Blobs stay outside (they
+    /// are content-addressed and reusable); assets are created
+    /// beforehand and cleaned up as empty on failure by the caller.
+    PersistImageVersion {
+        new_version: NewVersion,
+        card: ImageCard,
+        reply: SyncSender<Result<AssetVersion>>,
+    },
     ApproveImage {
         version_id: String,
         workspace_id: String,
@@ -617,7 +629,8 @@ impl Store {
              blob_hash, kind, mime, tool_id, job_id, params_json, traits_json, \
              byte_len, created_at, \
              CASE WHEN job_id IS NULL \
-                  OR EXISTS (SELECT 1 FROM jobs WHERE jobs.result_version_id = asset_versions.id) \
+                  OR EXISTS (SELECT 1 FROM jobs WHERE jobs.result_version_id = asset_versions.id \
+                             AND jobs.status = 'succeeded' AND jobs.tool_id = 'generate') \
                   THEN 1 ELSE 0 END \
              FROM asset_versions \
              WHERE asset_id = ?1 ORDER BY version_number",
@@ -654,7 +667,8 @@ impl Store {
              blob_hash, kind, mime, tool_id, job_id, params_json, traits_json, \
              byte_len, created_at, \
              CASE WHEN job_id IS NULL \
-                  OR EXISTS (SELECT 1 FROM jobs WHERE jobs.result_version_id = asset_versions.id) \
+                  OR EXISTS (SELECT 1 FROM jobs WHERE jobs.result_version_id = asset_versions.id \
+                             AND jobs.status = 'succeeded' AND jobs.tool_id = 'generate') \
                   THEN 1 ELSE 0 END \
              FROM asset_versions WHERE id = ?1",
             params![id],
@@ -1126,6 +1140,28 @@ impl Store {
         self.send(move |reply| Request::UpsertImageCard { card, reply })
     }
 
+    /// Atomically inserts one image version and updates its card in
+    /// a single writer transaction (see `Request::PersistImageVersion`).
+    pub fn persist_image_version_and_card(
+        &self,
+        new_version: NewVersion,
+        card: &ImageCard,
+    ) -> Result<AssetVersion> {
+        let card = card.clone();
+        self.send(move |reply| Request::PersistImageVersion {
+            new_version,
+            card,
+            reply,
+        })
+        .map(|mut version| {
+            version.path = self
+                .blob_path(&version.blob_hash)
+                .to_string_lossy()
+                .into_owned();
+            version
+        })
+    }
+
     fn row_to_image_card(row: &rusqlite::Row<'_>) -> rusqlite::Result<ImageCard> {
         Ok(ImageCard {
             id: row.get(0)?,
@@ -1475,7 +1511,7 @@ fn publish_version_in_writer(
     if !lease_valid {
         return Ok(None);
     }
-    let version = create_version_in_writer(&tx, new_version)?;
+    let mut version = create_version_in_writer(&tx, new_version)?;
     tx.execute(
         "UPDATE jobs SET status = 'succeeded', result_version_id = ?2, \
          lease_token = NULL, lease_expires_at = NULL, submission_unknown = 0, \
@@ -1495,6 +1531,9 @@ fn publish_version_in_writer(
         row_to_job,
     )?;
     tx.commit()?;
+    // A successfully published version is delivered: its own
+    // generation job completed with it as the result.
+    version.delivered = true;
     Ok(Some((version, job_row)))
 }
 
@@ -1932,6 +1971,43 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                     .map_err(StoreError::from);
                 let _ = reply.send(result);
             }
+            Request::PersistImageVersion {
+                new_version,
+                card,
+                reply,
+            } => {
+                let result: Result<AssetVersion> = (|| -> Result<AssetVersion> {
+                    let tx = conn.transaction().map_err(StoreError::from)?;
+                    let version = create_version_in_writer(&tx, &new_version)?;
+                    tx.execute(
+                        "INSERT INTO image_cards (id, workspace_id, asset_id, version_id, state, \
+                         stage, progress_percent, prompt, error, created_at, updated_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                         ON CONFLICT(id) DO UPDATE SET asset_id = excluded.asset_id, \
+                         version_id = excluded.version_id, state = excluded.state, \
+                         stage = excluded.stage, progress_percent = excluded.progress_percent, \
+                         prompt = excluded.prompt, error = excluded.error, \
+                         updated_at = excluded.updated_at",
+                        params![
+                            card.id,
+                            card.workspace_id,
+                            card.asset_id,
+                            card.version_id,
+                            card.state,
+                            card.stage,
+                            card.progress_percent,
+                            card.prompt,
+                            card.error,
+                            card.created_at_ms,
+                            card.updated_at_ms,
+                        ],
+                    )?;
+                    log_change(&tx, "image_card", &card.id, "upsert", card.updated_at_ms)?;
+                    tx.commit().map_err(StoreError::from)?;
+                    Ok(version)
+                })();
+                let _ = reply.send(result);
+            }
             Request::ApproveImage {
                 version_id,
                 workspace_id,
@@ -2070,9 +2146,11 @@ fn create_version_in_writer(conn: &Connection, new: &NewVersion) -> Result<Asset
         byte_len: new.byte_len,
         created_at_ms: new.created_at_ms,
         path: String::new(),
-        // Just inserted: no completed job has delivered it yet.
-        // The flag is computed on read (see `AssetVersion::delivered`).
-        delivered: false,
+        // Direct inserts (no job) are delivered by default; job-backed
+        // candidates become delivered only when their job succeeds
+        // (see the read-time `delivered` computation and the
+        // publication path that flips this to true).
+        delivered: new.job_id.is_none(),
     })
 }
 

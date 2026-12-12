@@ -675,18 +675,13 @@ pub async fn collect_reply_cancellable(
         // delivering tokens continuously would otherwise starve
         // the cancellation check forever.
         if cancelled.load(Ordering::SeqCst) {
-            if let Some(handle) = &task.0 {
-                handle.abort();
-            }
+            // `task` drops here, aborting the provider via its guard.
             return Err("cancelled".to_string());
         }
         tokio::select! {
             biased;
             _ = tokio::time::sleep(Duration::from_millis(20)) => {
                 if cancelled.load(Ordering::SeqCst) {
-                    if let Some(handle) = &task.0 {
-                        handle.abort();
-                    }
                     return Err("cancelled".to_string());
                 }
             }
@@ -698,9 +693,25 @@ pub async fn collect_reply_cancellable(
             }
         }
     }
-    let joined = match task.0.take() {
-        Some(handle) => handle.await,
-        None => Ok(Err("the reply stopped unexpectedly".to_string())),
+    // Join while keeping the provider handle inside its AbortOnDrop
+    // guard (awaited through a mutable reference) and while still
+    // observing cancellation: a cancel during the join aborts the
+    // provider instead of detaching it. This also covers a provider
+    // that closes its sender before stopping (rx `None` above while
+    // the task is still running).
+    let Some(handle) = task.0.as_mut() else {
+        return Ok(text);
+    };
+    let joined = tokio::select! {
+        biased;
+        _ = async {
+            while !cancelled.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        } => {
+            return Err("cancelled".to_string());
+        }
+        result = handle => result,
     };
     match joined {
         Ok(Ok(())) => Ok(text),
@@ -961,6 +972,51 @@ mod tests {
         )
         .await
         .expect("collector must abort promptly despite continuous tokens");
+        assert_eq!(outcome, Err("cancelled".to_string()));
+        let _ = canceller.await;
+    }
+
+    /// Closes its sender before stopping (drops `tx` without
+    /// returning yet): the collector must still join the provider
+    /// (cancellation during that join aborts it) rather than
+    /// detaching on an abandoned select branch.
+    struct SenderCloseProvider;
+
+    #[async_trait]
+    impl ChatStreamProvider for SenderCloseProvider {
+        async fn stream_reply(
+            &self,
+            _messages: &[ChatMessage],
+            tx: mpsc::Sender<String>,
+        ) -> Result<(), String> {
+            tx.send("partial".to_string())
+                .await
+                .map_err(|_| "closed".to_string())?;
+            // Close the sender while still working.
+            drop(tx);
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellable_collector_aborts_provider_that_closed_sender() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let provider: Arc<dyn ChatStreamProvider> = Arc::new(SenderCloseProvider);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flip = cancelled.clone();
+        let canceller = tokio::spawn(async move {
+            // Let the sender close (rx `None`) land first, so the
+            // collector is in its join; then cancel during the join.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            flip.store(true, Ordering::SeqCst);
+        });
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            collect_reply_cancellable(&provider, &[ChatMessage::user("hi")], &cancelled),
+        )
+        .await
+        .expect("join must not hang when the sender closed early");
         assert_eq!(outcome, Err("cancelled".to_string()));
         let _ = canceller.await;
     }

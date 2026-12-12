@@ -508,6 +508,10 @@ pub fn split_shared_generation_profiles(
 
 /// Plain display kind for one saved connection, as Molly may name
 /// it: chat, reference pictures, 3D models, or both picture kinds.
+/// A legacy no-role workflow profile answers only for 3D models
+/// (mirroring `resolve_image_profile`, which excludes unroled
+/// workflow profiles from the picture slot), so it displays as
+/// 3D-only rather than both.
 pub fn connection_display_kind(profile: &ConnectionProfile) -> &'static str {
     if profile.kind == KIND_CHAT {
         return "chat";
@@ -515,6 +519,8 @@ pub fn connection_display_kind(profile: &ConnectionProfile) -> &'static str {
     match profile_role(profile).as_deref() {
         Some("image") => "reference pictures",
         Some("model") => "3D models",
+        Some("both") => "reference pictures and 3D models",
+        _ if profile.adapter == ADAPTER_WORKFLOW => "3D models",
         _ => "reference pictures and 3D models",
     }
 }
