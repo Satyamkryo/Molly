@@ -156,6 +156,42 @@ describe("chat reducer delivery invariants", () => {
     expect(state.podiumOpen).toBe(true);
   });
 
+  it("leaves a finished job finished no matter which order the snapshot lands in", () => {
+    const started: DeliveryEvent = {
+      conversationId: "ws",
+      jobId: "job-race",
+      kind: { kind: "jobStarted", stage: "3D generation running in background" },
+    };
+    const done: DeliveryEvent = {
+      conversationId: "ws",
+      jobId: "job-race",
+      kind: { kind: "completed", versionId: "v1", opensPodium: false },
+    };
+    // Terminal first, stale running snapshot second: no running
+    // card may be resurrected (the finished id is remembered).
+    let late = chatReducer(initialChatState, { type: "delivery", event: done });
+    late = chatReducer(late, { type: "delivery", event: started });
+    expect(late.finishedJobIds).toContain("job-race");
+    expect(
+      late.items.some((i) => i.type === "job" && !i.done),
+    ).toBe(false);
+    // Running snapshot first, terminal second.
+    let early = chatReducer(initialChatState, { type: "delivery", event: started });
+    early = chatReducer(early, { type: "delivery", event: done });
+    let job = early.items.find((i) => i.type === "job");
+    expect(job?.type === "job" && job.done).toBe(true);
+    // A late error after completion cannot reopen the card either.
+    const failed: DeliveryEvent = {
+      conversationId: "ws",
+      jobId: "job-race",
+      kind: { kind: "error", message: "late failure" },
+    };
+    const afterError = chatReducer(early, { type: "delivery", event: failed });
+    job = afterError.items.find((i) => i.type === "job");
+    expect(job?.type === "job" && job.done).toBe(true);
+    expect(job?.type === "job" && job.error).not.toBe("late failure");
+  });
+
   it("opens the podium only when a completed event is delivered", () => {
     let state: ChatState = chatReducer(initialChatState, {
       type: "delivery",

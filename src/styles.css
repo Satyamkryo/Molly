@@ -71,8 +71,10 @@ button:disabled {
   cursor: default;
 }
 
+/* Keyboard focus uses the focus token (3:1 against bg and surface
+   in every theme); accent stays for fills only. */
 :focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 
@@ -236,7 +238,7 @@ button:disabled {
 }
 /* Keyboard focus on the sash stays visibly indicated. */
 .panel-resize-handle:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 body.panel-resizing,
@@ -815,7 +817,7 @@ body.panel-resizing * {
   white-space: nowrap;
 }
 .badge-success {
-  color: var(--success);
+  color: var(--success-text);
   background: var(--accent-soft);
 }
 .badge-warning {

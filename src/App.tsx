@@ -459,17 +459,20 @@ export default function App() {
           }
         }
         // Still-running jobs from the store become job cards again.
-        // Jobs waiting in `needs_recovery` keep their marker and are
-        // never resubmitted automatically: they are not active
-        // generations, so they must not be restored as running job
-        // cards (no `jobStarted` for them) until explicitly resolved.
+        // Only jobs holding an active worker (running) are restored
+        // as running cards. Jobs waiting in `needs_recovery` keep
+        // their marker and are never resubmitted automatically, and
+        // recovered-but-unsubmitted pending jobs have no worker that
+        // will ever claim them, so neither may be restored as
+        // running (no `jobStarted` for them) until explicitly
+        // resolved or restarted by the user.
         if (!isCurrent()) return;
         try {
           const jobs = await listJobs(id);
           if (!isCurrent()) return;
           for (const job of jobs) {
             if (job.toolId !== "generate") continue;
-            if (!["pending", "running"].includes(job.status)) continue;
+            if (job.status !== "running") continue;
             applyDelivery({
               conversationId: id,
               jobId: job.id,
@@ -1215,9 +1218,27 @@ export default function App() {
   }, []);
 
   const cancelJob = useCallback(async (jobId: string) => {
+    const ws = workspaceIdRef.current;
     try {
-      await invoke("cancel_job", { jobId });
+      const outcome = await invoke<{ message: string }>("cancel_job", { jobId });
+      // The store row is terminal now, but a reconstructed card has
+      // no active worker to deliver the terminal event — settle the
+      // local card at once so it stops showing as running. A live
+      // worker's own terminal delivery afterwards is idempotent.
+      // Dropped if the user switched workspace meanwhile, like the
+      // other card updates above.
+      if (workspaceIdRef.current !== ws) return;
+      const message =
+        typeof outcome?.message === "string" && outcome.message
+          ? outcome.message
+          : "That generation was cancelled, so nothing from it will appear later.";
+      dispatch({
+        type: "delivery",
+        event: { conversationId: ws ?? "", jobId, kind: { kind: "error", message } },
+      });
+      dispatchPodium({ type: "failed", jobId });
     } catch (error) {
+      if (workspaceIdRef.current !== ws) return;
       setAnnounce(`That job couldn't be cancelled just now: ${String(error)}`);
     }
   }, []);

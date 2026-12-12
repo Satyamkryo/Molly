@@ -161,8 +161,10 @@ describe("ember themes", () => {
   it("set every token variable in tokens.css, matching the generated copy", () => {
     const cssPath = new URL("./tokens.css", import.meta.url);
     const css = readFileSync(cssPath, "utf8");
+    // Commented-out theme blocks are not active declarations.
+    const active = css.replace(/\/\*[\s\S]*?\*\//g, "");
     const blocks = new Map<string, Map<string, string>>();
-    for (const match of css.matchAll(/\[data-theme="([^"]+)"\]\s*\{([^}]*)\}/g)) {
+    for (const match of active.matchAll(/\[data-theme="([^"]+)"\]\s*\{([^}]*)\}/g)) {
       const vars = new Map<string, string>();
       for (const v of match[2].matchAll(/--([a-z-]+):\s*([^;]+);/g)) {
         vars.set(v[1], v[2].trim());
@@ -191,6 +193,24 @@ describe("ember themes", () => {
     expect(contrastRatio("#ffffff", colors["ember-dark"].accent)).toBeLessThan(4.5);
     expect(colors["ember-dark"]["accent-ink"]).not.toBe("#ffffff");
     expect(colors["ember-light"]["accent-ink"]).not.toBe("#ffffff");
+  });
+
+  it("keep the focus indicator visible on bg and surface in every theme", () => {
+    for (const id of themeIds) {
+      const theme = colors[id];
+      for (const bgName of ["bg", "surface"] as const) {
+        const ratio = contrastRatio(theme.focus, theme[bgName]);
+        expect(ratio, `${id}: focus on ${bgName}`).toBeGreaterThanOrEqual(3);
+      }
+    }
+  });
+
+  it("keep badge text readable on the tinted fill in the ember themes", () => {
+    for (const id of ["ember-dark", "ember-light"] as const) {
+      const theme = colors[id];
+      const ratio = contrastRatio(theme["success-text"], theme["accent-soft"]);
+      expect(ratio, `${id}: success-text on accent-soft`).toBeGreaterThanOrEqual(4.5);
+    }
   });
 
   it("keep ink and ink-muted readable on every surface tone in every theme", () => {

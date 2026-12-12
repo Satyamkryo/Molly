@@ -86,6 +86,11 @@ export interface ChatState {
   replyStreaming: boolean;
   podiumOpen: boolean;
   brief: Brief | null;
+  /** Jobs already finished here (completed or failed): a stale running
+   * snapshot or late progress for one of these must never resurrect
+   * it — either arrival order leaves the job finished. Mirrors the
+   * podium state's finished-job protection. */
+  finishedJobIds: string[];
   approvedImageVersionId: string | null;
   /** Id of the assistant item the current reply is appending to:
    * tokens always land there until `reply_ended`, even when other
@@ -99,6 +104,7 @@ export const initialChatState: ChatState = {
   replyStreaming: false,
   podiumOpen: false,
   brief: null,
+  finishedJobIds: [],
   approvedImageVersionId: null,
   activeReplyId: null,
 };
@@ -171,6 +177,15 @@ function existingCard(items: ChatItem[], cardId: string): ImageCardData | null {
   return found && found.type === "imageCard" ? found.card : null;
 }
 
+function withFinishedJob(state: ChatState, jobId?: string): string[] {
+  if (!jobId || state.finishedJobIds.includes(jobId)) return state.finishedJobIds;
+  return [...state.finishedJobIds, jobId];
+}
+
+function isFinishedJob(state: ChatState, jobId?: string): boolean {
+  return !!jobId && state.finishedJobIds.includes(jobId);
+}
+
 function applyDelivery(
   state: ChatState,
   event: DeliveryEvent,
@@ -196,6 +211,9 @@ function applyDelivery(
         };
       }
       if (event.jobId) {
+        // Late progress for a finished job changes nothing: the job
+        // already settled, and its card text must stay final.
+        if (isFinishedJob(state, event.jobId)) return state;
         return {
           ...state,
           items: state.items.map((item) =>
@@ -209,6 +227,9 @@ function applyDelivery(
     }
     case "jobStarted": {
       if (!event.jobId) return state;
+      // A stale running snapshot landing after completion must not
+      // resurrect the finished job (either event order).
+      if (isFinishedJob(state, event.jobId)) return state;
       const exists = state.items.some(
         (item) => item.type === "job" && item.jobId === event.jobId,
       );
@@ -255,6 +276,7 @@ function applyDelivery(
       return {
         ...state,
         items,
+        finishedJobIds: withFinishedJob(state, event.jobId),
         podiumOpen: kind.opensPodium ? true : state.podiumOpen,
       };
     }
@@ -280,6 +302,9 @@ function applyDelivery(
         };
       }
       if (event.jobId) {
+        // A second terminal event for an already finished job
+        // changes nothing: the first outcome stands.
+        if (isFinishedJob(state, event.jobId)) return state;
         const exists = state.items.some(
           (item) => item.type === "job" && item.jobId === event.jobId,
         );
@@ -291,8 +316,22 @@ function applyDelivery(
                 ? { ...item, done: true, stage: "That model could not be made", error: kind.message }
                 : item,
             ),
+            finishedJobIds: withFinishedJob(state, event.jobId),
           };
         }
+        return {
+          ...state,
+          items: [
+            ...state.items,
+            {
+              type: "notice",
+              id: `err-${event.jobId ?? "job"}`,
+              text: kind.message,
+              settingsAction: false,
+            },
+          ],
+          finishedJobIds: withFinishedJob(state, event.jobId),
+        };
       }
       return {
         ...state,
