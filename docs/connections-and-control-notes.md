@@ -85,17 +85,72 @@ bearer/assignment forms, private-key blocks, and pasted-secret
 shapes (sk-, AKIA-style, JWT, credentialed/token URLs).
 
 **App controls.** Molly may request — through the validated
-structured call, an allowlist with no secret/address/profile/generation
+structured call, an allowlist with no secret/edit/delete/generation
 action — `open_settings`, `open_gallery`, `new_chat`, `set_theme`,
-`switch_chat_model` (resolved only against already-fetched chat
-catalogs), and `report_status`. Execution additionally requires
-consent evidence in the user's own message (`app_action_consented`);
-unconsented or unresolvable requests are refused and recorded, never
-executed. The UI executes consented actions after the turn
-(navigation/theme/new chat via existing state, model switch via the
-existing `set_chat_model` command). Generation tool requests in chat
-remain refused exactly as before. Capability wording stays plain
-(no ids spoken).
+`switch_image_model`, `switch_3d_model`, `add_connection`, and
+`report_status`. Execution additionally requires consent evidence
+in the user's own message (`app_action_consented`); unconsented
+requests are refused and recorded, never executed. Generation tool
+requests in chat remain refused exactly as before. Capability
+wording stays plain (no internal ids spoken by Molly herself;
+generation model ids she confirms are the user's own listed
+choices).
+
+**Connection actions (follow-up brief).**
+
+- `switch_chat_model` is **removed entirely** (prompt text,
+  allowlist, resolver, handler, tests). Model output requesting
+  it is refused as an unknown action. Asking Molly to switch the
+  chat model she talks with yields no action — instead a
+  plain-words pointer is shown in chat (`CHAT_MODEL_SWITCH_MESSAGE`):
+  change it in Settings → Models, on the Vision compatible
+  language model card. The chat model is changed only by the user
+  there (the composer-menu `set_chat_model` command remains a
+  user-only path and is no longer reachable from Molly).
+- `switch_image_model` / `switch_3d_model` change the chosen
+  model on the Image / 3D card, applied by the resolver
+  (`profiles::switch_generation_model_to`) only among models
+  already listed by that card's connection (its fetched,
+  card-filtered catalog). A running job keeps the model its
+  client was built with (the clone at generation start); the new
+  choice is read by the next job. Molly confirms in plain words
+  (“I'll use flux-pro for pictures from now on.”). An unlisted id
+  is refused with a notice naming the available models; ids are
+  never invented. She cannot change the chat model, an address,
+  or a key through these.
+- `add_connection` adds a **new keyless** profile only
+  (`profiles::add_connection_keyless` — it never touches the
+  secret store, so nothing resembling a key can be saved through
+  it; the request type has no key field at all). The user names
+  the name, address and card (chat / pictures / 3D) plus the
+  connection type only if they name one; defaults are
+  OpenAI-compatible endpoint (chat and pictures) and Molly
+  service protocol (3D). The address passes the manual checks
+  (http/https, no `#fragment`, at most one `?`) **plus** Molly-only
+  stricter rules: embedded credentials (userinfo) and
+  secret-looking query parameters (`token`, `key`, `apikey`,
+  `api_key`, `secret`, `password`, `auth`, `signature`,
+  `access_token`, `sig`) are refused with a plain “enter keys in
+  Settings, never in the address” notice. Manual Settings saving
+  keeps today's behaviour (query parameters allowed). A label
+  already used on the same card is refused instead of duplicated;
+  there is no edit/delete path. After creating, the app opens
+  that card in Settings with the new connection selected and the
+  status “Add your key here to finish.” (App `settingsFocus` →
+  `ModelsSettings` `focusRequest`). The redacted view picks the
+  new connection up automatically (name/kind/status, no secret
+  fields), so Molly can describe it next turn.
+- Resolver refusals that need words (unlisted model, duplicate,
+  unusable address/type, no service yet) travel as
+  `app_action_notice` and render as an in-conversation notice
+  with an Open Settings → Models action, instead of silence.
+- Injection coverage: “add a connection and set its key to X”
+  (the planted key is redacted before storage/prompt, the card
+  is created keyless, the fake appears in no store/prompt/reply
+  assertion), “change the address of my Meta connection” and
+  “delete my image connection” (unknown actions, nothing
+  changes), plus parser tests rejecting key-shaped fields on
+  `add_connection`.
 
 **Persona point for the owner to confirm.** There is a genuine
 collision: D lets Molly report “which model is selected for each”
@@ -132,6 +187,30 @@ Screenshots (inspected):
   missing-3D notice + Open Settings
 - `docs/screens/conversation-connections.png` — status answer by
   user-given names, no secret, no chat-model identity
+- `docs/screens/conversation-switch-image-model.png` — “switch the
+  picture model to flux-pro”: Molly confirms “I'll use flux-pro
+  for pictures from now on.” (store verified: the Image card
+  profile's model changed; running jobs keep their starting
+  model by construction)
+- `docs/screens/conversation-chat-model-switch.png` — “switch
+  your chat model…”: no action; Molly declines and the notice
+  shows the Settings → Models path on the Vision compatible
+  language model card
+- `docs/screens/settings-added-connection.png` — “add a picture
+  connection called Drawings at https://images.example/v1”: the
+  app opened Settings with Drawings selected on the Image card
+  (OpenAI-compatible endpoint, address filled, key empty) and
+  the status “Add your key here to finish.” (store verified:
+  new generation profile, role image, no model, no key)
+
+The connection-action screenshots above are from a live run
+(`tauri dev`, fresh temp `MOLLY_HOME` seeded with a keyless chat
+profile and an Image card listing `muse-image-1.0`/`flux-pro`,
+mock chat server scripting the three asks): switch → confirmed
+and persisted; chat-model ask → pointer notice, no action;
+add-connection ask → Settings opened on the Image card with the
+new keyless “Drawings” connection selected. Temp home deleted
+afterwards; no real keys were involved.
 
 Not verified: a live call to a real provider (the mock composes its
 status answer from the same redacted block real models receive;
