@@ -12,12 +12,12 @@ interface Props {
 export function themeNote(id: ThemeId, selected: ThemeId): string {
   if (id === selected) return "Selected";
   if (id === "charcoal-teal") return "Default";
-  if (id === "ivory-orange") return "Light";
+  if (id === "ivory-orange" || id === "ember-light") return "Light";
   return "";
 }
 
 /**
- * Settings → Appearance: the eight-theme picker. Each card previews
+ * Settings → Appearance: the ten-theme picker. Each card previews
  * the theme with its own token colours; picking one applies it at
  * once (the caller persists it). The selected card is ringed with
  * the accent shadow.

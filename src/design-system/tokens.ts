@@ -1,5 +1,5 @@
 // Molly design tokens for the React app. Generated from tokens.json.
-export const themeIds = ["charcoal-teal", "charcoal-orange", "charcoal-violet", "midnight-mint", "plum-apricot", "navy-sky", "espresso-gold", "ivory-orange"] as const;
+export const themeIds = ["charcoal-teal", "charcoal-orange", "charcoal-violet", "midnight-mint", "plum-apricot", "navy-sky", "espresso-gold", "ivory-orange", "ember-dark", "ember-light"] as const;
 export type ThemeId = typeof themeIds[number];
 export const defaultTheme: ThemeId = "charcoal-teal";
 
@@ -11,7 +11,9 @@ export const themeNames: Record<ThemeId, string> = {
   "plum-apricot": "Plum Apricot",
   "navy-sky": "Navy Sky",
   "espresso-gold": "Espresso Gold",
-  "ivory-orange": "Ivory Orange (light)"
+  "ivory-orange": "Ivory Orange (light)",
+  "ember-dark": "Ember Dark",
+  "ember-light": "Ember Light"
 };
 
 export const colors: Record<ThemeId, Record<string, string>> = {
@@ -29,7 +31,8 @@ export const colors: Record<ThemeId, Record<string, string>> = {
     "running": "#6aa6e8",
     "success": "#7ccf9a",
     "warning": "#e5a23a",
-    "danger": "#ef6f6c"
+    "danger": "#ef6f6c",
+    "skill": "#6aa6e8"
   },
   "charcoal-orange": {
     "bg": "#1b1a17",
@@ -45,7 +48,8 @@ export const colors: Record<ThemeId, Record<string, string>> = {
     "running": "#6aa6e8",
     "success": "#4fb59a",
     "warning": "#e5a23a",
-    "danger": "#ef6f6c"
+    "danger": "#ef6f6c",
+    "skill": "#6aa6e8"
   },
   "charcoal-violet": {
     "bg": "#1a1920",
@@ -61,7 +65,8 @@ export const colors: Record<ThemeId, Record<string, string>> = {
     "running": "#6aa6e8",
     "success": "#4fb59a",
     "warning": "#e5a23a",
-    "danger": "#ef6f6c"
+    "danger": "#ef6f6c",
+    "skill": "#6aa6e8"
   },
   "midnight-mint": {
     "bg": "#0f1318",
@@ -77,7 +82,8 @@ export const colors: Record<ThemeId, Record<string, string>> = {
     "running": "#7db4ff",
     "success": "#5ee0b0",
     "warning": "#e5a23a",
-    "danger": "#ef6f6c"
+    "danger": "#ef6f6c",
+    "skill": "#7db4ff"
   },
   "plum-apricot": {
     "bg": "#171220",
@@ -93,7 +99,8 @@ export const colors: Record<ThemeId, Record<string, string>> = {
     "running": "#8fb4ff",
     "success": "#6fd1a6",
     "warning": "#e5a23a",
-    "danger": "#ef6f6c"
+    "danger": "#ef6f6c",
+    "skill": "#8fb4ff"
   },
   "navy-sky": {
     "bg": "#121722",
@@ -109,7 +116,8 @@ export const colors: Record<ThemeId, Record<string, string>> = {
     "running": "#5aa9ff",
     "success": "#4fc3a1",
     "warning": "#e5a23a",
-    "danger": "#ef6f6c"
+    "danger": "#ef6f6c",
+    "skill": "#5aa9ff"
   },
   "espresso-gold": {
     "bg": "#1c1713",
@@ -125,7 +133,8 @@ export const colors: Record<ThemeId, Record<string, string>> = {
     "running": "#6aa6e8",
     "success": "#6fc9a0",
     "warning": "#e5a23a",
-    "danger": "#ef6f6c"
+    "danger": "#ef6f6c",
+    "skill": "#6aa6e8"
   },
   "ivory-orange": {
     "bg": "#f5f3ee",
@@ -141,7 +150,42 @@ export const colors: Record<ThemeId, Record<string, string>> = {
     "running": "#2a64b0",
     "success": "#1f7a63",
     "warning": "#8a5a00",
-    "danger": "#b3302d"
+    "danger": "#b3302d",
+    "skill": "#2a64b0"
+  },
+  "ember-dark": {
+    "bg": "#0f0f0f",
+    "surface": "#181818",
+    "surface-raised": "#262626",
+    "podium": "#0a0a0a",
+    "line": "#2f2f2f",
+    "ink": "#ffffff",
+    "ink-muted": "#a7a7a7",
+    "accent": "#ee7c37",
+    "accent-ink": "#181818",
+    "accent-soft": "#432c1e",
+    "running": "#ad7bf9",
+    "success": "#40c977",
+    "warning": "#e5a23a",
+    "danger": "#fa423e",
+    "skill": "#ad7bf9"
+  },
+  "ember-light": {
+    "bg": "#f4f4f4",
+    "surface": "#ffffff",
+    "surface-raised": "#e8e8e9",
+    "podium": "#e0e0e1",
+    "line": "#d3d4d4",
+    "ink": "#1a1c1f",
+    "ink-muted": "#5a5c5e",
+    "accent": "#ee7c37",
+    "accent-ink": "#1a1c1f",
+    "accent-soft": "#fce7db",
+    "running": "#6e40b6",
+    "success": "#00a240",
+    "warning": "#8a5a00",
+    "danger": "#ba2623",
+    "skill": "#924ff7"
   }
 };
 

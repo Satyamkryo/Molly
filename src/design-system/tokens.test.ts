@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { applyTheme, colors, loadTheme, themeIds } from "./tokens";
+import { applyTheme, colors, defaultTheme, loadTheme, themeIds, themeNames } from "./tokens";
 
 function stubBrowser(saved: string | null) {
   const attrs = new Map<string, string>();
@@ -32,6 +32,16 @@ describe("theme apply and persist", () => {
     expect(attrs.get("data-theme")).toBe("ivory-orange");
     expect(store.get("molly-theme")).toBe("ivory-orange");
     expect(loadTheme()).toBe("ivory-orange");
+  });
+
+  it("applies and restores each ember theme", () => {
+    for (const id of ["ember-dark", "ember-light"] as const) {
+      const { attrs, store } = stubBrowser(null);
+      applyTheme(id);
+      expect(attrs.get("data-theme")).toBe(id);
+      expect(store.get("molly-theme")).toBe(id);
+      expect(loadTheme()).toBe(id);
+    }
   });
 
   it("loads a saved valid theme and falls back to the default otherwise", () => {
@@ -103,6 +113,95 @@ describe("sidebar contrast in all themes", () => {
       expect(colors[id]["ink-muted"]).toBe(theme["ink-muted"]);
       expect(colors[id].running).toBe(theme.running);
       expect(colors[id].podium).toBe(podium);
+    }
+  });
+});
+
+describe("ember themes", () => {
+  it("are registered after the default, with Charcoal Teal still first and default", () => {
+    expect(defaultTheme).toBe("charcoal-teal");
+    expect(themeIds[0]).toBe("charcoal-teal");
+    expect(themeIds).toContain("ember-dark");
+    expect(themeIds).toContain("ember-light");
+    expect(themeNames["ember-dark"]).toBe("Ember Dark");
+    expect(themeNames["ember-light"]).toBe("Ember Light");
+  });
+
+  it("carry the given surface, ink, accent, success, danger and skill colours", () => {
+    expect(colors["ember-dark"]).toMatchObject({
+      surface: "#181818",
+      ink: "#ffffff",
+      accent: "#ee7c37",
+      success: "#40c977",
+      danger: "#fa423e",
+      skill: "#ad7bf9",
+    });
+    expect(colors["ember-light"]).toMatchObject({
+      surface: "#ffffff",
+      ink: "#1a1c1f",
+      accent: "#ee7c37",
+      success: "#00a240",
+      danger: "#ba2623",
+      skill: "#924ff7",
+    });
+  });
+
+  it("set exactly the same tokens as every other theme, in the source and the generated copy", () => {
+    const byTheme = themeColorsFromJson();
+    const wanted = Object.keys(colors["charcoal-teal"]).sort();
+    for (const id of themeIds) {
+      expect(Object.keys(colors[id]).sort(), id).toEqual(wanted);
+      expect(Object.keys(byTheme[id]).sort(), id).toEqual(wanted);
+      for (const name of wanted) {
+        expect(colors[id][name], `${id} ${name}`).toBe(byTheme[id][name]);
+      }
+    }
+  });
+
+  it("set every token variable in tokens.css, matching the generated copy", () => {
+    const cssPath = new URL("./tokens.css", import.meta.url);
+    const css = readFileSync(cssPath, "utf8");
+    const blocks = new Map<string, Map<string, string>>();
+    for (const match of css.matchAll(/\[data-theme="([^"]+)"\]\s*\{([^}]*)\}/g)) {
+      const vars = new Map<string, string>();
+      for (const v of match[2].matchAll(/--([a-z-]+):\s*([^;]+);/g)) {
+        vars.set(v[1], v[2].trim());
+      }
+      blocks.set(match[1], vars);
+    }
+    expect([...blocks.keys()].sort()).toEqual([...themeIds].sort());
+    for (const id of themeIds) {
+      const vars = blocks.get(id);
+      expect(vars, id).toBeDefined();
+      const wanted = [...Object.keys(colors[id]), "shadow-card", "shadow-modal"].sort();
+      expect([...vars!.keys()].sort(), id).toEqual(wanted);
+      for (const name of Object.keys(colors[id])) {
+        expect(vars!.get(name), `${id} ${name}`).toBe(colors[id][name]);
+      }
+    }
+  });
+
+  it("keep accent-ink readable on the accent fill in every theme", () => {
+    for (const id of themeIds) {
+      const theme = colors[id];
+      const ratio = contrastRatio(theme["accent-ink"], theme.accent);
+      expect(ratio, `${id}: accent-ink on accent`).toBeGreaterThanOrEqual(4.5);
+    }
+    // White fails on the ember accent, so both ember themes use dark ink.
+    expect(contrastRatio("#ffffff", colors["ember-dark"].accent)).toBeLessThan(4.5);
+    expect(colors["ember-dark"]["accent-ink"]).not.toBe("#ffffff");
+    expect(colors["ember-light"]["accent-ink"]).not.toBe("#ffffff");
+  });
+
+  it("keep ink and ink-muted readable on every surface tone in every theme", () => {
+    for (const id of themeIds) {
+      const theme = colors[id];
+      for (const bgName of ["bg", "surface", "surface-raised", "podium"] as const) {
+        for (const fgName of ["ink", "ink-muted"] as const) {
+          const ratio = contrastRatio(theme[fgName], theme[bgName]);
+          expect(ratio, `${id}: ${fgName} on ${bgName}`).toBeGreaterThanOrEqual(4.5);
+        }
+      }
     }
   });
 });

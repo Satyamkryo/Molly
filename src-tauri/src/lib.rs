@@ -866,7 +866,7 @@ fn get_theme(state: tauri::State<'_, AppState>) -> Result<Option<String>, String
 
 #[tauri::command]
 fn set_theme(state: tauri::State<'_, AppState>, theme: String) -> Result<(), String> {
-    const THEMES: [&str; 8] = [
+    const THEMES: [&str; 10] = [
         "charcoal-teal",
         "charcoal-orange",
         "charcoal-violet",
@@ -875,6 +875,8 @@ fn set_theme(state: tauri::State<'_, AppState>, theme: String) -> Result<(), Str
         "navy-sky",
         "espresso-gold",
         "ivory-orange",
+        "ember-dark",
+        "ember-light",
     ];
     if !THEMES.contains(&theme.as_str()) {
         return Err(
