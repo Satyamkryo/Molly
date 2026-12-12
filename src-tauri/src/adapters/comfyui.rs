@@ -310,35 +310,45 @@ impl ComfyUiGenerationProvider {
             }
             match self.http.get(&url).send().await {
                 Ok(response) if response.status().is_success() => {
-                    failures = 0;
-                    let history: Value = response.json().await.map_err(|_| {
-                        GenerationError::Message(
-                            "That service's reply couldn't be read.".to_string(),
-                        )
-                    })?;
-                    if history_reports_error(&history, prompt_id) {
-                        return Err(GenerationError::Message(
-                            "That service couldn't finish this model. \
-                             Nothing was saved over your earlier work."
-                                .to_string(),
-                        ));
+                    match response.json().await {
+                        Ok(history) => {
+                            failures = 0;
+                            if history_reports_error(&history, prompt_id) {
+                                return Err(GenerationError::Message(
+                                    "That service couldn't finish this model. \
+                                 Nothing was saved over your earlier work."
+                                        .to_string(),
+                                ));
+                            }
+                            if let Some(file) = extract_glb_file(&history, prompt_id) {
+                                return Ok(file);
+                            }
+                            if history_succeeded(&history, prompt_id) {
+                                // Terminal and successful, yet no GLB output:
+                                // waiting longer cannot produce one.
+                                return Err(GenerationError::Message(
+                                    "That service finished without making a model Molly \
+                                 could use. Nothing was saved over your earlier work."
+                                        .to_string(),
+                                ));
+                            }
+                            progress(GenerationProgress {
+                                stage: "Creating your model…".to_string(),
+                                percent: None,
+                            });
+                        }
+                        Err(_) => {
+                            // A 2xx whose body cannot be read says
+                            // nothing about the accepted prompt's
+                            // terminal status — it may be a transient
+                            // glitch — so it consumes retry budget
+                            // like any other failed poll instead of
+                            // settling the job as a known failure.
+                            // The shared check below then keeps the
+                            // recovery marker on exhaustion.
+                            failures += 1;
+                        }
                     }
-                    if let Some(file) = extract_glb_file(&history, prompt_id) {
-                        return Ok(file);
-                    }
-                    if history_succeeded(&history, prompt_id) {
-                        // Terminal and successful, yet no GLB output:
-                        // waiting longer cannot produce one.
-                        return Err(GenerationError::Message(
-                            "That service finished without making a model Molly \
-                             could use. Nothing was saved over your earlier work."
-                                .to_string(),
-                        ));
-                    }
-                    progress(GenerationProgress {
-                        stage: "Creating your model…".to_string(),
-                        percent: None,
-                    });
                 }
                 Ok(response) => {
                     let _ = response.bytes().await;
@@ -714,6 +724,38 @@ mod tests {
         assert!(
             unknown.load(Ordering::SeqCst),
             "an unreadable accepted reply is recorded unknown"
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_history_body_keeps_recovery_marker() {
+        let server = MockComfyServer::start(ComfyMode::GarbageHistory).await;
+        let provider = ComfyUiGenerationProvider::new(&server.base_url(), test_template())
+            .expect("provider")
+            .with_poll_interval(Duration::from_millis(10));
+        let unknown = Arc::new(AtomicBool::new(false));
+        let hook = {
+            let unknown = unknown.clone();
+            Arc::new(move || unknown.store(true, Ordering::SeqCst)) as Arc<dyn Fn() + Send + Sync>
+        };
+        let lease: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
+        let request = GenerationRequest::text("a house", "job-comfy-garbage-history");
+        let cancelled = AtomicBool::new(false);
+        let progress: ProgressCallback = Arc::new(|_| {});
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            provider.generate_glb(&request, &cancelled, &progress, &hook, &lease),
+        )
+        .await
+        .expect("must not poll forever")
+        .expect_err("unreadable history fails");
+        // No terminal provider status was ever observed, so the
+        // outcome stays unknown (recoverable), like exhausted
+        // polling — never a settled known failure.
+        assert!(error.to_string().contains("lost touch"), "error: {error}");
+        assert!(
+            unknown.load(Ordering::SeqCst),
+            "an unreadable accepted history is recorded unknown"
         );
     }
 

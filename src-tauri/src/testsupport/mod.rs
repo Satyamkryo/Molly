@@ -707,6 +707,9 @@ async fn molly_result(State(state): State<Arc<MollyState>>, Path(id): Path<Strin
 pub enum ComfyMode {
     /// History completes on the second poll with a GLB output.
     Normal,
+    /// History answers 200 with an unreadable body on every poll
+    /// after the first (recovery-marker tests).
+    GarbageHistory,
     /// History never contains output (cancellation tests).
     NeverFinishes,
     /// POST /prompt answers 200 with an unreadable body.
@@ -798,6 +801,13 @@ async fn comfy_history(
     let poll = state.history_polls.fetch_add(1, Ordering::SeqCst) + 1;
     if state.mode == ComfyMode::NeverFinishes || poll <= 1 {
         return Json(json!({})).into_response();
+    }
+    if state.mode == ComfyMode::GarbageHistory {
+        return (
+            [(header::CONTENT_TYPE, "text/plain")],
+            Bytes::from_static(b"not json at all"),
+        )
+            .into_response();
     }
     if state.mode == ComfyMode::SuccessWithoutGlb {
         return Json(json!({
