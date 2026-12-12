@@ -1192,28 +1192,33 @@ body.panel-resizing * {
 .settings-screen {
   /* Fixed header on top, scrolling cards below (see
      .settings-scroll): the head never scrolls away, and the
-     scrollbar only spans the card area under it. No separator
-     line under the head — spacing and tone set it apart. */
-  padding: var(--space-6) var(--space-7) 0;
+     scrollbar only spans the card area under it, at the panel's
+     right edge. No separator line under the head — spacing and
+     tone set it apart. Full-bleed width so the scroll area's
+     right edge is the panel edge; the centred 1000px column
+     (plus side padding) lives on the head and scroll children. */
+  padding-top: var(--space-6);
   display: flex;
   flex-direction: column;
   gap: 20px;
   height: 100%;
   min-height: 0;
-  /* Centre the settings column in the panel at any window width
-     and any sidebar state (the 1000px card column plus this
-     screen's side padding), instead of hugging the left edge. */
-  width: min(calc(1000px + var(--space-7) * 2), 100%);
-  margin-inline: auto;
+  width: 100%;
 }
 
 .settings-head {
   flex: none;
+  width: min(calc(1000px + var(--space-7) * 2), 100%);
+  margin-inline: auto;
+  padding-inline: var(--space-7);
 }
 
-/* The card area that scrolls under the fixed header. Bottom
-   padding inside the scroll area gives breathing room below
-   the last card at full scroll. */
+/* The card area that scrolls under the fixed header. Its right
+   edge is the panel edge, so the scrollbar sits there; cards
+   are centred in the padded content box. The bottom space
+   below the last card equals the gap between cards (the
+   ::after item below, since container bottom padding is
+   clipped at full scroll in a flex scroll container). */
 .settings-scroll {
   flex: 1;
   min-height: 0;
@@ -1221,7 +1226,17 @@ body.panel-resizing * {
   display: flex;
   flex-direction: column;
   gap: 20px;
-  padding-bottom: var(--space-7);
+  padding-inline: var(--space-7);
+}
+.settings-scroll > * {
+  width: min(1000px, 100%);
+  margin-inline: auto;
+}
+.settings-scroll::after {
+  content: "";
+  flex: none;
+  height: var(--space-5);
+  margin-top: calc(var(--space-5) * -1);
 }
 
 
@@ -1229,14 +1244,13 @@ body.panel-resizing * {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  max-width: 1000px;
-  width: 100%;
   gap: var(--space-4);
   flex-wrap: wrap;
 }
 
 .settings-intro {
   margin: 0;
+  margin-inline: auto;
   font-size: 15px;
   line-height: 22px;
   color: var(--ink-muted);
@@ -2119,7 +2133,11 @@ body.panel-resizing * {
 
 @media (max-width: 900px) {
   .settings-screen {
-    padding: var(--space-5);
+    padding-top: var(--space-5);
+  }
+  .settings-head,
+  .settings-scroll {
+    padding-inline: var(--space-5);
   }
   .gallery-scroll {
     padding: 28px var(--space-5) var(--space-4);
