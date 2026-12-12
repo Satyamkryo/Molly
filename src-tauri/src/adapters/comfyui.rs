@@ -291,6 +291,7 @@ impl ComfyUiGenerationProvider {
         cancelled: &AtomicBool,
         progress: &ProgressCallback,
         lease_check: &Arc<dyn Fn() -> bool + Send + Sync>,
+        on_submission_unknown: &Arc<dyn Fn() + Send + Sync>,
     ) -> Result<(String, String, String), GenerationError> {
         let url = net::join_url(&self.base_url, &format!("/history/{prompt_id}"));
         let mut failures: u32 = 0;
@@ -348,6 +349,12 @@ impl ComfyUiGenerationProvider {
                 }
             }
             if failures > MAX_POLL_FAILURES {
+                // The prompt was accepted but polling lost touch:
+                // remote ownership is unresolved. Fire the unknown
+                // hook so the runner keeps its recovery marker
+                // instead of clearing it as a known failure; the
+                // user-visible text still reports the lost touch.
+                on_submission_unknown();
                 return Err(GenerationError::Message(
                     "Molly lost touch with that service and reconnected as \
                      many times as it safely could. Your prompt and earlier \
@@ -451,7 +458,13 @@ impl GenerationProvider for ComfyUiGenerationProvider {
             )
             .await?;
         let (filename, subfolder, file_type) = self
-            .poll_history(&prompt_id, cancelled, progress, lease_check)
+            .poll_history(
+                &prompt_id,
+                cancelled,
+                progress,
+                lease_check,
+                on_submission_unknown,
+            )
             .await?;
         if cancelled.load(Ordering::SeqCst) {
             self.delete_prompt_quietly(&prompt_id).await;

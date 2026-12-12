@@ -538,8 +538,18 @@ impl MollyServiceClient {
         }
         match self.submit_job(request).await {
             Ok(_) => {
-                self.wait_for_result(&request.id, cancelled, progress, lease_check)
-                    .await
+                let outcome = self
+                    .wait_for_result(&request.id, cancelled, progress, lease_check)
+                    .await;
+                // Polling lost touch after acceptance: same unresolved
+                // ownership as a submit-time unknown — fire the hook so
+                // the caller keeps its recovery marker.
+                if matches!(outcome, Err(ProtocolError::SubmissionUnknown(_))) {
+                    if let Some(hook) = on_submission_unknown {
+                        hook();
+                    }
+                }
+                outcome
             }
             Err(ProtocolError::SubmissionUnknown(_)) => {
                 if let Some(hook) = on_submission_unknown {
@@ -660,13 +670,18 @@ impl MollyServiceClient {
                 Err(ProtocolError::NotFound(_)) => {
                     consecutive_failures += 1;
                     if consecutive_failures > MAX_RECONNECTS {
-                        return Err(ProtocolError::Message(reconnect_exhausted()));
+                        // The service accepted the job but polling lost
+                        // touch: ownership is unresolved, so this stays
+                        // unknown (recoverable) rather than a terminal
+                        // failure. The caller keeps the marker and leaves
+                        // recovery to the operator.
+                        return Err(ProtocolError::SubmissionUnknown(reconnect_exhausted()));
                     }
                 }
                 Err(ProtocolError::Transport(_)) => {
                     consecutive_failures += 1;
                     if consecutive_failures > MAX_RECONNECTS {
-                        return Err(ProtocolError::Message(reconnect_exhausted()));
+                        return Err(ProtocolError::SubmissionUnknown(reconnect_exhausted()));
                     }
                 }
                 Err(other) => return Err(other),
@@ -708,7 +723,9 @@ impl MollyServiceClient {
                 Err(ProtocolError::Transport(_)) | Err(ProtocolError::NotFound(_)) => {
                     failures += 1;
                     if failures > MAX_RECONNECTS {
-                        return Err(ProtocolError::Message(reconnect_exhausted()));
+                        // Same unresolved-ownership rule as polling:
+                        // the result may still arrive remotely.
+                        return Err(ProtocolError::SubmissionUnknown(reconnect_exhausted()));
                     }
                     tokio::time::sleep(self.poll_interval).await;
                 }
