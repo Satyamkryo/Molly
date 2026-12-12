@@ -501,27 +501,38 @@ export default function App() {
   // its first message is sent.
   useEffect(() => {
     let cancelled = false;
-    // Startup navigation identity: a later navigation (however
-    // unlikely before load) must win over this restoration.
-    const startupRequest = ++navRequestRef.current;
-    const startupCurrent = () => !cancelled && navRequestRef.current === startupRequest;
+    // Startup owns no navigation of its own: capture the current
+    // token and let the startup `loadConversation` below perform
+    // the one increment. Later user navigation increments again
+    // and must win over this restoration.
+    const startupRequest = navRequestRef.current;
+    const startupCurrent = (expectedId: string | null) => {
+      if (cancelled) return false;
+      // Startup's own load is at most one increment ahead (its
+      // `loadConversation`); anything beyond that is later user
+      // navigation and invalidates startup work.
+      const advanced = navRequestRef.current - startupRequest;
+      if (advanced < 0 || advanced > 1) return false;
+      if (expectedId != null && workspaceIdRef.current !== expectedId) return false;
+      return true;
+    };
     void (async () => {
       try {
         const list = await invoke<Workspace[]>("list_workspaces");
-        if (!startupCurrent()) return;
+        if (!startupCurrent(null)) return;
         setWorkspaces(list);
         const first = list.find((w) => (w.messageCount ?? 0) > 0) ?? null;
         if (!first) {
           setAtHome(true);
           // Restore the home surface's cached draft from the
           // persisted draft cache loaded at startup.
-          if (startupCurrent()) {
+          if (startupCurrent(null)) {
             dispatch({
               type: "draft_changed",
               text: draftsRef.current[HOME_DRAFT_KEY] ?? "",
             });
           }
-          if (startupCurrent()) setLoaded(true);
+          if (startupCurrent(null)) setLoaded(true);
           return;
         }
         applyWorkspaceId(first.id);
@@ -529,16 +540,16 @@ export default function App() {
         await loadConversation(first.id);
         // Restore that workspace's cached draft (the load above
         // reset the conversation, draft included).
-        if (startupCurrent()) {
+        if (startupCurrent(first.id)) {
           dispatch({
             type: "draft_changed",
             text: draftsRef.current[first.id] ?? "",
           });
         }
-        if (startupCurrent()) setLoaded(true);
+        if (startupCurrent(first.id)) setLoaded(true);
         // Dev screenshot seed: settle the podium/modal for the
         // requested screen after the real load above.
-        if (startupCurrent() && seed && !seedAppliedRef.current) {
+        if (startupCurrent(first.id) && seed && !seedAppliedRef.current) {
           seedAppliedRef.current = true;
           if (seed === "main" || seed === "conversation") {
             dispatchPodium({ type: "set_open", open: false });
@@ -554,7 +565,7 @@ export default function App() {
           }
         }
       } catch {
-        if (startupCurrent()) setLoaded(true);
+        if (startupCurrent(null)) setLoaded(true);
       }
     })();
     return () => {

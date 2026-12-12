@@ -72,22 +72,19 @@ function Get-MeasureLines {
     if (-not (Test-Path $logErr)) { return @() }
     $raw = Get-Content -Path $logErr -Raw -ErrorAction SilentlyContinue
     if ($null -eq $raw -or $raw -eq "") { return @() }
+    # Derive both the completeness check and the record list from
+    # the same snapshot: split the snapshot itself, so a torn write
+    # landing between two reads cannot pair a stale completeness
+    # flag with a newer line list (or vice versa).
     $complete = $raw -match "(\r\n|\n)$"
-    $lines = @(Select-String -Path $logErr -Pattern 'M0_MEASURE' -ErrorAction SilentlyContinue |
-        ForEach-Object { $_.Line })
-    if ($lines.Count -eq 0) { return @() }
-    if (-not $complete) {
-        # The trailing record has no newline yet: it may be a torn
-        # write still being appended, so hold it back for the next
-        # poll instead of consuming (and possibly skipping) a
-        # partial record. Only the file's own last line can be
-        # incomplete.
-        $lastLine = @(Get-Content -Path $logErr -Tail 1 -ErrorAction SilentlyContinue)
-        if ($lastLine.Count -gt 0 -and $lines[-1] -eq $lastLine[-1]) {
-            if ($lines.Count -eq 1) { return @() }
-            return @($lines | Select-Object -SkipLast 1)
-        }
+    $parts = $raw -split "\r?\n"
+    if (-not $complete -and $parts.Count -gt 0) {
+        # The final part lacks its newline: it may be a partial
+        # record still being appended, so hold it for the next poll.
+        $parts = $parts | Select-Object -SkipLast 1
     }
+    $lines = @($parts | Where-Object { $_ -match 'M0_MEASURE' })
+    if ($lines.Count -eq 0) { return @() }
     return $lines
 }
 

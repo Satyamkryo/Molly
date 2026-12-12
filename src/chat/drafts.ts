@@ -83,11 +83,14 @@ export function withDraft(
 }
 
 /** Heuristic for secret material that must never be written to
- * localStorage. Conservative: only well-known secret shapes. */
+ * localStorage. Conservative: only well-known secret shapes, with
+ * or without JSON-style quotes around the key. */
 export function looksLikeSecret(text: string): boolean {
   if (/-----BEGIN .*PRIVATE KEY-----/i.test(text)) return true;
   if (/\bsk-[A-Za-z0-9\-_]{10,}/.test(text)) return true;
-  if (/\b(api[_-]?key|secret|token|password)\s*[:=]\s*\S{8,}/i.test(text)) return true;
+  // Assignment keys with optional quotes: `api_key=…`, `"api_key": …`,
+  // `'token': …` — quoted or unquoted, before `:` or `=`.
+  if (/(?:^|[^A-Za-z0-9_])["']?(api[_-]?key|secret|token|password)["']?\s*[:=]\s*\S{8,}/i.test(text)) return true;
   if (/Bearer\s+[A-Za-z0-9\-._~+/=]{10,}/i.test(text)) return true;
   return false;
 }
