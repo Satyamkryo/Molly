@@ -101,6 +101,63 @@ describe("30 fps cap while a generation runs", () => {
     expect(podiumFpsCap(state)).toBe(0);
   });
 
+  it("a finished job is never resurrected by a stale snapshot, in either order", () => {
+    // Completed first, then the stale running snapshot arrives.
+    let state = podiumReducer(initialPodiumState, {
+      type: "completed",
+      jobId: "job-1",
+      versionId: "v2",
+      opensPodium: true,
+    });
+    state = podiumReducer(state, { type: "job_started", jobId: "job-1" });
+    expect(state.runningJobIds).toEqual([]);
+    state = podiumReducer(state, { type: "progress", jobId: "job-1" });
+    expect(state.runningJobIds).toEqual([]);
+
+    // Snapshot first, then completion: removed and remembered.
+    let other = podiumReducer(initialPodiumState, { type: "job_started", jobId: "job-9" });
+    expect(other.runningJobIds).toEqual(["job-9"]);
+    other = podiumReducer(other, {
+      type: "completed",
+      jobId: "job-9",
+      versionId: "v1",
+      opensPodium: true,
+    });
+    expect(other.runningJobIds).toEqual([]);
+    other = podiumReducer(other, { type: "job_started", jobId: "job-9" });
+    expect(other.runningJobIds).toEqual([]);
+
+    // Failed jobs are terminal too.
+    let failed = podiumReducer(initialPodiumState, { type: "job_started", jobId: "job-2" });
+    failed = podiumReducer(failed, { type: "failed", jobId: "job-2" });
+    failed = podiumReducer(failed, { type: "job_started", jobId: "job-2" });
+    expect(failed.runningJobIds).toEqual([]);
+  });
+
+  it("completion without a resolved asset does not retain another version's asset", () => {
+    const state: PodiumState = {
+      ...initialPodiumState,
+      selectedVersionId: "v1",
+      selectedAssetId: "asset-of-v1",
+    };
+    const next = podiumReducer(state, {
+      type: "completed",
+      jobId: "job-1",
+      versionId: "v2",
+      opensPodium: true,
+    });
+    expect(next.selectedVersionId).toBe("v2");
+    expect(next.selectedAssetId).toBeNull();
+    // Same-version completion keeps the paired asset.
+    const same = podiumReducer(state, {
+      type: "completed",
+      jobId: "job-1",
+      versionId: "v1",
+      opensPodium: true,
+    });
+    expect(same.selectedAssetId).toBe("asset-of-v1");
+  });
+
   it("duplicate progress for one job does not double-count", () => {
     let state = podiumReducer(initialPodiumState, { type: "progress", jobId: "j" });
     state = podiumReducer(state, { type: "progress", jobId: "j" });
@@ -131,6 +188,20 @@ describe("version selection", () => {
     // A loaded workspace with assets opens the podium on its
     // selected version, so prior work is immediately readable.
     expect(next.open).toBe(true);
+  });
+
+  it("assets_loaded prefers the delivered version over later candidates", () => {
+    // v1 was delivered; v2 is a later rejected attempt and v3 a
+    // cancelled run's candidate. The fallback must land on v1.
+    const next = podiumReducer(initialPodiumState, {
+      type: "assets_loaded",
+      versions: [
+        { ...v1, delivered: true },
+        v2,
+        { versionId: "v3", assetId: "a1", versionNumber: 3, createdAtMs: 300 },
+      ],
+    });
+    expect(next.selectedVersionId).toBe("v1");
   });
 
   it("assets_loaded with no versions clears the selection", () => {

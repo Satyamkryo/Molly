@@ -231,6 +231,15 @@ describe("chat reducer delivery invariants", () => {
     expect(state.approvedImageVersionId).toBeNull();
     state = chatReducer(state, { type: "image_approved", versionId: "v2" });
     expect(state.approvedImageVersionId).toBe("v2");
+    // Approving an earlier version from history records it on the
+    // owning card even though v2 is current.
+    state = chatReducer(state, { type: "image_approved", versionId: "v1" });
+    expect(state.approvedImageVersionId).toBe("v1");
+    const earlierCard = state.items.find((i) => i.type === "imageCard");
+    expect(
+      earlierCard?.type === "imageCard" && earlierCard.card.approvedVersionId,
+    ).toBe("v1");
+    expect(earlierCard?.type === "imageCard" && earlierCard.card.versionId).toBe("v2");
   });
 
   it("keeps appending tokens to the tracked reply when items land after it", () => {
@@ -291,6 +300,49 @@ describe("chat reducer delivery invariants", () => {
     expect(cardItem.card.approvedVersionId).toBe("v1");
     expect(cardItem.card.versionId).toBe("v2");
     expect(state.approvedImageVersionId).toBe("v1");
+  });
+
+  it("thumbnail loads never change the restored approved reference", () => {
+    let state = chatReducer(initialChatState, {
+      type: "cards_loaded",
+      cards: [
+        {
+          cardId: "card-1",
+          versionId: "v1",
+          state: "ready",
+          stage: "Reference image ready",
+          percent: null,
+          versions: ["v1"],
+          approvedVersionId: "v1",
+        },
+        {
+          cardId: "card-2",
+          versionId: "v2",
+          state: "ready",
+          stage: "Reference image ready",
+          percent: null,
+          versions: ["v2"],
+          approvedVersionId: "v2",
+        },
+      ],
+    });
+    // The last restored approval is the generation reference.
+    expect(state.approvedImageVersionId).toBe("v2");
+    // A late thumbnail for the earlier card (even one flagged
+    // approved) updates only its pixels.
+    state = chatReducer(state, {
+      type: "image_data_loaded",
+      cardId: "card-1",
+      versionId: "v1",
+      imageDataUrl: "data:image/png;base64,V1",
+      approved: true,
+    });
+    expect(state.approvedImageVersionId).toBe("v2");
+    const card1 = state.items.find(
+      (i) => i.type === "imageCard" && i.card.cardId === "card-1",
+    );
+    expect(card1?.type === "imageCard" && card1.card.imageDataUrl).toContain("V1");
+    expect(card1?.type === "imageCard" && card1.card.approvedVersionId).toBe("v1");
   });
 
   it("clears prior pixels when cardMoved changes the version without new pixels", () => {

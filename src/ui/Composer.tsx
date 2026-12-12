@@ -107,6 +107,10 @@ export default function Composer(props: Props) {
           value={value}
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={(event) => {
+            // An Enter that confirms an IME composition must not
+            // send (or even preventDefault) — it belongs to the
+            // composition. Ordinary Enter sends, Shift+Enter wraps.
+            if (event.nativeEvent.isComposing) return;
             if (sendKeyAction(event.key, event.shiftKey) === "send") {
               event.preventDefault();
               if (canSendNow(value, streaming)) onSend();

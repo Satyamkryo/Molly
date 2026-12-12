@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 /**
  * Draggable panel sash between the sidebar/main panel and the
@@ -117,6 +117,18 @@ export default function ResizeHandle({
     setDragging(false);
     document.body.classList.remove("panel-resizing");
   };
+
+  // Unmounting mid-drag (e.g. the panel collapses) must not leave
+  // the global resize style behind: only the handle that owns
+  // the active drag removes it.
+  useEffect(() => {
+    return () => {
+      if (dragRef.current) {
+        dragRef.current = null;
+        document.body.classList.remove("panel-resizing");
+      }
+    };
+  }, []);
 
   return (
     <div

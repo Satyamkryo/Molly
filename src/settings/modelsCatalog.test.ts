@@ -244,6 +244,16 @@ describe("Bug 3: picker contents after Test connection", () => {
     // And with only a legacy profile, the 3D card starts empty.
     expect(defaultSlotIds([legacy]).model).toBe("");
     expect(defaultSlotIds([legacy]).image).toBe("legacy-1");
+
+    // A no-role workflow profile is the core's legacy 3D service:
+    // it routes to the 3D card (never the picture card), while a
+    // no-role protocol profile keeps the picture fallback above.
+    const legacyWorkflow = gen("legacy-wf-1");
+    legacyWorkflow.adapter = "workflow";
+    expect(profileBelongsToSlot(legacyWorkflow, "model")).toBe(true);
+    expect(profileBelongsToSlot(legacyWorkflow, "image")).toBe(false);
+    expect(defaultSlotIds([legacyWorkflow]).model).toBe("legacy-wf-1");
+    expect(defaultSlotIds([legacyWorkflow]).image).toBe("");
   });
 
   it("per-card filtered pickers and short status lines (image/3D)", () => {

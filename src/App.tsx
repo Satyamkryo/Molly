@@ -80,7 +80,7 @@ import {
   type DraftCache,
 } from "./chat/drafts";
 import { applyTheme, loadTheme, themeIds, type ThemeId } from "./design-system/tokens";
-import { screenSeed, type SeedScreen } from "./dev/screenSeed";
+import { screenSeed, themeSeed, type SeedScreen } from "./dev/screenSeed";
 
 interface Workspace {
   id: string;
@@ -194,6 +194,11 @@ export default function App() {
   const [galleryDraft, setGalleryDraft] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const workspaceIdRef = useRef<string | null>(null);
+  // Monotonic navigation counter: every conversation load (and
+  // trip home) takes a fresh id, so a load superseded by navigating
+  // away and back to the same workspace can never pass as current
+  // again just because the workspace id matches once more.
+  const navRequestRef = useRef(0);
   // At home there is no selected workspace: reads see null, so
   // every async continuation for the previous chat stands down.
   workspaceIdRef.current = atHome ? null : workspaceId;
@@ -260,9 +265,13 @@ export default function App() {
   }, [loadProfiles]);
 
   // Stored theme (config in the store) wins over the local cache;
-  // the cache already applied a theme before first render.
+  // the cache already applied a theme before first render. A valid
+  // development seed wins over the stored theme, matching the
+  // pre-render hydration in main.tsx (`themeSeed() ?? loadTheme()`);
+  // with no seed, stored precedence is unchanged.
   useEffect(() => {
     if (!isTauri()) return;
+    if (themeSeed()) return;
     void invoke<string | null>("get_theme")
       .then((stored) => {
         if (stored && (themeIds as readonly string[]).includes(stored)) {
@@ -301,7 +310,6 @@ export default function App() {
             cardId,
             versionId,
             imageDataUrl: url,
-            approved: approvedRef.current === versionId,
           });
         })
         .catch(() => {});
@@ -325,6 +333,7 @@ export default function App() {
             assetId: v.assetId,
             versionNumber: v.versionNumber,
             createdAtMs: v.createdAtMs,
+            delivered: v.delivered ?? false,
           })),
       ),
     });
@@ -379,19 +388,22 @@ export default function App() {
 
   const loadConversation = useCallback(
     async (id: string) => {
+      const requestId = ++navRequestRef.current;
+      const isCurrent = () =>
+        navRequestRef.current === requestId && workspaceIdRef.current === id;
       dispatch({ type: "reset" });
       dispatchPodium({ type: "reset_running" });
       setBriefConfirmed(false);
       setSelectedCardId(null);
       try {
         const messages = await listMessages(id);
-        if (workspaceIdRef.current !== id) return;
+        if (!isCurrent()) return;
         if (messages.length > 0) dispatch({ type: "history_loaded", messages });
         const brief = await getBrief(id);
-        if (workspaceIdRef.current !== id) return;
+        if (!isCurrent()) return;
         if (brief) dispatch({ type: "brief_proposed", brief });
         const cards = await listImageCards(id);
-        if (workspaceIdRef.current !== id) return;
+        if (!isCurrent()) return;
         if (cards.length > 0) {
           const versionsByCard = await Promise.all(
             cards.map(async (c) => {
@@ -402,7 +414,7 @@ export default function App() {
               }
             }),
           );
-          if (workspaceIdRef.current !== id) return;
+          if (!isCurrent()) return;
           const versionsMap = new Map(versionsByCard);
           dispatch({
             type: "cards_loaded",
@@ -424,13 +436,15 @@ export default function App() {
               const versionId = card.versionId;
               void getImageData(versionId)
                 .then((url) => {
-                  if (workspaceIdRef.current !== id) return;
+                  if (!isCurrent()) return;
+                  // Pixels only: the approved reference was already
+                  // restored by cards_loaded above and must not be
+                  // moved by this thumbnail arriving.
                   dispatch({
                     type: "image_data_loaded",
                     cardId: card.id,
                     versionId,
                     imageDataUrl: url,
-                    approved: card.approvedVersionId === versionId,
                   });
                 })
                 .catch(() => {});
@@ -438,8 +452,10 @@ export default function App() {
           }
         }
         // Still-running jobs from the store become job cards again.
+        if (!isCurrent()) return;
         try {
           const jobs = await listJobs(id);
+          if (!isCurrent()) return;
           for (const job of jobs) {
             if (job.toolId !== "generate") continue;
             if (!["pending", "running", "needs_recovery"].includes(job.status)) continue;
@@ -486,12 +502,28 @@ export default function App() {
         const first = list.find((w) => (w.messageCount ?? 0) > 0) ?? null;
         if (!first) {
           setAtHome(true);
+          // Restore the home surface's cached draft from the
+          // persisted draft cache loaded at startup.
+          if (!cancelled) {
+            dispatch({
+              type: "draft_changed",
+              text: draftsRef.current[HOME_DRAFT_KEY] ?? "",
+            });
+          }
           if (!cancelled) setLoaded(true);
           return;
         }
         applyWorkspaceId(first.id);
         await refreshAssets(first.id);
         await loadConversation(first.id);
+        // Restore that workspace's cached draft (the load above
+        // reset the conversation, draft included).
+        if (!cancelled) {
+          dispatch({
+            type: "draft_changed",
+            text: draftsRef.current[first.id] ?? "",
+          });
+        }
         if (!cancelled) setLoaded(true);
         // Dev screenshot seed: settle the podium/modal for the
         // requested screen after the real load above.
@@ -651,6 +683,13 @@ export default function App() {
 
   const stashCurrentDraft = useCallback((): DraftCache => {
     const key = draftKeyFor(atHomeRef.current, workspaceIdRef.current);
+    // An empty composer here usually means a conversation load
+    // just reset the state (its draft restore is still pending),
+    // while typing already persists every edit under this key —
+    // stashing "" would delete the saved draft. Preserve it.
+    if (chatStateRef.current.draft.length === 0) {
+      return draftsRef.current;
+    }
     const next = withDraft(draftsRef.current, key, chatStateRef.current.draft);
     draftsRef.current = next;
     setDrafts(next);
@@ -667,8 +706,23 @@ export default function App() {
     dispatch({ type: "draft_changed", text: draftsRef.current[key] ?? "" });
   }, []);
 
+  // Typing persists the edit under the active surface's draft key
+  // immediately, so an unsent draft survives navigation and
+  // restarts alike (not only a stash on the way out). Sending
+  // still clears only the sent surface's entry (see sendText).
+  const onDraftChange = useCallback((text: string) => {
+    dispatch({ type: "draft_changed", text });
+    const key = draftKeyFor(atHomeRef.current, workspaceIdRef.current);
+    const next = withDraft(draftsRef.current, key, text);
+    draftsRef.current = next;
+    setDrafts(next);
+  }, []);
+
   const goHome = useCallback(() => {
     const next = stashCurrentDraft();
+    // Going home is a navigation too: any in-flight conversation
+    // load is stale from here on.
+    navRequestRef.current += 1;
     setScreen("chat");
     setAtHome(true);
     setPodiumFull(false);
@@ -864,13 +918,23 @@ export default function App() {
         }
         if (isFirstTurn) {
           // The chat is named from the user's own first message —
-          // never from a brief title or an LLM-suggested title.
-          const title = chatTitleFromUserText(text);
-          if (title) {
-            void renameWorkspace(wsId, title).then(() => refreshWorkspaces());
-          } else {
-            void refreshWorkspaces();
-          }
+          // never from a brief title or an LLM-suggested title, and
+          // never from the raw typed text: the title derives from
+          // the redacted text the backend saved in the transcript
+          // (the `text` here is pre-redaction and could carry a
+          // pasted secret into the persisted workspace title).
+          void (async () => {
+            let title = "";
+            try {
+              const messages = await listMessages(wsId);
+              const firstUser = messages.find((m) => m.role === "user");
+              if (firstUser) title = chatTitleFromUserText(firstUser.content);
+            } catch {
+              title = "";
+            }
+            if (title) await renameWorkspace(wsId, title);
+            await refreshWorkspaces();
+          })();
         }
       } catch (error) {
         if (!stillSelected()) return;
@@ -900,7 +964,10 @@ export default function App() {
       if (homeSendInFlightRef.current) return;
       homeSendInFlightRef.current = true;
       try {
-        const created = await createWorkspace(chatTitleFromUserText(text));
+        // Neutral title at creation: the real name is derived
+        // after the turn from the redacted transcript text (see
+        // sendText), never from the raw first message.
+        const created = await createWorkspace("New chat");
         if (!created) return;
         clearDraft(HOME_DRAFT_KEY);
         setAtHome(false);
@@ -927,7 +994,7 @@ export default function App() {
       setBusy(true);
       try {
         stashCurrentDraft();
-        const created = await createWorkspace(chatTitleFromUserText(trimmed));
+        const created = await createWorkspace("New chat");
         if (!created) return;
         setGalleryDraft("");
         setAtHome(false);
@@ -1109,8 +1176,15 @@ export default function App() {
     if (!ws) return;
     try {
       await approveImageCmd(ws, versionId);
+      // Apply only to the workspace approval began in: if the
+      // user switched away while the command ran, discard the
+      // result rather than marking anything in the newly selected
+      // workspace (whose cards_loaded state already restored its
+      // own persisted approval).
+      if (workspaceIdRef.current !== ws) return;
       dispatch({ type: "image_approved", versionId });
     } catch (error) {
+      if (workspaceIdRef.current !== ws) return;
       dispatch({
         type: "notice_added",
         id: `approve-err-${Date.now()}`,
@@ -1141,14 +1215,18 @@ export default function App() {
   // --- Attach / import a reference picture ---------------------------
 
   const onImportedCard = useCallback(
-    (cardId: string, versionId: string) => {
-      const ws = workspaceIdRef.current;
-      if (!ws) return;
+    (workspaceId: string, cardId: string, versionId: string) => {
+      // The card belongs to the workspace the import started in,
+      // even if the user has since switched elsewhere: it is
+      // delivered to that workspace (applyDelivery drops it here
+      // while it is off-screen) and never opened in the workspace
+      // that happens to be selected now.
       applyDelivery({
-        conversationId: ws,
+        conversationId: workspaceId,
         cardId,
         kind: { kind: "cardMoved", versionId },
       });
+      if (workspaceIdRef.current !== workspaceId) return;
       if (screenRef.current === "gallery") {
         setScreen("chat");
         setPendingCardVersionId(versionId);
@@ -1165,7 +1243,7 @@ export default function App() {
       if (!ws) return;
       try {
         const card = await importReferenceImage(ws, { path });
-        if (card.versionId) onImportedCard(card.id, card.versionId);
+        if (card.versionId) onImportedCard(ws, card.id, card.versionId);
       } catch (error) {
         dispatch({
           type: "notice_added",
@@ -1183,6 +1261,17 @@ export default function App() {
     async (file: File) => {
       const ws = workspaceIdRef.current;
       if (!ws) return;
+      // Refuse oversized files before reading/encoding them whole
+      // (the core enforces the same 25 MB bound again).
+      if (file.size > 25 * 1024 * 1024) {
+        dispatch({
+          type: "notice_added",
+          id: `attach-err-${Date.now()}`,
+          text: "That picture is too large. Choose one under 25 MB.",
+          settingsAction: true,
+        });
+        return;
+      }
       try {
         const buffer = new Uint8Array(await file.arrayBuffer());
         let binary = "";
@@ -1194,7 +1283,7 @@ export default function App() {
           dataBase64: btoa(binary),
           fileName: file.name,
         });
-        if (card.versionId) onImportedCard(card.id, card.versionId);
+        if (card.versionId) onImportedCard(ws, card.id, card.versionId);
       } catch (error) {
         dispatch({
           type: "notice_added",
@@ -1262,6 +1351,7 @@ export default function App() {
       try {
         const fresh = await refreshAssets(item.workspaceId);
         await loadConversation(item.workspaceId);
+        if (workspaceIdRef.current === item.workspaceId) restoreDraft(item.workspaceId);
         const version = fresh
           .flatMap((b) => b.versions)
           .find((v) => v.id === item.versionId);
@@ -1270,7 +1360,7 @@ export default function App() {
         setAnnounce(`That model couldn't be opened: ${String(error)}`);
       }
     },
-    [refreshAssets, loadConversation, viewVersion, stashCurrentDraft],
+    [refreshAssets, loadConversation, viewVersion, stashCurrentDraft, restoreDraft],
   );
 
   const openGalleryImage = useCallback(
@@ -1283,11 +1373,12 @@ export default function App() {
       try {
         await refreshAssets(item.workspaceId);
         await loadConversation(item.workspaceId);
+        if (workspaceIdRef.current === item.workspaceId) restoreDraft(item.workspaceId);
       } catch (error) {
         setAnnounce(`That picture couldn't be opened: ${String(error)}`);
       }
     },
-    [refreshAssets, loadConversation, stashCurrentDraft],
+    [refreshAssets, loadConversation, stashCurrentDraft, restoreDraft],
   );
 
   // --- Derived layout state ------------------------------------------
@@ -1337,7 +1428,7 @@ export default function App() {
   const chatComposer = (
     <Composer
       value={chatState.draft}
-      onChange={(text) => dispatch({ type: "draft_changed", text })}
+      onChange={onDraftChange}
       onSend={() => void sendChat()}
       streaming={chatState.replyStreaming}
       onStop={() => {
@@ -1356,7 +1447,7 @@ export default function App() {
   const mainComposer = (
     <Composer
       value={chatState.draft}
-      onChange={(text) => dispatch({ type: "draft_changed", text })}
+      onChange={onDraftChange}
       onSend={() => void sendChat()}
       streaming={chatState.replyStreaming}
       onStop={() => {
@@ -1506,7 +1597,7 @@ export default function App() {
                             type="button"
                             className="example-chip"
                             onClick={() => {
-                              dispatch({ type: "draft_changed", text: chip });
+                              onDraftChange(chip);
                               setComposerFocusNonce((n) => n + 1);
                             }}
                           >
@@ -1531,7 +1622,7 @@ export default function App() {
                   items={chatState.items}
                   briefConfirmed={briefConfirmed}
                   confirmPending={confirmPending}
-                  onSaveBrief={(brief) => void saveBriefForm(brief).catch(() => {})}
+                  onSaveBrief={(brief) => saveBriefForm(brief)}
                   onConfirmBrief={(brief) => void confirmMake(brief)}
                   onReferenceBrief={(brief) => void createReference(brief)}
                   onOpenImageCard={setSelectedCardId}

@@ -65,17 +65,25 @@ export function roleOf(profile: ProfileDto): string | null {
 /**
  * Whether a profile belongs on a card: chat profiles only on the
  * chat card; generation profiles only on the card matching their
- * saved role. Legacy profiles with no role show on the picture
- * card only (the first card they fit); a not-yet-split “both”
- * profile shows on both generation cards until the backend
- * migration splits it — it is never silently shared after that.
+ * saved role. Legacy profiles with no role follow the core's
+ * legacy resolution: a workflow profile belongs to the 3D card
+ * (the picture resolver skips no-role workflow profiles), while
+ * any other no-role profile keeps the picture-card fallback. A
+ * not-yet-split “both” profile shows on both generation cards
+ * until the backend migration splits it — it is never silently
+ * shared after that.
  */
 export function profileBelongsToSlot(profile: ProfileDto, slot: Slot): boolean {
   if (slot === "chat") return profile.kind === "chat";
   if (profile.kind !== "generation") return false;
   const role = roleOf(profile);
   if (role === "both") return true;
-  if (slot === "image") return role === "image" || role === null;
+  if (role === null) {
+    return slot === "model"
+      ? profile.adapter === "workflow"
+      : profile.adapter !== "workflow";
+  }
+  if (slot === "image") return role === "image";
   return role === "model";
 }
 
@@ -86,13 +94,17 @@ export function candidatesForSlot(profiles: ProfileDto[], slot: Slot): ProfileDt
 
 export function defaultSlotIds(profiles: ProfileDto[]): SlotIds {
   const generation = profiles.filter((p) => p.kind === "generation");
+  // Same legacy distinction as profileBelongsToSlot: no-role
+  // workflow profiles default to the 3D card; other no-role
+  // profiles keep the picture-card fallback.
   const image =
     generation.find((p) => roleOf(p) === "image") ??
-    generation.find((p) => roleOf(p) === null) ??
+    generation.find((p) => roleOf(p) === null && p.adapter !== "workflow") ??
     generation.find((p) => roleOf(p) === "both");
   const model =
     generation.find((p) => roleOf(p) === "model") ??
-    generation.find((p) => roleOf(p) === "both");
+    generation.find((p) => roleOf(p) === "both") ??
+    generation.find((p) => roleOf(p) === null && p.adapter === "workflow");
   return {
     chat: candidatesForSlot(profiles, "chat")[0]?.id ?? "",
     image: image?.id ?? "",

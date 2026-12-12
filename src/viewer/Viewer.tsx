@@ -107,7 +107,10 @@ function AnimationPlayer({
   animations: THREE.AnimationClip[];
   fpsCap: number;
 }) {
-  const { actions, mixer } = useAnimations(animations, scene);
+  // No mixer handle is kept here: `useAnimations` already updates
+  // its mixer every frame internally — a second update here would
+  // advance animations twice as fast.
+  const { actions } = useAnimations(animations, scene);
   const invalidate = useThree((state) => state.invalidate);
   const hasClips = Object.keys(actions).length > 0;
 
@@ -128,14 +131,20 @@ function AnimationPlayer({
   // useFrame would stall, because no frame runs to retry.) When
   // uncapped the mixer drives frames itself below.
   useEffect(() => {
-    if (!hasClips || fpsCap <= 0) return;
+    if (!hasClips) return;
+    if (fpsCap <= 0) {
+      // Transitioning to uncapped: request one frame so the
+      // uncapped useFrame loop below can take over in demand mode
+      // (no frame would otherwise run to start it).
+      invalidate();
+      return;
+    }
     const id = window.setInterval(() => invalidate(), 1000 / fpsCap);
     return () => window.clearInterval(id);
   }, [hasClips, fpsCap, invalidate]);
 
-  useFrame((_, delta) => {
-    if (!mixer || !hasClips) return;
-    mixer.update(Math.min(delta, 0.05));
+  useFrame(() => {
+    if (!hasClips) return;
     if (fpsCap <= 0) invalidate();
   });
 
@@ -197,7 +206,12 @@ function CameraRig({
   const size = useThree((state) => state.size);
   const invalidate = useThree((state) => state.invalidate);
   const controls = useThree((state) => state.controls) as unknown as
-    | { target: THREE.Vector3; update: () => void }
+    | {
+        target: THREE.Vector3;
+        update: () => void;
+        minDistance?: number;
+        maxDistance?: number;
+      }
     | null;
 
   const viewNonce = viewRequest?.nonce ?? 0;
@@ -209,22 +223,34 @@ function CameraRig({
     const aspect = size.width > 0 ? size.width / size.height : 1;
     const effectiveRadius = radius > 0 ? radius : radiusRef.current;
     const distance = fitDistance(effectiveRadius, fov, aspect);
-    // Clipping planes from the same bounds: near inside the fit,
-    // far beyond the model at that distance.
-    perspective.near = Math.max(distance - effectiveRadius * 1.5, effectiveRadius * 0.05);
+    // Clipping planes from the same bounds, kept valid at the
+    // closest permitted zoom: near stays well inside the closest
+    // camera distance below, so a front-facing surface (even one
+    // at the model's centre plane) remains visible on close-up
+    // instead of being clipped away long before touching it;
+    // far stays beyond the model at the fit distance.
+    perspective.near = Math.max(effectiveRadius * 0.01, 0.001);
     perspective.far = distance + effectiveRadius * 4;
     perspective.updateProjectionMatrix();
     const position = cameraPositionForView(view, [0, 0, 0], distance);
     camera.position.set(position[0], position[1], position[2]);
     camera.lookAt(0, 0, 0);
     if (controls) {
+      // Zoom limits paired with the planes above: closest approach
+      // stays outside `near` (front faces remain visible), and
+      // farthest zoom stays inside `far` (the model never clips
+      // out when zooming away).
+      controls.minDistance = effectiveRadius * 0.05;
+      controls.maxDistance = Math.max(distance * 2, effectiveRadius * 4);
       controls.target.set(0, 0, 0);
       controls.update();
     }
     invalidate();
-    // fitNonce/viewNonce/url/radius stand in for the request identity.
+    // fitNonce/viewNonce/url/radius stand in for the request identity;
+    // viewport size is a dependency too, so resizing the mounted
+    // viewer refits the camera for the new aspect ratio.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, viewNonce, fitNonce, radius]);
+  }, [url, viewNonce, fitNonce, radius, size.width, size.height]);
 
   return null;
 }

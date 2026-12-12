@@ -29,7 +29,9 @@ export default function ImageCard({ card, onOpen, onApprove }: Props) {
         aria-label={
           card.state === "ready"
             ? "Open the reference picture larger"
-            : "Reference picture in progress"
+            : card.state === "failed"
+              ? "Reference picture could not be made"
+              : "Reference picture in progress"
         }
       >
         {card.state === "ready" && card.imageDataUrl ? (
@@ -53,21 +55,28 @@ export default function ImageCard({ card, onOpen, onApprove }: Props) {
             </span>
           ) : null}
         </div>
-        {card.state === "failed" ? (
-          <p className="reference-note reference-error">
-            {card.error ?? "That picture could not be made."}
-          </p>
-        ) : (
-          <p className="reference-note">
-            {card.state === "creating" && card.percent !== null
+        {/* One status region stays mounted across stage and
+            failure updates, politely announcing changes while
+            focus remains on the composer. */}
+        <p
+          className={
+            card.state === "failed"
+              ? "reference-note reference-error"
+              : "reference-note"
+          }
+          role="status"
+          aria-live="polite"
+        >
+          {card.state === "failed"
+            ? (card.error ?? "That picture could not be made.")
+            : card.state === "creating" && card.percent !== null
               ? `${card.stage} · ${card.percent}%`
               : card.state === "ready" && approved
                 ? `${stageSentence} The 3D model will use this version.`
                 : card.state === "ready"
                   ? `${stageSentence} Comment on it, or approve this version for the 3D model.`
                   : stageSentence}
-          </p>
-        )}
+        </p>
         {card.state === "ready" ? (
           <div className="reference-actions">
             <button type="button" className="btn" onClick={() => onOpen(card.cardId)}>

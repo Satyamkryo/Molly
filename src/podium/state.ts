@@ -21,6 +21,9 @@ export interface PodiumState {
   selectedAssetId: string | null;
   /** 3D generation jobs currently running (for the fps cap). */
   runningJobIds: string[];
+  /** Jobs already completed/failed here: a stale running snapshot
+   * or late progress for one of these must never resurrect it. */
+  finishedJobIds?: string[];
 }
 
 export const initialPodiumState: PodiumState = {
@@ -28,6 +31,7 @@ export const initialPodiumState: PodiumState = {
   selectedVersionId: null,
   selectedAssetId: null,
   runningJobIds: [],
+  finishedJobIds: [],
 };
 
 export interface LoadedVersionRef {
@@ -35,6 +39,11 @@ export interface LoadedVersionRef {
   assetId: string;
   versionNumber: number;
   createdAtMs: number;
+  /** A completed job delivered this version (the persisted
+   * default). Absent/false for candidate versions of runs that
+   * never delivered them (still running, failed, cancelled, or
+   * later attempts a completed run did not pick). */
+  delivered?: boolean;
 }
 
 export type PodiumAction =
@@ -83,6 +92,16 @@ function withoutRunning(state: PodiumState, jobId?: string): string[] {
   return state.runningJobIds.filter((id) => id !== jobId);
 }
 
+function withFinished(state: PodiumState, jobId?: string): string[] {
+  const finished = state.finishedJobIds ?? [];
+  if (!jobId || finished.includes(jobId)) return finished;
+  return [...finished, jobId];
+}
+
+function isFinished(state: PodiumState, jobId?: string): boolean {
+  return !!jobId && (state.finishedJobIds ?? []).includes(jobId);
+}
+
 export function podiumReducer(
   state: PodiumState,
   action: PodiumAction,
@@ -111,10 +130,15 @@ export function podiumReducer(
         // podium opens so a loaded workspace shows its asset.
         return { ...state, selectedAssetId: current.assetId, open: true };
       }
-      // No (or stale) selection: fall back to the newest version so
-      // a reopened workspace shows its latest asset selected, with
-      // the podium open on it.
-      const latest = [...action.versions].sort(
+      // No (or stale) selection: fall back to the newest delivered
+      // version when one exists, so a reopened workspace shows the
+      // version the last completed run actually delivered — never
+      // a later rejected attempt (or a cancelled run's candidate)
+      // that merely sits later in history. Only when nothing was
+      // ever delivered does the newest version overall show.
+      const delivered = action.versions.filter((v) => v.delivered);
+      const pool = delivered.length > 0 ? delivered : action.versions;
+      const latest = [...pool].sort(
         (a, b) =>
           b.createdAtMs - a.createdAtMs || b.versionNumber - a.versionNumber,
       )[0];
@@ -126,25 +150,40 @@ export function podiumReducer(
       };
     }
     case "job_started":
+      // A stale running snapshot landing after completion must
+      // not resurrect the finished job (either event order).
+      if (isFinished(state, action.jobId)) return state;
       return { ...state, runningJobIds: withRunning(state, action.jobId) };
     case "progress":
       // Progress only marks the job running. It never touches
       // `open`, so it can never reopen a collapsed podium.
-      return action.jobId
-        ? { ...state, runningJobIds: withRunning(state, action.jobId) }
-        : state;
+      if (!action.jobId || isFinished(state, action.jobId)) return state;
+      return { ...state, runningJobIds: withRunning(state, action.jobId) };
     case "completed":
       return {
         ...state,
         runningJobIds: withoutRunning(state, action.jobId),
+        finishedJobIds: withFinished(state, action.jobId),
         selectedVersionId: action.versionId ?? state.selectedVersionId,
-        selectedAssetId: action.assetId ?? state.selectedAssetId,
+        // Never retain an asset id belonging to another version:
+        // a new delivered version without its asset resolved
+        // clears the stale pairing (the refreshed bundles that
+        // precede this event normally supply the asset).
+        selectedAssetId:
+          action.assetId ??
+          (action.versionId && action.versionId !== state.selectedVersionId
+            ? null
+            : state.selectedAssetId),
         open: action.opensPodium ? true : state.open,
       };
     case "failed":
-      return { ...state, runningJobIds: withoutRunning(state, action.jobId) };
+      return {
+        ...state,
+        runningJobIds: withoutRunning(state, action.jobId),
+        finishedJobIds: withFinished(state, action.jobId),
+      };
     case "reset_running":
-      return { ...state, runningJobIds: [] };
+      return { ...state, runningJobIds: [], finishedJobIds: [] };
     default:
       return state;
   }

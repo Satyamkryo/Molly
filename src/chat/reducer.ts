@@ -134,7 +134,11 @@ export type ChatAction =
       cardId: string;
       versionId: string;
       imageDataUrl: string;
-      approved: boolean;
+      /** Legacy field, ignored: a thumbnail load updates pixels
+       * only and must never change the selected approved
+       * reference (approval is restored from persisted card data
+       * and changed only by an explicit approval). */
+      approved?: boolean;
     }
   | { type: "image_approved"; versionId: string };
 
@@ -485,8 +489,12 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         };
         items = upsertCard(items, card, false);
       }
+      // The generation reference is the last restored approval in
+      // card order (cards arrive oldest first), independently of
+      // any thumbnail loads that follow.
       const restoredApproved =
-        action.cards.find((c) => c.approvedVersionId)?.approvedVersionId ?? null;
+        [...action.cards].reverse().find((c) => c.approvedVersionId)
+          ?.approvedVersionId ?? null;
       return {
         ...state,
         items,
@@ -510,31 +518,30 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       const versions = current.card.versions.includes(action.versionId)
         ? current.card.versions
         : [...current.card.versions, action.versionId];
+      // Pixels only: the approved selection (per-card and the
+      // workspace generation reference) is restored from persisted
+      // card data and changed only by `image_approved`, never by
+      // whichever thumbnail happens to finish loading last.
       items[index] = {
         type: "imageCard",
         card: {
           ...current.card,
           imageDataUrl: action.imageDataUrl,
           versions,
-          approvedVersionId: action.approved
-            ? action.versionId
-            : current.card.approvedVersionId,
         },
       };
-      return {
-        ...state,
-        items,
-        approvedImageVersionId: action.approved
-          ? action.versionId
-          : state.approvedImageVersionId,
-      };
+      return { ...state, items };
     }
     case "image_approved": {
       return {
         ...state,
         approvedImageVersionId: action.versionId,
+        // The owning card is the one whose history contains the
+        // approved version — which may be an earlier version than
+        // the card's current one (approving from the modal's
+        // version list records it on that card either way).
         items: state.items.map((item) =>
-          item.type === "imageCard" && item.card.versionId === action.versionId
+          item.type === "imageCard" && item.card.versions.includes(action.versionId)
             ? { ...item, card: { ...item.card, approvedVersionId: action.versionId } }
             : item,
         ),

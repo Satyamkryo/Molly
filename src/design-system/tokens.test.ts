@@ -72,7 +72,7 @@ interface TokensJson {
 /** Theme colours from the design tokens.json source of truth when it
  * is present in the tree, otherwise the generated copy in tokens.ts. */
 function themeColorsFromJson(): Record<string, Record<string, string>> {
-  const path = new URL("../../../design/design-system/tokens.json", import.meta.url);
+  const path = new URL("../../design/design-system/tokens.json", import.meta.url);
   if (!existsSync(path)) return colors;
   const parsed = JSON.parse(readFileSync(path, "utf8")) as TokensJson;
   const out: Record<string, Record<string, string>> = {};

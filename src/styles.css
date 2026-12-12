@@ -196,6 +196,7 @@ button:disabled {
   width: var(--sidebar-w, 320px);
   display: flex;
   min-height: 0;
+  position: relative;
 }
 
 .app-shell.podium-open .sidebar {
@@ -233,6 +234,11 @@ button:disabled {
 .app-shell.podium-full .panel-resize-handle {
   display: none;
 }
+/* Keyboard focus on the sash stays visibly indicated. */
+.panel-resize-handle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 body.panel-resizing,
 body.panel-resizing * {
   cursor: col-resize !important;
@@ -264,6 +270,12 @@ body.panel-resizing * {
 .rail-btn:hover {
   background: var(--surface);
   color: var(--ink);
+}
+/* The Chats drawer button only exists at narrow widths (shown in
+   the 1024px block below); at wider widths the chat list panel
+   sits beside the rail as usual. */
+.rail-chats-btn {
+  display: none;
 }
 /* No permanent active highlight: the current tab reads normal
    like the others and only highlights on hover (aria-current
@@ -2081,10 +2093,13 @@ body.panel-resizing * {
 /* Responsive down to the 900x600 minimum window */
 
 @media (max-width: 1100px) {
-  .sidebar {
+  /* Expanded sidebar only: a collapsed rail keeps its 52px width
+     at these widths too (.sidebar-collapsed sets it, and this
+     later block must not override it). */
+  .sidebar:not(.sidebar-collapsed) {
     width: min(var(--sidebar-w, 320px), 260px);
   }
-  .app-shell.podium-open .sidebar {
+  .app-shell.podium-open .sidebar:not(.sidebar-collapsed) {
     width: min(var(--sidebar-w, 320px), 232px);
   }
   .podium {
@@ -2112,6 +2127,21 @@ body.panel-resizing * {
   .sidebar .rail-separator {
     display: none;
   }
+  /* Chat history stays reachable: the rail gains a Chats button
+     that opens the panel as a drawer over the main area. */
+  .rail-chats-btn {
+    display: flex;
+  }
+  .sidebar.chats-open .chat-list-panel {
+    display: flex;
+    position: absolute;
+    left: 52px;
+    top: 0;
+    bottom: 0;
+    width: min(280px, calc(100vw - 52px));
+    z-index: 60;
+    background: var(--surface-raised);
+  }
   .panel-resize-handle {
     display: none;
   }
@@ -2124,9 +2154,11 @@ body.panel-resizing * {
     min-width: 300px;
     flex-basis: min(var(--podium-w, 560px), 340px);
   }
-  /* The preset row would wrap into the gizmo's corner; orbit and the
-     gizmo itself remain, and full view keeps the presets. */
-  .podium-views {
+  /* Split view only: the preset row would wrap into the gizmo's
+     corner there, while orbit and the gizmo remain. In full view
+     the podium has the whole width, so presets and Fit to model
+     stay visible at this width. */
+  .app-shell:not(.podium-full) .podium-views {
     display: none;
   }
 }

@@ -23,6 +23,7 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
   const [comment, setComment] = useState("");
   const [marking, setMarking] = useState(true);
   const [viewingId, setViewingId] = useState<string | null>(card.versionId);
+  const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
   const [frameSize, setFrameSize] = useState<RectSize>({ width: 0, height: 0 });
   const [imgNatural, setImgNatural] = useState<RectSize>({ width: 0, height: 0 });
@@ -42,6 +43,15 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
+
+  // A delivered version arriving while nothing is being viewed
+  // (viewingId null) becomes the viewed version; an explicit
+  // historical selection is preserved.
+  useEffect(() => {
+    if (viewingId === null && card.versionId) {
+      setViewingId(card.versionId);
+    }
+  }, [viewingId, card.versionId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -70,10 +80,19 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
       : viewingId === card.versionId && card.imageDataUrl
         ? viewingId
         : null;
-  const pixelsLoaded = displayedVersionId !== null;
-  const shownUrl = pixelsLoaded
+  const candidateUrl = displayedVersionId
     ? (thumbs[viewingId as string] ?? card.imageDataUrl ?? undefined)
     : undefined;
+  const shownUrl = candidateUrl;
+
+  // Readiness tracks the actual <img> load for the selected URL:
+  // reset whenever the URL changes (or a load fails), set only by
+  // that URL's onLoad. Marking/commenting/approval stay disabled
+  // until then.
+  useEffect(() => {
+    setLoadedUrl(null);
+  }, [shownUrl]);
+  const pixelsLoaded = displayedVersionId !== null && shownUrl !== undefined && loadedUrl === shownUrl;
 
   // Track the frame size so the selection overlay can be placed
   // over the visible (letterbox-excluded) picture rectangle.
@@ -196,6 +215,7 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
                       setViewingId(id);
                       setRegion(null);
                       setImgNatural({ width: 0, height: 0 });
+                      setLoadedUrl(null);
                     }}
                   >
                     Version {card.versions.indexOf(id) + 1}
@@ -223,12 +243,14 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
                   src={shownUrl}
                   alt="Reference picture of your model"
                   draggable={false}
-                  onLoad={(e) =>
+                  onLoad={(e) => {
                     setImgNatural({
                       width: e.currentTarget.naturalWidth,
                       height: e.currentTarget.naturalHeight,
-                    })
-                  }
+                    });
+                    setLoadedUrl(shownUrl ?? null);
+                  }}
+                  onError={() => setLoadedUrl(null)}
                 />
               ) : (
                 <span className="silhouette modal-silhouette" aria-hidden="true" />

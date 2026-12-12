@@ -7,7 +7,7 @@ interface Props {
   items: ChatItem[];
   briefConfirmed: boolean;
   confirmPending?: boolean;
-  onSaveBrief: (brief: Brief) => void;
+  onSaveBrief: (brief: Brief) => Promise<void> | void;
   onConfirmBrief: (brief: Brief) => void;
   onReferenceBrief: (brief: Brief) => void;
   onOpenImageCard: (cardId: string) => void;
@@ -98,12 +98,14 @@ export default function Conversation(props: Props) {
                     {item.done ? (item.message ?? "Your model is ready") : "3D generation running in background"}
                   </span>
                   {!item.done && item.stage !== "3D generation running in background" ? (
-                    <span className="job-stage">
+                    <span className="job-stage" role="status" aria-live="polite">
                       {item.stage}
                       {item.percent !== null ? ` · ${item.percent}%` : ""}
                     </span>
                   ) : item.percent !== null ? (
-                    <span className="job-stage">{item.percent}%</span>
+                    <span className="job-stage" role="status" aria-live="polite">
+                      {item.percent}%
+                    </span>
                   ) : null}
                   {!item.done ? (
                     <span

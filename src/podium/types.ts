@@ -29,6 +29,10 @@ export interface AssetVersionView {
   byteLen: number;
   createdAtMs: number;
   path: string;
+  /** True when a completed job delivered this version (the
+   * default), or it was stored directly with no job. Candidate
+   * versions from running/failed/cancelled runs are false. */
+  delivered?: boolean;
 }
 
 export interface AssetBundleView {

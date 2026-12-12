@@ -5,7 +5,7 @@ interface Props {
   brief: Brief;
   confirmed: boolean;
   confirmPending?: boolean;
-  onSave: (brief: Brief) => void;
+  onSave: (brief: Brief) => Promise<void> | void;
   onConfirm: (brief: Brief) => void;
   onReference: (brief: Brief) => void;
 }
@@ -41,6 +41,20 @@ export default function BriefCard({ brief, confirmed, confirmPending = false, on
   const [polygon, setPolygon] = useState(
     brief.polygonTarget === null ? "" : String(brief.polygonTarget),
   );
+  const [saveError, setSaveError] = useState("");
+
+  // Restores every field from the saved brief: Back discards
+  // edits, and reopening Edit always shows the saved values.
+  const resetFromBrief = () => {
+    setTitle(brief.title);
+    setIntendedUse(brief.intendedUse);
+    setStyle(brief.style);
+    setMaterials(brief.materials.join(", "));
+    setMustHaves(brief.mustHaves.join("\n"));
+    setPreferences(brief.preferences.join("\n"));
+    setPolygon(brief.polygonTarget === null ? "" : String(brief.polygonTarget));
+    setSaveError("");
+  };
 
   const form = (): Brief => ({
     title: title.trim(),
@@ -61,6 +75,7 @@ export default function BriefCard({ brief, confirmed, confirmPending = false, on
       .filter(Boolean)
       .join(" · ");
     const rows: { label: string; value: string }[] = [];
+    if (brief.title.trim()) rows.push({ label: "Making", value: brief.title });
     if (brief.intendedUse.trim()) rows.push({ label: "For", value: brief.intendedUse });
     if (brief.mustHaves.length > 0)
       rows.push({ label: "Must have", value: brief.mustHaves.join(", ") });
@@ -98,7 +113,14 @@ export default function BriefCard({ brief, confirmed, confirmPending = false, on
           <button type="button" className="btn" onClick={() => onReference(brief)}>
             Create a reference picture first
           </button>
-          <button type="button" className="btn btn-ghost" onClick={() => setEditing(true)}>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => {
+              resetFromBrief();
+              setEditing(true);
+            }}
+          >
             Edit brief
           </button>
         </div>
@@ -107,7 +129,11 @@ export default function BriefCard({ brief, confirmed, confirmPending = false, on
   }
 
   return (
-    <div className="brief-card" aria-label="Edit your brief">
+    <div
+      className="brief-card"
+      aria-label="Edit your brief"
+      onChangeCapture={() => setSaveError("")}
+    >
       <div className="brief-head">
         <span className="brief-title">Your brief — check it before Molly makes anything</span>
       </div>
@@ -164,13 +190,25 @@ export default function BriefCard({ brief, confirmed, confirmPending = false, on
           />
         </label>
       </div>
+      {saveError ? (
+        <p className="reference-note reference-error" role="alert">
+          {saveError}
+        </p>
+      ) : null}
       <div className="brief-actions">
         <button
           type="button"
           className="btn btn-primary"
-          onClick={() => {
-            onSave(form());
-            setEditing(false);
+          onClick={async () => {
+            setSaveError("");
+            try {
+              await onSave(form());
+              setEditing(false);
+            } catch (error) {
+              // Keep the fields open so the user can fix and retry;
+              // the error clears on the next edit or save attempt.
+              setSaveError(String(error));
+            }
           }}
         >
           Save brief
@@ -178,7 +216,14 @@ export default function BriefCard({ brief, confirmed, confirmPending = false, on
         <button type="button" className="btn" onClick={() => onReference(form())}>
           Create a reference picture first
         </button>
-        <button type="button" className="btn btn-ghost" onClick={() => setEditing(false)}>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          onClick={() => {
+            resetFromBrief();
+            setEditing(false);
+          }}
+        >
           Back
         </button>
       </div>

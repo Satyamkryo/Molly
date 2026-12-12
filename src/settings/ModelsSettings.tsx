@@ -95,10 +95,11 @@ interface SlotCardProps {
   nonce: number;
   onSelectConnection: (id: string) => void;
   onSave: (slot: Slot, form: CardForm) => void;
-  onTest: (slot: Slot, form: CardForm) => void;
+  onTest: (slot: Slot, form: CardForm, revision: number) => void;
+  onFormEdited: (slot: Slot, revision: number) => void;
   onDelete: (profile: ProfileDto) => void;
   onFetchModels: (profile: ProfileDto) => void;
-  onAddManual: (profile: ProfileDto, modelId: string) => void;
+  onAddManual: (profile: ProfileDto, modelId: string) => Promise<void>;
   onCapabilities: (profile: ProfileDto) => void;
 }
 
@@ -116,6 +117,7 @@ function SlotCard(props: SlotCardProps) {
     onSelectConnection,
     onSave,
     onTest,
+    onFormEdited,
     onDelete,
     onFetchModels,
     onAddManual,
@@ -132,6 +134,10 @@ function SlotCard(props: SlotCardProps) {
   const [manualModel, setManualModel] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [showAll, setShowAll] = useState(false);
+  // Bumped on every field edit in this card; the connection test
+  // captures it so a result arriving after further edits (or a
+  // newer test) is ignored instead of overwriting fresh state.
+  const formRevisionRef = useRef(0);
 
   // Hydrate when the profile this card shows changes identity.
   // Saving remounts the card before the refreshed profile list
@@ -184,7 +190,15 @@ function SlotCard(props: SlotCardProps) {
   const catalogNote = catalogNoteFor(slot, catalog);
 
   return (
-    <section className="model-card" id={`settings-card-${slot}`} aria-label={info.title}>
+    <section
+      className="model-card"
+      id={`settings-card-${slot}`}
+      aria-label={info.title}
+      onChangeCapture={() => {
+        formRevisionRef.current += 1;
+        onFormEdited(slot, formRevisionRef.current);
+      }}
+    >
       <div className="model-card-head">
         <div>
           <h2 className="model-card-title">{info.title}</h2>
@@ -390,9 +404,17 @@ function SlotCard(props: SlotCardProps) {
             type="button"
             className="btn"
             disabled={busy || !manualModel.trim()}
-            onClick={() => {
-              onAddManual(profile, manualModel.trim());
-              setManualModel("");
+            onClick={async () => {
+              const submitted = manualModel.trim();
+              try {
+                await onAddManual(profile, submitted);
+                // Clear only on success, and only if the user has
+                // not typed newer text while it was in flight.
+                setManualModel((prev) => (prev.trim() === submitted ? "" : prev));
+              } catch {
+                // Retain the submitted text so it can be retried;
+                // the failure status is shown by the parent.
+              }
             }}
           >
             Add model
@@ -457,7 +479,7 @@ function SlotCard(props: SlotCardProps) {
             title={
               !baseUrl.trim() ? "Add the service address first, then test it" : undefined
             }
-            onClick={() => onTest(slot, form())}
+            onClick={() => onTest(slot, form(), formRevisionRef.current)}
           >
             Test connection
           </button>
@@ -488,7 +510,21 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [selected, setSelected] = useState<SlotIds>({ chat: "", image: "", model: "" });
-  const [nonce, setNonce] = useState(0);
+  // Connection-test sequencing per card: a result applies only if
+  // it is still the newest test for that card and the card's form
+  // has not been edited since the test began.
+  const testSeqRef = useRef<Record<Slot, number>>({ chat: 0, image: 0, model: 0 });
+  const formSeqRef = useRef<Record<Slot, number>>({ chat: 0, image: 0, model: 0 });
+  // Card-reset counters are per slot (remount keys): bumping one
+  // card's counter must never remount — and so discard unsaved
+  // edits from — the other cards.
+  const [nonces, setNonces] = useState<Record<Slot, number>>({
+    chat: 0,
+    image: 0,
+    model: 0,
+  });
+  const bumpNonce = (slot: Slot) =>
+    setNonces((prev) => ({ ...prev, [slot]: prev[slot] + 1 }));
   const [statusByProfile, setStatusByProfile] = useState<Record<string, string>>({});
   const [testOk, setTestOk] = useState<Record<string, boolean>>({});
   const [exportDir, setExportDir] = useState<ExportDirView | null>(null);
@@ -560,7 +596,7 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
     setSelected((prev) =>
       prev[slot] === profileId ? prev : { ...prev, [slot]: profileId },
     );
-    setNonce((n) => n + 1);
+    setNonces((prev) => ({ ...prev, [slot]: prev[slot] + 1 }));
     setStatus(profileId, "Add your key here to finish.");
     document
       .getElementById(`settings-card-${slot}`)
@@ -615,7 +651,7 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
       setProfiles((prev) => upsertProfile(prev, saved));
       setSelected((prev) => ({ ...prev, [slot]: saved.id }));
       await load();
-      setNonce((n) => n + 1);
+      bumpNonce(slot);
       onChanged();
       if (slot === "chat" && form.modelId.trim()) {
         setStatus(
@@ -670,6 +706,11 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
   const remove = async (profile: ProfileDto) => {
     if (busy) return;
     setBusy(true);
+    // Only the slot(s) showing this profile reset; other cards
+    // keep their mounted state and unsaved edits.
+    const affected = (["chat", "image", "model"] as Slot[]).filter(
+      (s) => selected[s] === profile.id,
+    );
     try {
       await invoke("delete_profile", { profileId: profile.id });
       setSelected((prev) => ({
@@ -678,7 +719,7 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
         model: prev.model === profile.id ? "" : prev.model,
       }));
       await load();
-      setNonce((n) => n + 1);
+      affected.forEach(bumpNonce);
       onChanged();
     } catch (error) {
       setStatus(profile.id, String(error));
@@ -691,7 +732,10 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
   // that has not been saved yet (in memory only; only Save
   // persists a key) — and fills the picker from the same result
   // the status line counts from.
-  const test = async (slot: Slot, form: CardForm) => {
+  const test = async (slot: Slot, form: CardForm, revision: number) => {
+    const seq = ++testSeqRef.current[slot];
+    const isStale = () =>
+      testSeqRef.current[slot] !== seq || formSeqRef.current[slot] !== revision;
     const statusKey = form.id || slot;
     const kind = slot === "chat" ? "chat" : slot === "image" ? "image" : "model3d";
     const adapter =
@@ -713,14 +757,18 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
         kind,
         adapter,
       });
+      if (isStale()) return;
       setTestOk((prev) => ({ ...prev, [statusKey]: result.ok }));
-      if (result.ok && result.models.length > 0) {
+      if (result.ok && adapter !== "workflow") {
+        // Replace even with an empty list: a service that listed
+        // no models must not leave stale options behind (an
+        // explicitly selected model stays offered separately by
+        // buildModelOptions). The workflow adapter does not list
+        // models at all, so its empty result changes nothing.
         setCatalogs((prev) => ({
           ...prev,
           [catalogKeyFor(form.id || null, slot)]: result.models,
         }));
-      }
-      if (result.ok && result.allModels.length > 0) {
         setAllCatalogs((prev) => ({
           ...prev,
           [catalogKeyFor(form.id || null, slot)]: result.allModels,
@@ -728,6 +776,7 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
       }
       setStatus(statusKey, connectionTestStatus(result, slot, adapter));
     } catch (error) {
+      if (isStale()) return;
       setTestOk((prev) => ({ ...prev, [statusKey]: false }));
       setStatus(statusKey, String(error));
     }
@@ -786,6 +835,8 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
       setStatus(profile.id, `Added “${modelId}”.`);
     } catch (error) {
       setStatus(profile.id, String(error));
+      // Propagate so the card retains the submitted model text.
+      throw error;
     } finally {
       setBusy(false);
     }
@@ -807,9 +858,18 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
   };
 
   const saveBudget = async () => {
-    const value = Number.parseInt(budgetInput.trim(), 10);
+    // The whole trimmed input must be a nonnegative safe integer
+    // (0 is the explicit no-limit value). Anything else — junk,
+    // a sign, a decimal point, trailing text — is refused without
+    // changing the saved cap or claiming success.
+    const trimmed = budgetInput.trim();
+    const value = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+    if (!Number.isSafeInteger(value) || value < 0) {
+      setBudgetStatus("Enter a whole number of tokens (0 means no limit).");
+      return;
+    }
     try {
-      await setTokenBudget(Number.isNaN(value) ? 0 : value);
+      await setTokenBudget(value);
       setBudgetStatus("Token budget saved.");
     } catch (error) {
       setBudgetStatus(String(error));
@@ -829,7 +889,7 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
     const profile = profileFor(slot);
     return (
       <SlotCard
-        key={`${slot}-${selected[slot] || "new"}-${nonce}`}
+        key={`${slot}-${selected[slot] || "new"}-${nonces[slot]}`}
         slot={slot}
         profile={profile}
         candidates={candidatesFor(slot)}
@@ -847,7 +907,7 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
         busy={busy}
         statusText={profile ? statusByProfile[profile.id] ?? null : statusByProfile[slot] ?? null}
         testOk={profile ? testOk[profile.id] ?? null : testOk[slot] ?? null}
-        nonce={nonce}
+        nonce={nonces[slot]}
         onSelectConnection={(id) => {
           setSelected((prev) => ({ ...prev, [slot]: id }));
           if (id === "") {
@@ -862,10 +922,13 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
               return next;
             });
           }
-          setNonce((n) => n + 1);
+          bumpNonce(slot);
         }}
         onSave={save}
         onTest={test}
+        onFormEdited={(s, revision) => {
+          formSeqRef.current[s] = revision;
+        }}
         onDelete={remove}
         onFetchModels={fetchModels}
         onAddManual={addManual}

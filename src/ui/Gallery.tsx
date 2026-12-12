@@ -118,8 +118,10 @@ export default function Gallery({
       cancelled = true;
     };
     // Fetch thumbs once per item set; imageUrlFor is stable in App.
+    // The versionId is part of the identity: a revised image with
+    // the same card key must still fetch its new version.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items.map((i) => i.key).join(",")]);
+  }, [items.map((i) => `${i.key}:${i.kind === "image" ? i.versionId ?? "" : ""}`).join(",")]);
 
   const tabs: { id: GalleryTab; label: string }[] = [
     { id: "all", label: "All" },

@@ -65,6 +65,10 @@ export default function Sidebar(props: Props) {
     currentStatusTone = "muted",
   } = props;
   const [searchOpen, setSearchOpen] = useState(false);
+  /** Chat-list drawer, used at narrow widths where the panel
+   * cannot sit beside the rail (see the 1024px rules in
+   * styles.css): the rail's Chats button toggles it there. */
+  const [chatsOpen, setChatsOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -81,6 +85,26 @@ export default function Sidebar(props: Props) {
       renameRef.current?.select();
     }
   }, [renamingId]);
+
+  const chatsButton = (
+    <button
+      type="button"
+      className="rail-btn rail-chats-btn"
+      aria-label="Chats"
+      aria-expanded={chatsOpen}
+      onClick={() => {
+        if (collapsed) {
+          // Expand first; the expanded sidebar renders the drawer.
+          setChatsOpen(true);
+          onToggleCollapsed();
+        } else {
+          setChatsOpen((v) => !v);
+        }
+      }}
+    >
+      <PanelIcon size={24} />
+    </button>
+  );
 
   const railButton = (label: string, active: boolean, onClick: () => void, icon: React.ReactNode) => (
     <button
@@ -108,6 +132,7 @@ export default function Sidebar(props: Props) {
           </button>
           {railButton("Home", screen === "chat", onHome, <HomeIcon size={24} />)}
           {railButton("Gallery", screen === "gallery", onGallery, <GalleryIcon size={24} />)}
+          {chatsButton}
           <div className="rail-spacer" />
           {railButton("Settings", screen === "settings", onSettings, <SettingsIcon size={24} />)}
         </div>
@@ -125,10 +150,11 @@ export default function Sidebar(props: Props) {
   };
 
   return (
-    <div className="sidebar">
+    <div className={chatsOpen ? "sidebar chats-open" : "sidebar"}>
       <nav className="rail" aria-label="Sections">
         {railButton("Home", screen === "chat", onHome, <HomeIcon size={24} />)}
         {railButton("Gallery", screen === "gallery", onGallery, <GalleryIcon size={24} />)}
+        {chatsButton}
         <div className="rail-spacer" />
         {railButton("Settings", screen === "settings", onSettings, <SettingsIcon size={24} />)}
       </nav>
@@ -175,7 +201,14 @@ export default function Sidebar(props: Props) {
             aria-label="Search chats"
           />
         ) : null}
-        <button type="button" className="new-chat-btn" onClick={onNewChat}>
+        <button
+          type="button"
+          className="new-chat-btn"
+          onClick={() => {
+            setChatsOpen(false);
+            onNewChat();
+          }}
+        >
           <PencilIcon size={16} />
           New chat
         </button>
@@ -202,6 +235,9 @@ export default function Sidebar(props: Props) {
                       value={renameDraft}
                       onChange={(e) => setRenameDraft(e.target.value)}
                       onKeyDown={(e) => {
+                        // Enter/Escape confirming an IME composition
+                        // belong to the composition, not the rename.
+                        if (e.nativeEvent.isComposing) return;
                         if (e.key === "Enter") commitRename();
                         if (e.key === "Escape") setRenamingId(null);
                       }}
@@ -216,7 +252,10 @@ export default function Sidebar(props: Props) {
                         aria-current={active ? "page" : undefined}
                         onClick={() => {
                           const target = resolveChatSelection(workspaces, workspace.id);
-                          if (target) onSelect(target);
+                          if (target) {
+                            setChatsOpen(false);
+                            onSelect(target);
+                          }
                         }}
                       >
                         <span className="chat-row-title">{workspace.title}</span>
