@@ -382,11 +382,12 @@ body.panel-resizing * {
 .chat-row:hover {
   background: var(--surface);
 }
-/* Selected chat row: no permanent highlight (hover only, like
-   the rail tabs); aria-current still marks it. */
+/* Current chat row stays highlighted while you are in that chat:
+   raised surface plus full ink, distinct from the muted rows
+   (hover uses the same surface but keeps the muted colour). */
 .chat-row.active {
-  background: transparent;
-  color: var(--ink-muted);
+  background: var(--surface);
+  color: var(--ink);
 }
 
 .chat-row-main {
