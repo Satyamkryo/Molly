@@ -405,17 +405,21 @@ fn collect_placements<'a>(
     parent: &[f32; 16],
     out: &mut Vec<(gltf::Mesh<'a>, [f32; 16])>,
     depth: usize,
-) {
-    if depth > 64 || out.len() >= MAX_PLACEMENTS {
-        return;
+) -> Result<(), String> {
+    if depth > 64 {
+        return Err("model has too many nested nodes to render".to_string());
+    }
+    if out.len() >= MAX_PLACEMENTS {
+        return Err("model has too many parts to render".to_string());
     }
     let world = node_world_matrix(&node, parent);
     if let Some(mesh) = node.mesh() {
         out.push((mesh, world));
     }
     for child in node.children() {
-        collect_placements(child, &world, out, depth + 1);
+        collect_placements(child, &world, out, depth + 1)?;
     }
+    Ok(())
 }
 
 fn texture_pixels_within_limit(width: u32, height: u32) -> bool {
@@ -497,7 +501,7 @@ where
         let roots: Vec<gltf::Node<'_>> = scene.nodes().collect();
         validate_scene_forest(&roots)?;
         for node in roots {
-            collect_placements(node, &IDENTITY, &mut placements, 0);
+            collect_placements(node, &IDENTITY, &mut placements, 0)?;
         }
     }
     // The identity-transform all-meshes fallback applies only

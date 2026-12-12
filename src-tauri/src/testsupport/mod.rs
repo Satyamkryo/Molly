@@ -746,8 +746,7 @@ impl MockComfyServer {
             .route("/history/{prompt_id}", get(comfy_history))
             .route("/view", get(comfy_view))
             .route("/interrupt", post(comfy_interrupt))
-            .route("/queue", get(comfy_queue))
-            .route("/queue/delete", post(comfy_queue_delete))
+            .route("/queue", get(comfy_queue).post(comfy_queue_delete))
             .with_state(state.clone());
         MockComfyServer {
             base_url: serve(router).await,

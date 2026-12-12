@@ -572,6 +572,13 @@ impl MollyServiceClient {
                         Err(_) => {
                             attempts += 1;
                             if attempts > MAX_RECONNECTS {
+                                // A cancel landing during the final
+                                // failed lookup still wins over the
+                                // unknown-submission outcome.
+                                if cancelled.load(Ordering::SeqCst) {
+                                    let _ = self.cancel_job(&request.id).await;
+                                    return Err(ProtocolError::Cancelled);
+                                }
                                 return Err(ProtocolError::SubmissionUnknown(
                                     "Molly couldn't confirm that the service received this \
                                      model request, and it won't send it again in case it \

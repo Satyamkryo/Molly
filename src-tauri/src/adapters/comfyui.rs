@@ -3,8 +3,9 @@
 //! Translates Molly's generation request onto ComfyUI's HTTP API:
 //! submit a rendered workflow template to `POST /prompt`, poll
 //! `GET /history/{prompt_id}`, then fetch the first `.glb` output
-//! file via `GET /view`. Cancellation posts to `POST /interrupt`
-//! (best effort) and stops polling.
+//! file via `GET /view`. Cancellation posts `POST /queue` with
+//! `{"delete": [prompt_id]}` (best effort, prompt-targeted only)
+//! and stops polling.
 //!
 //! The workflow is a JSON template file with two placeholders:
 //! `{{prompt}}` inside a JSON string (the text node) and `{{seed}}`
@@ -69,6 +70,12 @@ pub fn render_workflow_template(template: &str, prompt: &str, seed: u64) -> Stri
                 cursor = pos + token.len();
             }
             None => {
+                // Preserve unmatched text literally (e.g.
+                // `{{example}}`): emit everything up to and
+                // including this `{{`, then resume after it.
+                // Inserted prompt text is appended only in the
+                // `Some` branch above and never rescanned.
+                out.push_str(&template[cursor..pos + "{{".len()]);
                 cursor = pos + "{{".len();
             }
         }
@@ -196,19 +203,24 @@ impl ComfyUiGenerationProvider {
     }
 
     /// Removes Molly's own prompt from the ComfyUI queue
-    /// (`POST /queue/delete` with that prompt id). Prompt-targeted
-    /// only: a global `/interrupt` is never sent, since it would
-    /// stop whatever prompt happens to be running — possibly
-    /// someone else's. When the prompt is already running the
-    /// server may not remove it; polling still stops locally.
+    /// (`POST /queue` with `{"delete": [prompt_id]}`).
+    /// Prompt-targeted only: a global `/interrupt` is never sent,
+    /// since it would stop whatever prompt happens to be running
+    /// — possibly someone else's. When the prompt is already
+    /// running the server may not remove it; polling still stops
+    /// locally.
     async fn delete_prompt_quietly(&self, prompt_id: &str) {
-        let url = net::join_url(&self.base_url, "/queue/delete");
-        let _ = self
+        let url = net::join_url(&self.base_url, "/queue");
+        // Best-effort cleanup on the cancel/lease-loss path: a
+        // short timeout so cleanup never blocks the original
+        // cancellation or lease-loss error for the full request
+        // timeout. The outcome is ignored either way.
+        let request = self
             .http
             .post(&url)
             .json(&serde_json::json!({"delete": [prompt_id]}))
-            .send()
-            .await;
+            .send();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), request).await;
     }
 
     async fn submit_prompt(

@@ -101,11 +101,19 @@ impl OpenAiCompatibleProvider {
     }
 
     fn endpoint(&self, suffix: &str) -> String {
-        // Accept a base that already ends at the collections path.
-        if self.base_url.ends_with("/chat/completions") && suffix == "chat/completions" {
-            return self.base_url.clone();
-        }
-        if self.base_url.ends_with("/models") && suffix == "models" {
+        // Compare the parsed path, not the whole URL string: a
+        // query string after the endpoint must not defeat the
+        // already-at-the-endpoint check (and is preserved).
+        if let Ok(url) = reqwest::Url::parse(&self.base_url) {
+            let path = url.path().trim_end_matches('/');
+            if (suffix == "chat/completions" && path.ends_with("/chat/completions"))
+                || (suffix == "models" && path.ends_with("/models"))
+            {
+                return self.base_url.clone();
+            }
+        } else if (self.base_url.ends_with("/chat/completions") && suffix == "chat/completions")
+            || (self.base_url.ends_with("/models") && suffix == "models")
+        {
             return self.base_url.clone();
         }
         net::join_url(&self.base_url, suffix)
@@ -125,8 +133,10 @@ impl OpenAiCompatibleProvider {
     pub async fn list_models(&self) -> Result<Vec<RawModel>, String> {
         let client = self.client()?;
         let url = self.endpoint("models");
-        // Credentials only ever go to HTTPS (or loopback HTTP).
-        if self.api_key.is_some() {
+        // Credentials only ever go to HTTPS (or loopback HTTP):
+        // a credential-bearing query counts as a credential even
+        // with no bearer key configured.
+        if self.api_key.is_some() || net::url_has_credential_query(&url) {
             net::validate_credential_destination(&url)?;
         }
         let api_key = self.api_key.clone();
@@ -367,7 +377,7 @@ impl ChatStreamProvider for OpenAiCompatibleProvider {
     ) -> Result<Vec<ToolCall>, String> {
         let client = self.client()?;
         let url = self.endpoint("chat/completions");
-        if self.api_key.is_some() {
+        if self.api_key.is_some() || net::url_has_credential_query(&url) {
             net::validate_credential_destination(&url)?;
         }
         let body = self.request_body(messages, tools);

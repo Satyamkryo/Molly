@@ -19,9 +19,10 @@ the adapter translates each generation onto ComfyUI's HTTP API:
    `.glb` appears (the adapter reports a plain “Creating your
    model…” stage meanwhile; it never invents percentages).
 3. Fetch that file with `GET /view?filename=…&subfolder=…&type=…`.
-4. On cancel, `POST /interrupt` (best effort) and polling stops;
-   the local job's lease is voided, so a late file can never
-   become a version.
+4. On cancel, `POST /queue` with `{"delete": [prompt_id]}` (best
+   effort, prompt-targeted only — never a global `/interrupt`)
+   and polling stops; the local job's lease is voided, so a late
+   file can never become a version.
 
 Settings → Models “Test connection” for this adapter reads
 `GET /queue`. “What it takes” reports text-in / GLB-out for the

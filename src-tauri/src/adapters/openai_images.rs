@@ -116,6 +116,49 @@ async fn wait_for_cancel(cancelled: &AtomicBool) {
     }
 }
 
+/// Bounded body read: stops when `limit` is crossed instead of
+/// buffering an unbounded body first, so a malicious service
+/// cannot OOM the app. Cancellation stays active while reading.
+async fn read_limited_body(
+    mut response: reqwest::Response,
+    limit: usize,
+    cancelled: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = response.content_length() {
+        if len > (limit + 1) as u64 {
+            return Err(READ_ERROR.to_string());
+        }
+    }
+    let mut buf = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancelled) => {
+                return Err("cancelled".to_string());
+            }
+            chunk = response.chunk() => {
+                match chunk {
+                    Ok(Some(bytes)) => {
+                        buf.extend_from_slice(&bytes);
+                        if buf.len() > limit {
+                            return Err(READ_ERROR.to_string());
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => return Err(READ_ERROR.to_string()),
+                }
+            }
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("cancelled".to_string());
+        }
+    }
+    if buf.len() > limit {
+        return Err(READ_ERROR.to_string());
+    }
+    Ok(buf)
+}
+
 impl OpenAiImageClient {
     pub fn new(base_url: &str, api_key: Option<String>, model: Option<String>) -> Self {
         OpenAiImageClient {
@@ -189,7 +232,7 @@ impl OpenAiImageClient {
         }
         let client = self.client()?;
         let url = self.endpoint("images/generations");
-        if self.api_key.is_some() {
+        if self.api_key.is_some() || net::url_has_credential_query(&url) {
             net::validate_credential_destination(&url)?;
         }
         let mut body = serde_json::json!({
@@ -259,21 +302,16 @@ impl OpenAiImageClient {
                 drop(response);
                 return Err(net::plain_status_error(status));
             }
-            // Cancellation stays active while the body reads:
-            // race the JSON read against the flag, and recheck
-            // after it settles so a cancel during the read returns
-            // the cancelled outcome, not the bytes or a read error.
-            let json_result = tokio::select! {
-                biased;
-                _ = wait_for_cancel(cancelled) => {
-                    return Err("cancelled".to_string());
-                }
-                result = response.json() => result,
-            };
+            // Bounded JSON read (stops when the limit is crossed
+            // rather than buffering an unbounded body): the reply
+            // is at most a b64 picture plus JSON framing.
+            // Cancellation stays active while it reads.
+            const MAX_JSON_BYTES: usize = 25 * 1024 * 1024;
+            let body_bytes = read_limited_body(response, MAX_JSON_BYTES, cancelled).await?;
             if cancelled.load(Ordering::SeqCst) {
                 return Err("cancelled".to_string());
             }
-            let value: serde_json::Value = match json_result {
+            let value: serde_json::Value = match serde_json::from_slice(&body_bytes) {
                 Ok(value) => value,
                 Err(_) => return Err(READ_ERROR.to_string()),
             };
@@ -315,6 +353,11 @@ impl OpenAiImageClient {
                     .to_string(),
             );
         }
+        // A credential-bearing picture URL counts as a credential
+        // destination even with no bearer key configured.
+        if net::url_has_credential_query(raw_url) {
+            net::validate_credential_destination(raw_url).map_err(|_| READ_ERROR.to_string())?;
+        }
         if cancelled.load(Ordering::SeqCst) {
             return Err("cancelled".to_string());
         }
@@ -330,19 +373,14 @@ impl OpenAiImageClient {
         if !response.status().is_success() {
             return Err(net::plain_status_error(response.status()));
         }
-        let bytes_result = tokio::select! {
-            biased;
-            _ = wait_for_cancel(cancelled) => {
-                return Err("cancelled".to_string());
-            }
-            result = response.bytes() => result,
-        };
+        // Bounded download (same 25 MB limit as imports): stops
+        // when the limit is crossed instead of buffering an
+        // unbounded body. Decoded-pixel limits still apply below.
+        const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+        let bytes = read_limited_body(response, MAX_IMAGE_BYTES, cancelled).await?;
         if cancelled.load(Ordering::SeqCst) {
             return Err("cancelled".to_string());
         }
-        let bytes = bytes_result
-            .map(|b| b.to_vec())
-            .map_err(|_| READ_ERROR.to_string())?;
         validate_image_bytes(&bytes)?;
         Ok(bytes)
     }
