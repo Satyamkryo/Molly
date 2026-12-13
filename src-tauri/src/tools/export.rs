@@ -558,20 +558,32 @@ mod tests {
 
     #[test]
     fn export_dir_precedence_is_explicit_then_setting_then_env() {
-        let explicit = PathBuf::from(r"C:\explicit");
-        let setting = PathBuf::from(r"C:\setting");
+        // Absolute on the platform under test: `C:\...` on Windows,
+        // `/...` elsewhere (a drive-letter path is relative on Linux
+        // and macOS, so it would be joined onto the working directory).
+        let abs = |name: &str| {
+            if cfg!(windows) {
+                PathBuf::from(format!(r"C:\{name}"))
+            } else {
+                PathBuf::from(format!("/{name}"))
+            }
+        };
+        let explicit = abs("explicit");
+        let setting = abs("setting");
+        let env = abs("env");
+        let env_text = env.to_str().expect("utf-8 path");
         assert_eq!(
-            resolve_export_dir_with(Some(&explicit), Some(&setting), Some(r"C:\env"))
+            resolve_export_dir_with(Some(&explicit), Some(&setting), Some(env_text))
                 .expect("resolve"),
             explicit
         );
         assert_eq!(
-            resolve_export_dir_with(None, Some(&setting), Some(r"C:\env")).expect("resolve"),
+            resolve_export_dir_with(None, Some(&setting), Some(env_text)).expect("resolve"),
             setting
         );
         assert_eq!(
-            resolve_export_dir_with(None, None, Some(r"C:\env")).expect("resolve"),
-            PathBuf::from(r"C:\env")
+            resolve_export_dir_with(None, None, Some(env_text)).expect("resolve"),
+            env
         );
         // Blank env is ignored and falls through to Downloads —
         // compared with the platform lookup itself rather than a
