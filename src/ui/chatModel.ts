@@ -1,0 +1,63 @@
+/**
+ * Which saved chat connection Molly will chat through — the one
+ * piece of state the home banner depends on. Pure so the rule is
+ * testable without rendering: the banner shows only when this
+ * returns null. Picture and 3D services never count here.
+ */
+
+export interface ChatProfileLike {
+  id: string;
+  kind: string;
+  modelId: string | null;
+  activeChat?: boolean;
+}
+
+export interface SelectedChat {
+  profileId: string;
+  modelId: string;
+}
+
+function usable(p: ChatProfileLike): boolean {
+  return p.kind === "chat" && (p.modelId?.trim().length ?? 0) > 0;
+}
+
+/**
+ * The chat profile in use: the user's explicit in-app selection
+ * wins when it still names a saved model, then the persisted
+ * active choice, then the first saved chat connection naming a
+ * model. Null when no vision chat model is connected/selected.
+ */
+export function selectChatProfile<T extends ChatProfileLike>(
+  profiles: T[],
+  selected: SelectedChat | null,
+): T | null {
+  if (selected) {
+    const found = profiles.find(
+      (p) => p.id === selected.profileId && p.modelId === selected.modelId,
+    );
+    if (found && usable(found)) return found;
+  }
+  return (
+    profiles.find((p) => usable(p) && p.activeChat) ??
+    profiles.find(usable) ??
+    null
+  );
+}
+
+/**
+ * A chat's name comes from the user's own first message — never
+ * from an LLM-suggested title: trimmed, whitespace collapsed to
+ * single spaces, capped at 60 characters. Empty when the message
+ * was blank.
+ */
+export function chatTitleFromUserText(text: string): string {
+  return text.trim().replace(/\s+/g, " ").slice(0, 60);
+}
+
+/** True the moment a chat model is connected and selected. */
+export function hasConnectedChatModel(
+  profiles: ChatProfileLike[],
+  selected: SelectedChat | null,
+): boolean {
+  return selectChatProfile(profiles, selected) !== null;
+}

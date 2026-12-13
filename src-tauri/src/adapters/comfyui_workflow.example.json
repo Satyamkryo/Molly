@@ -1,0 +1,22 @@
+{
+  "1": {
+    "class_type": "MollyTextPrompt",
+    "inputs": {
+      "text": "{{prompt}}"
+    }
+  },
+  "2": {
+    "class_type": "MollyGenerator",
+    "inputs": {
+      "text": ["1", 0],
+      "seed": {{seed}}
+    }
+  },
+  "3": {
+    "class_type": "MollySaveGLB",
+    "inputs": {
+      "model": ["2", 0],
+      "filename_prefix": "molly"
+    }
+  }
+}
