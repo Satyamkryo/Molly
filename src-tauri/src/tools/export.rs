@@ -115,8 +115,10 @@ pub fn validate_exported_bytes(
 }
 
 /// Resolves "download the exact original": the version id of the
-/// first version (lowest version number) of the same asset — the
-/// untouched generator file, whatever version is currently shown.
+/// first *delivered* version (lowest version number) of the same
+/// asset — the untouched file the user was actually given, whatever
+/// version is currently shown. A rejected earlier candidate was never
+/// published, so it is never the original.
 pub fn resolve_original_version_id(
     store: &Store,
     version_id: &str,
@@ -128,6 +130,7 @@ pub fn resolve_original_version_id(
     let mut versions = store
         .list_versions(&version.asset_id)
         .map_err(|e| e.to_string())?;
+    versions.retain(|v| v.delivered);
     versions.sort_by_key(|v| v.version_number);
     versions
         .first()
@@ -228,6 +231,9 @@ pub fn export_version(
         .get_version(version_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("asset version {version_id} not found"))?;
+    if !version.delivered {
+        return Err("that version was never delivered, so it can't be exported".to_string());
+    }
     let asset = store
         .get_asset(&version.asset_id)
         .map_err(|e| e.to_string())?
@@ -664,6 +670,59 @@ mod tests {
         let written = std::fs::read(&record.path).expect("read export");
         assert_eq!(hash_bytes(&written), first.blob_hash);
         assert_eq!(written, first_bytes);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&downloads);
+    }
+
+    #[test]
+    fn undelivered_candidates_are_never_the_original_or_exportable() {
+        let (store, _engine, _registry, workspace_id, root) = setup();
+        let asset = store.create_asset(&workspace_id, "Chest").expect("asset");
+        let make_version = |bytes: &[u8], parent: Option<String>, job: Option<&str>, now: i64| {
+            let hash = store.store_blob(bytes).expect("store blob");
+            store
+                .create_version(crate::store::NewVersion {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    asset_id: asset.id.clone(),
+                    workspace_id: workspace_id.clone(),
+                    parent_version_id: parent,
+                    blob_hash: hash,
+                    kind: "glb".to_string(),
+                    mime: "model/gltf-binary".to_string(),
+                    tool_id: "generate".to_string(),
+                    job_id: job.map(str::to_string),
+                    params_json: "{}".to_string(),
+                    traits: inspect_glb_bytes(bytes).expect("inspect"),
+                    byte_len: bytes.len() as i64,
+                    created_at_ms: now,
+                })
+                .expect("create version")
+        };
+        // v1 is a rejected candidate of a job that never delivered it;
+        // v2 is the version the user was actually given.
+        let rejected = make_version(
+            &crate::tools::stub::build_cube_glb(1.0),
+            None,
+            Some("never-delivered"),
+            1_000,
+        );
+        let delivered = make_version(
+            &crate::tools::stub::build_cube_glb(1.25),
+            Some(rejected.id.clone()),
+            None,
+            2_000,
+        );
+        assert!(!store.get_version(&rejected.id).unwrap().unwrap().delivered);
+        assert_eq!(
+            resolve_original_version_id(&store, &delivered.id).expect("resolve"),
+            delivered.id,
+            "the original is the first delivered version"
+        );
+        let downloads = temp_downloads("undelivered");
+        let error = export_version(&store, &rejected.id, Some(downloads.clone()))
+            .expect_err("a rejected candidate must not export");
+        assert!(error.contains("never delivered"), "error: {error}");
+        export_version(&store, &delivered.id, Some(downloads.clone())).expect("delivered exports");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&downloads);
     }

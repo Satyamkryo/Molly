@@ -199,7 +199,10 @@ fn save_profile_inner(
                 options_json: if migration {
                     options_json
                 } else {
-                    carry_split_marker(&existing.options_json, options_json)
+                    keep_shared_role(
+                        &existing.options_json,
+                        carry_split_marker(&existing.options_json, options_json),
+                    )
                 },
                 created_at_ms: existing.created_at_ms,
                 updated_at_ms: now_ms,
@@ -501,6 +504,26 @@ fn carry_split_marker(existing_json: &str, incoming_json: String) -> String {
     incoming.to_string()
 }
 
+/// A still-shared ("both") row is an unresolved migration handoff,
+/// not an ordinary card choice. An ordinary save (a key correction
+/// from the Picture card, say) keeps the shared role so it cannot
+/// quietly drop 3D service before the split has made its 3D
+/// successor; only the split migration narrows it.
+fn keep_shared_role(existing_json: &str, incoming_json: String) -> String {
+    let existing: serde_json::Value =
+        serde_json::from_str(existing_json).unwrap_or(serde_json::Value::Null);
+    if existing.get("role").and_then(|v| v.as_str()) != Some("both") {
+        return incoming_json;
+    }
+    let mut incoming: serde_json::Value =
+        serde_json::from_str(&incoming_json).unwrap_or(serde_json::json!({}));
+    if !incoming.is_object() {
+        incoming = serde_json::json!({});
+    }
+    incoming["role"] = serde_json::Value::String("both".to_string());
+    incoming.to_string()
+}
+
 /// Re-attaches the `splitFrom` marker to a successor row's own
 /// options, keeping every other field untouched.
 fn add_split_marker(options_json: &str, source_id: &str) -> String {
@@ -592,6 +615,13 @@ pub fn split_shared_generation_profiles(
                         // source in this run already took.
                         && split_source_id(p).is_none()
                         && !claimed.contains(&p.id)
+                        // Provenance: a copy of this source serves the
+                        // same endpoint. A same-label row pointing
+                        // elsewhere is an independently configured
+                        // connection and must not become the 3D
+                        // recipient; this source gets a fresh copy.
+                        && p.base_url == profile.base_url
+                        && p.adapter == profile.adapter
                 });
                 match (same_label.next(), same_label.next()) {
                     (Some(one), None) => Some(one.id.clone()),
@@ -695,7 +725,7 @@ pub fn split_shared_generation_profiles(
             }
         };
         // Then narrow the original to the picture card only.
-        save_profile(
+        save_profile_inner(
             store,
             secrets,
             &SaveProfileInput {
@@ -709,6 +739,7 @@ pub fn split_shared_generation_profiles(
                 options_json: Some(with_role(&profile.options_json, "image")),
                 api_key: None,
             },
+            true,
         )?;
         split += 1;
     }
@@ -1947,6 +1978,74 @@ mod tests {
     }
 
     #[test]
+    fn split_does_not_adopt_a_same_label_row_on_another_endpoint() {
+        let (store, secrets, root) = setup();
+        let shared = save_profile(
+            &store,
+            &secrets,
+            &gen_input("Shared", "http://localhost:8000", BOTH),
+        )
+        .expect("shared");
+        let independent = save_profile(
+            &store,
+            &secrets,
+            &gen_input("Shared", "http://other-host:9000", MODEL),
+        )
+        .expect("independent");
+        assert_eq!(
+            split_shared_generation_profiles(&store, &secrets).expect("split"),
+            1
+        );
+        let untouched = store
+            .get_profile(&independent.id)
+            .expect("get")
+            .expect("row");
+        assert!(
+            split_source_id(&untouched).is_none(),
+            "independent row stays unmarked"
+        );
+        assert_eq!(untouched.base_url, "http://other-host:9000");
+        let successors: Vec<_> = store
+            .list_profiles()
+            .expect("list")
+            .into_iter()
+            .filter(|p| split_source_id(p).as_deref() == Some(shared.id.as_str()))
+            .collect();
+        assert_eq!(successors.len(), 1);
+        assert_eq!(successors[0].base_url, "http://localhost:8000");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ordinary_save_keeps_an_unresolved_shared_role_until_the_split() {
+        let (store, secrets, root) = setup();
+        let shared = save_profile(
+            &store,
+            &secrets,
+            &gen_input("Shared", "http://localhost:8000", BOTH),
+        )
+        .expect("shared");
+        // A Picture-card save (e.g. a key correction) tries to narrow it.
+        let mut picture = gen_input(
+            "Shared",
+            "http://localhost:8000",
+            "{\"role\":\"image\",\"connectionType\":\"protocol\"}",
+        );
+        picture.id = Some(shared.id.clone());
+        let saved = save_profile(&store, &secrets, &picture).expect("picture save");
+        assert_eq!(profile_role(&saved).as_deref(), Some("both"));
+        // The migration still runs and creates the 3D successor.
+        assert_eq!(
+            split_shared_generation_profiles(&store, &secrets).expect("split"),
+            1
+        );
+        let narrowed = store.get_profile(&shared.id).expect("get").expect("row");
+        assert_eq!(profile_role(&narrowed).as_deref(), Some("image"));
+        assert!(resolve_model_profile(&store).expect("resolve").is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn adopting_a_successor_keeps_its_own_catalog() {
         let (store, secrets, root) = setup();
         let shared = save_profile(
@@ -2012,7 +2111,7 @@ mod tests {
                 &SaveProfileInput {
                     label: label.to_string(),
                     kind: KIND_GENERATION.to_string(),
-                    base_url: "http://localhost:8001".to_string(),
+                    base_url: "http://localhost:8000".to_string(),
                     adapter: Some(ADAPTER_PROTOCOL.to_string()),
                     options_json: Some(
                         "{\"role\":\"model\",\"connectionType\":\"protocol\"}".to_string(),
