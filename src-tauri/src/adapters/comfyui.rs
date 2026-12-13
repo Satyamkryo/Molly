@@ -820,16 +820,20 @@ mod tests {
             let unknown = unknown.clone();
             Arc::new(move || unknown.store(true, Ordering::SeqCst)) as Arc<dyn Fn() + Send + Sync>
         };
-        // Cancellation becomes visible only once the final poll has
-        // been issued (the exhausting poll settles before the check).
+        // The lease callback runs once in `generate_glb`'s pre-check
+        // (call 1), then once at the top of every poll iteration
+        // (poll N = call N + 1). Poll 7 is the exhausting poll
+        // (1 valid + MAX_POLL_FAILURES + 1 failed), so call 8 is its
+        // top check: cancelling there lands after that iteration's
+        // own cancellation check, leaving only the post-exhaustion
+        // recheck to catch it.
         let cancelled = Arc::new(AtomicBool::new(false));
-        let polls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
         let lease: Arc<dyn Fn() -> bool + Send + Sync> = {
             let cancelled = cancelled.clone();
-            let polls = polls.clone();
+            let calls = calls.clone();
             Arc::new(move || {
-                // Called once per loop iteration, before each poll.
-                if polls.fetch_add(1, Ordering::SeqCst) + 1 > 1 + MAX_POLL_FAILURES as usize {
+                if calls.fetch_add(1, Ordering::SeqCst) + 1 == MAX_POLL_FAILURES as usize + 3 {
                     cancelled.store(true, Ordering::SeqCst);
                 }
                 true
@@ -849,6 +853,11 @@ mod tests {
             "error: {error}"
         );
         assert!(!unknown.load(Ordering::SeqCst), "hook must not fire");
+        assert_eq!(
+            server.history_poll_count().await,
+            1 + (MAX_POLL_FAILURES as usize + 1),
+            "cancelled during the exhausting poll, not before it"
+        );
         assert!(server.queue_delete_count().await >= 1, "prompt deleted");
     }
 
