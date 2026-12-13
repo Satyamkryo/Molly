@@ -130,6 +130,19 @@ pub fn save_profile(
     secrets: &dyn SecretStore,
     input: &SaveProfileInput,
 ) -> Result<ConnectionProfile, String> {
+    save_profile_inner(store, secrets, input, false)
+}
+
+/// Shared save path. `migration` is true only for the shared-profile
+/// split, the one writer allowed to set `splitFrom`; every ordinary
+/// create/update keeps the stored marker (or none) regardless of
+/// what the incoming options carry.
+fn save_profile_inner(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    input: &SaveProfileInput,
+    migration: bool,
+) -> Result<ConnectionProfile, String> {
     let label = input.label.trim().to_string();
     if label.is_empty() {
         return Err("Give this connection a name first.".to_string());
@@ -183,7 +196,11 @@ pub fn save_profile(
                     model_id.or(existing.model_id)
                 },
                 adapter,
-                options_json: carry_split_marker(&existing.options_json, options_json),
+                options_json: if migration {
+                    options_json
+                } else {
+                    carry_split_marker(&existing.options_json, options_json)
+                },
                 created_at_ms: existing.created_at_ms,
                 updated_at_ms: now_ms,
             }
@@ -195,7 +212,11 @@ pub fn save_profile(
             base_url,
             model_id,
             adapter,
-            options_json,
+            options_json: if migration {
+                options_json
+            } else {
+                carry_split_marker("", options_json)
+            },
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         },
@@ -452,29 +473,30 @@ fn with_role(options_json: &str, role: &str) -> String {
     value.to_string()
 }
 
-/// Migration identity is system-owned, not an editable option: if
-/// the saved row carries a `splitFrom` marker and the incoming
-/// options omit it (a Settings save rebuilds `{role,
-/// connectionType, ...}` from the form), the marker is carried over
-/// instead of dropped — otherwise the next startup cannot resume
-/// this copy and creates a second 3D profile.
+/// Migration identity is system-owned, not an editable option.
+/// Whatever the incoming options carry (absent, null, or another
+/// value) the stored `splitFrom` marker wins on update, and a row
+/// with no stored marker ends up with none: only the split
+/// migration (`save_profile_inner` with `migration`) may set one.
 fn carry_split_marker(existing_json: &str, incoming_json: String) -> String {
     let existing: serde_json::Value =
         serde_json::from_str(existing_json).unwrap_or(serde_json::Value::Null);
-    let Some(marker) = existing
+    let marker = existing
         .get("splitFrom")
         .and_then(|v| v.as_str())
-        .map(str::to_string)
-    else {
-        return incoming_json;
-    };
+        .map(str::to_string);
     let mut incoming: serde_json::Value =
         serde_json::from_str(&incoming_json).unwrap_or(serde_json::json!({}));
-    if !incoming.is_object() {
-        incoming = serde_json::json!({});
-    }
-    if incoming.get("splitFrom").is_none() {
-        incoming["splitFrom"] = serde_json::Value::String(marker);
+    let Some(object) = incoming.as_object_mut() else {
+        // Not an object: nothing to strip, and nothing to attach to.
+        return match marker {
+            Some(marker) => serde_json::json!({ "splitFrom": marker }).to_string(),
+            None => incoming_json,
+        };
+    };
+    object.remove("splitFrom");
+    if let Some(marker) = marker {
+        object.insert("splitFrom".to_string(), serde_json::Value::String(marker));
     }
     incoming.to_string()
 }
@@ -530,6 +552,10 @@ pub fn split_shared_generation_profiles(
 ) -> Result<usize, String> {
     let profiles = store.list_profiles().map_err(|e| e.to_string())?;
     let mut split = 0usize;
+    // Successor rows already claimed by an earlier source in this
+    // run: `profiles` is a pre-loop snapshot, so an adopted row
+    // still looks unmarked there.
+    let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
     for profile in &profiles {
         if profile.kind != KIND_GENERATION || profile_role(profile).as_deref() != Some("both") {
             continue;
@@ -561,6 +587,11 @@ pub fn split_shared_generation_profiles(
                         && p.kind == KIND_GENERATION
                         && profile_role(p).as_deref() == Some("model")
                         && p.label == profile.label
+                        // Only an unmarked row: a marker names the
+                        // source that owns it. And not one an earlier
+                        // source in this run already took.
+                        && split_source_id(p).is_none()
+                        && !claimed.contains(&p.id)
                 });
                 match (same_label.next(), same_label.next()) {
                     (Some(one), None) => Some(one.id.clone()),
@@ -569,6 +600,9 @@ pub fn split_shared_generation_profiles(
                 }
             }
         };
+        if let Some(id) = &successor_id {
+            claimed.insert(id.clone());
+        }
         // Copy first: if anything here fails, the original "both"
         // profile is untouched and the next startup retries.
         // Catalog replacement (below) is transactional and the
@@ -585,7 +619,7 @@ pub fn split_shared_generation_profiles(
                     .get_profile(&id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "That connection no longer exists. Add it again.".to_string())?;
-                let adopted = save_profile(
+                let adopted = save_profile_inner(
                     store,
                     secrets,
                     &SaveProfileInput {
@@ -599,12 +633,21 @@ pub fn split_shared_generation_profiles(
                         options_json: Some(add_split_marker(&current.options_json, &profile.id)),
                         api_key: None,
                     },
+                    true,
                 )?;
-                // The source catalog is only copied onto an
-                // identical endpoint: provider rows from the old
+                // An adopted row keeps the catalog it already has: it
+                // was fetched with its own address, key and 3D filter.
+                // The source catalog only seeds a successor that has
+                // none yet (an interrupted copy), and only onto an
+                // identical endpoint — provider rows from the old
                 // endpoint must never authorize an edited address.
-                // (Manual rows always survive either way.)
-                if adopted.base_url == profile.base_url && adopted.adapter == profile.adapter {
+                if adopted.base_url == profile.base_url
+                    && adopted.adapter == profile.adapter
+                    && store
+                        .list_catalog(&adopted.id)
+                        .map_err(|e| e.to_string())?
+                        .is_empty()
+                {
                     let catalog = store.list_catalog(&profile.id).map_err(|e| e.to_string())?;
                     let copied: Vec<crate::store::CatalogModel> = catalog
                         .into_iter()
@@ -621,7 +664,7 @@ pub fn split_shared_generation_profiles(
             }
             None => {
                 let key = saved_key_before(&profile.id, secrets)?;
-                let fresh = save_profile(
+                let fresh = save_profile_inner(
                     store,
                     secrets,
                     &SaveProfileInput {
@@ -635,6 +678,7 @@ pub fn split_shared_generation_profiles(
                         options_json: Some(split_copy_options(&profile.options_json, &profile.id)),
                         api_key: key,
                     },
+                    true,
                 )?;
                 let catalog = store.list_catalog(&profile.id).map_err(|e| e.to_string())?;
                 let copied: Vec<crate::store::CatalogModel> = catalog
@@ -1758,6 +1802,188 @@ mod tests {
         assert_eq!(profile_role(&adopted).as_deref(), Some("model"));
         let narrowed = store.get_profile(&shared.id).expect("get").expect("row");
         assert_eq!(profile_role(&narrowed).as_deref(), Some("image"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn gen_input(label: &str, url: &str, options: &str) -> SaveProfileInput {
+        SaveProfileInput {
+            label: label.to_string(),
+            kind: KIND_GENERATION.to_string(),
+            base_url: url.to_string(),
+            adapter: Some(ADAPTER_PROTOCOL.to_string()),
+            options_json: Some(options.to_string()),
+            ..Default::default()
+        }
+    }
+
+    const BOTH: &str = "{\"role\":\"both\",\"connectionType\":\"protocol\"}";
+    const MODEL: &str = "{\"role\":\"model\",\"connectionType\":\"protocol\"}";
+
+    #[test]
+    fn ordinary_saves_cannot_set_or_clear_the_split_marker() {
+        let (store, secrets, root) = setup();
+        // A create with an incoming marker discards it.
+        let created = save_profile(
+            &store,
+            &secrets,
+            &gen_input(
+                "Fresh",
+                "http://localhost:8000",
+                "{\"role\":\"model\",\"splitFrom\":\"someone\"}",
+            ),
+        )
+        .expect("create");
+        assert!(
+            split_source_id(&created).is_none(),
+            "{}",
+            created.options_json
+        );
+        // An update cannot attach one either.
+        let mut update = gen_input("Fresh", "http://localhost:8000", "{\"splitFrom\":\"x\"}");
+        update.id = Some(created.id.clone());
+        let updated = save_profile(&store, &secrets, &update).expect("update");
+        assert!(split_source_id(&updated).is_none());
+        // A stored marker survives null and different incoming values.
+        let marked = store
+            .upsert_profile(ConnectionProfile {
+                options_json: add_split_marker(&updated.options_json, "src-1"),
+                ..updated.clone()
+            })
+            .expect("mark");
+        for incoming in [
+            "{\"splitFrom\":null}",
+            "{\"splitFrom\":\"other\"}",
+            "{\"role\":\"model\"}",
+        ] {
+            let mut input = gen_input("Fresh", "http://localhost:8000", incoming);
+            input.id = Some(marked.id.clone());
+            let saved = save_profile(&store, &secrets, &input).expect("save");
+            assert_eq!(
+                split_source_id(&saved).as_deref(),
+                Some("src-1"),
+                "{incoming}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn split_does_not_adopt_a_row_marked_for_another_source() {
+        let (store, secrets, root) = setup();
+        let shared = save_profile(
+            &store,
+            &secrets,
+            &gen_input("Shared", "http://localhost:8000", BOTH),
+        )
+        .expect("shared");
+        let other = save_profile(
+            &store,
+            &secrets,
+            &gen_input("Shared", "http://localhost:8000", MODEL),
+        )
+        .expect("other");
+        store
+            .upsert_profile(ConnectionProfile {
+                options_json: add_split_marker(&other.options_json, "another-source"),
+                ..other.clone()
+            })
+            .expect("mark");
+        assert_eq!(
+            split_shared_generation_profiles(&store, &secrets).expect("split"),
+            1
+        );
+        let kept = store.get_profile(&other.id).expect("get").expect("row");
+        assert_eq!(split_source_id(&kept).as_deref(), Some("another-source"));
+        let successors: Vec<_> = store
+            .list_profiles()
+            .expect("list")
+            .into_iter()
+            .filter(|p| split_source_id(p).as_deref() == Some(shared.id.as_str()))
+            .collect();
+        assert_eq!(successors.len(), 1, "a fresh copy is made for this source");
+        assert_ne!(successors[0].id, other.id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn one_unmarked_row_is_claimed_by_only_one_source() {
+        let (store, secrets, root) = setup();
+        let a = save_profile(
+            &store,
+            &secrets,
+            &gen_input("Shared", "http://localhost:8000", BOTH),
+        )
+        .expect("a");
+        let b = save_profile(
+            &store,
+            &secrets,
+            &gen_input("Shared", "http://localhost:8000", BOTH),
+        )
+        .expect("b");
+        let loose = save_profile(
+            &store,
+            &secrets,
+            &gen_input("Shared", "http://localhost:8000", MODEL),
+        )
+        .expect("loose");
+        assert_eq!(
+            split_shared_generation_profiles(&store, &secrets).expect("split"),
+            2
+        );
+        let profiles = store.list_profiles().expect("list");
+        let count_for = |id: &str| {
+            profiles
+                .iter()
+                .filter(|p| split_source_id(p).as_deref() == Some(id))
+                .count()
+        };
+        assert_eq!(count_for(&a.id), 1);
+        assert_eq!(count_for(&b.id), 1);
+        // The loose row belongs to exactly one of them.
+        let loose_now = store.get_profile(&loose.id).expect("get").expect("row");
+        let owner = split_source_id(&loose_now).expect("claimed");
+        assert!(owner == a.id || owner == b.id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adopting_a_successor_keeps_its_own_catalog() {
+        let (store, secrets, root) = setup();
+        let shared = save_profile(
+            &store,
+            &secrets,
+            &gen_input("Shared", "http://localhost:8000", BOTH),
+        )
+        .expect("shared");
+        let successor = save_profile(
+            &store,
+            &secrets,
+            &gen_input("Shared", "http://localhost:8000", MODEL),
+        )
+        .expect("successor");
+        let row = |profile_id: &str, model: &str| crate::store::CatalogModel {
+            profile_id: profile_id.to_string(),
+            model_id: model.to_string(),
+            vision_capable: false,
+            source: "provider".to_string(),
+        };
+        store
+            .replace_catalog(&shared.id, vec![row(&shared.id, "source-only")])
+            .expect("source catalog");
+        store
+            .replace_catalog(&successor.id, vec![row(&successor.id, "own-3d")])
+            .expect("successor catalog");
+        assert_eq!(
+            split_shared_generation_profiles(&store, &secrets).expect("split"),
+            1
+        );
+        let kept: Vec<String> = store
+            .list_catalog(&successor.id)
+            .expect("catalog")
+            .into_iter()
+            .map(|m| m.model_id)
+            .collect();
+        assert_eq!(kept, vec!["own-3d".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

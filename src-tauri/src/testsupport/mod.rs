@@ -710,6 +710,9 @@ pub enum ComfyMode {
     /// History answers 200 with an unreadable body on every poll
     /// after the first (recovery-marker tests).
     GarbageHistory,
+    /// History answers 200 with an unreadable body on the second poll
+    /// only, then completes with a GLB output (transient glitch).
+    GarbageHistoryOnce,
     /// History never contains output (cancellation tests).
     NeverFinishes,
     /// POST /prompt answers 200 with an unreadable body.
@@ -769,6 +772,10 @@ impl MockComfyServer {
         self.state.last_view_filename.lock().await.clone()
     }
 
+    pub async fn history_poll_count(&self) -> usize {
+        self.state.history_polls.load(Ordering::SeqCst)
+    }
+
     pub async fn interrupt_count(&self) -> usize {
         self.state.interrupts.load(Ordering::SeqCst)
     }
@@ -802,7 +809,9 @@ async fn comfy_history(
     if state.mode == ComfyMode::NeverFinishes || poll <= 1 {
         return Json(json!({})).into_response();
     }
-    if state.mode == ComfyMode::GarbageHistory {
+    if state.mode == ComfyMode::GarbageHistory
+        || (state.mode == ComfyMode::GarbageHistoryOnce && poll == 2)
+    {
         return (
             [(header::CONTENT_TYPE, "text/plain")],
             Bytes::from_static(b"not json at all"),

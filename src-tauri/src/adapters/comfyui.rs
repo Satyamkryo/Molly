@@ -285,6 +285,29 @@ impl ComfyUiGenerationProvider {
             })
     }
 
+    /// Cancellation or lost lease ownership: delete the prompt (scoped to
+    /// this prompt id) and return the error to surface, else `None`.
+    async fn stop_requested(
+        &self,
+        prompt_id: &str,
+        cancelled: &AtomicBool,
+        lease_check: &Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Option<GenerationError> {
+        if cancelled.load(Ordering::SeqCst) {
+            self.delete_prompt_quietly(prompt_id).await;
+            return Some(GenerationError::Cancelled);
+        }
+        if !lease_check() {
+            self.delete_prompt_quietly(prompt_id).await;
+            return Some(GenerationError::Message(
+                "Molly stopped waiting for that service because this device no \
+                 longer owns the job. Nothing was saved over your earlier work."
+                    .to_string(),
+            ));
+        }
+        None
+    }
+
     async fn poll_history(
         &self,
         prompt_id: &str,
@@ -296,17 +319,8 @@ impl ComfyUiGenerationProvider {
         let url = net::join_url(&self.base_url, &format!("/history/{prompt_id}"));
         let mut failures: u32 = 0;
         loop {
-            if cancelled.load(Ordering::SeqCst) {
-                self.delete_prompt_quietly(prompt_id).await;
-                return Err(GenerationError::Cancelled);
-            }
-            if !lease_check() {
-                self.delete_prompt_quietly(prompt_id).await;
-                return Err(GenerationError::Message(
-                    "Molly stopped waiting for that service because this device no \
-                     longer owns the job. Nothing was saved over your earlier work."
-                        .to_string(),
-                ));
+            if let Some(stop) = self.stop_requested(prompt_id, cancelled, lease_check).await {
+                return Err(stop);
             }
             match self.http.get(&url).send().await {
                 Ok(response) if response.status().is_success() => {
@@ -359,6 +373,12 @@ impl ComfyUiGenerationProvider {
                 }
             }
             if failures > MAX_POLL_FAILURES {
+                // The last poll may have settled after the user cancelled
+                // or the lease moved: honour that (prompt-scoped delete)
+                // before reporting a lost touch.
+                if let Some(stop) = self.stop_requested(prompt_id, cancelled, lease_check).await {
+                    return Err(stop);
+                }
                 // The prompt was accepted but polling lost touch:
                 // remote ownership is unresolved. Fire the unknown
                 // hook so the runner keeps its recovery marker
@@ -501,6 +521,7 @@ mod tests {
     use super::*;
     use crate::testsupport::{ComfyMode, MockComfyServer};
     use crate::tools::stub::GenerationRequest;
+    use std::sync::atomic::AtomicUsize;
 
     fn test_template() -> String {
         serde_json::json!({
@@ -757,6 +778,78 @@ mod tests {
             unknown.load(Ordering::SeqCst),
             "an unreadable accepted history is recorded unknown"
         );
+        // One initial valid poll, then MAX_POLL_FAILURES + 1 failed ones.
+        assert_eq!(
+            server.history_poll_count().await,
+            1 + (MAX_POLL_FAILURES as usize + 1),
+            "exhaustion happens after six failed polls"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_unreadable_history_body_is_retried_without_hook() {
+        let server = MockComfyServer::start(ComfyMode::GarbageHistoryOnce).await;
+        let provider = ComfyUiGenerationProvider::new(&server.base_url(), test_template())
+            .expect("provider")
+            .with_poll_interval(Duration::from_millis(10));
+        let unknown = Arc::new(AtomicBool::new(false));
+        let hook = {
+            let unknown = unknown.clone();
+            Arc::new(move || unknown.store(true, Ordering::SeqCst)) as Arc<dyn Fn() + Send + Sync>
+        };
+        let lease: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
+        let request = GenerationRequest::text("a house", "job-comfy-glitch");
+        let cancelled = AtomicBool::new(false);
+        let progress: ProgressCallback = Arc::new(|_| {});
+        let bytes = provider
+            .generate_glb(&request, &cancelled, &progress, &hook, &lease)
+            .await
+            .expect("one glitch does not fail the job");
+        assert!(bytes.starts_with(b"glTF"));
+        assert!(!unknown.load(Ordering::SeqCst), "hook must not fire");
+    }
+
+    #[tokio::test]
+    async fn cancel_during_exhausting_poll_deletes_prompt_not_unknown() {
+        let server = MockComfyServer::start(ComfyMode::GarbageHistory).await;
+        let provider = ComfyUiGenerationProvider::new(&server.base_url(), test_template())
+            .expect("provider")
+            .with_poll_interval(Duration::from_millis(10));
+        let unknown = Arc::new(AtomicBool::new(false));
+        let hook = {
+            let unknown = unknown.clone();
+            Arc::new(move || unknown.store(true, Ordering::SeqCst)) as Arc<dyn Fn() + Send + Sync>
+        };
+        // Cancellation becomes visible only once the final poll has
+        // been issued (the exhausting poll settles before the check).
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let lease: Arc<dyn Fn() -> bool + Send + Sync> = {
+            let cancelled = cancelled.clone();
+            let polls = polls.clone();
+            Arc::new(move || {
+                // Called once per loop iteration, before each poll.
+                if polls.fetch_add(1, Ordering::SeqCst) + 1 >= 1 + MAX_POLL_FAILURES as usize + 1 {
+                    cancelled.store(true, Ordering::SeqCst);
+                }
+                true
+            })
+        };
+        let request = GenerationRequest::text("a house", "job-comfy-cancel-late");
+        let progress: ProgressCallback = Arc::new(|_| {});
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            provider.generate_glb(&request, &cancelled, &progress, &hook, &lease),
+        )
+        .await
+        .expect("must not poll forever")
+        .expect_err("cancelled");
+        assert!(
+            matches!(error, GenerationError::Cancelled),
+            "error: {error}"
+        );
+        assert!(!unknown.load(Ordering::SeqCst), "hook must not fire");
+        assert!(server.queue_delete_count().await >= 1, "prompt deleted");
     }
 
     #[tokio::test]
