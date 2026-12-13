@@ -829,7 +829,7 @@ mod tests {
             let polls = polls.clone();
             Arc::new(move || {
                 // Called once per loop iteration, before each poll.
-                if polls.fetch_add(1, Ordering::SeqCst) + 1 >= 1 + MAX_POLL_FAILURES as usize + 1 {
+                if polls.fetch_add(1, Ordering::SeqCst) + 1 > 1 + MAX_POLL_FAILURES as usize {
                     cancelled.store(true, Ordering::SeqCst);
                 }
                 true
