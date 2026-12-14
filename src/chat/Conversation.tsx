@@ -148,14 +148,16 @@ export default function Conversation(props: Props) {
     }
     userCountRef.current = userCount;
     firstIdRef.current = firstId;
-    if (!stickRef.current) return;
-    // The latest words sit just above the pinned brief, if any.
+    // The latest words sit just above the pinned brief, if any. The
+    // follow point is kept current even while the reader has scrolled
+    // away, so returning to it resumes following.
     const anchor = briefRef.current?.previousElementSibling ?? null;
     const anchorBottom = anchor
       ? anchor.getBoundingClientRect().bottom - el.getBoundingClientRect().top + el.scrollTop
       : null;
     const target = followScrollTarget(el.scrollHeight, el.clientHeight, anchorBottom);
     targetRef.current = target;
+    if (!stickRef.current) return;
     el.scrollTop = target;
   }, [items, thinking, userCount, firstId]);
   const onScroll = () => {

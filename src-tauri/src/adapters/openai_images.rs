@@ -127,14 +127,15 @@ const DIAGNOSTIC_PREFIX_BYTES: usize = 16 * 1024;
 /// still yields its opening words), gives up after `deadline`, and
 /// stops on cancellation. Never fails — an empty prefix just logs
 /// as an empty reply. When the capture stops before the end of the
-/// body (limit, deadline, read error or cancellation), the trailing
-/// run of token characters is dropped: it may be the first part of
-/// a key that whole-value masking could no longer recognise.
+/// body (limit, deadline, read error or cancellation), see
+/// [`clean_cut_capture`]: known keys are masked whole first, then
+/// whatever may be the start of a cut-off key is removed.
 async fn read_error_prefix(
     mut response: reqwest::Response,
     limit: usize,
     deadline: Duration,
     cancelled: &AtomicBool,
+    secrets: &[String],
 ) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut complete = false;
@@ -161,21 +162,43 @@ async fn read_error_prefix(
         }
     };
     let _ = tokio::time::timeout(deadline, read).await;
-    if !complete {
-        drop_trailing_fragment(&mut buf);
+    if complete {
+        return buf;
     }
-    buf
+    clean_cut_capture(&buf, secrets).into_bytes()
 }
 
-/// Removes the run of token-like bytes at the end of a cut-short
-/// capture (letters, digits and the characters keys are made of).
-fn drop_trailing_fragment(buf: &mut Vec<u8>) {
-    let is_token = |b: u8| {
-        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=' | b'%')
-    };
-    while buf.last().is_some_and(|&b| is_token(b)) {
-        buf.pop();
+/// Makes a capture that stopped part-way safe to log, in this order:
+/// 1. every known key that arrived whole is masked, so trimming can
+///    never turn it into an unrecognisable piece;
+/// 2. an ending that is the start of a known key is removed;
+/// 3. the last word is removed (anything up to the last space,
+///    quote or bracket), since it may be the start of a key Molly
+///    does not know.
+fn clean_cut_capture(bytes: &[u8], secrets: &[String]) -> String {
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let mut text = net::mask_secrets(&String::from_utf8_lossy(bytes), &refs);
+    for secret in secrets {
+        let longest = secret
+            .char_indices()
+            .map(|(i, c)| i + c.len_utf8())
+            .rev()
+            .find(|&end| text.ends_with(&secret[..end]));
+        if let Some(end) = longest {
+            text.truncate(text.len() - end);
+        }
     }
+    let is_break = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | ':' | ';' | '{' | '}' | '[' | ']' | '(' | ')' | '<' | '>'
+            )
+    };
+    while text.chars().last().is_some_and(|c| !is_break(c)) {
+        text.pop();
+    }
+    text
 }
 
 /// Bounded body read: stops when `limit` is crossed instead of
@@ -398,6 +421,7 @@ impl OpenAiImageClient {
                     DIAGNOSTIC_PREFIX_BYTES,
                     DIAGNOSTIC_READ_TIMEOUT,
                     cancelled,
+                    &self.secret_values(),
                 )
                 .await;
                 let detail = self.log_excerpt(&prefix);
@@ -552,7 +576,8 @@ mod tests {
         let response = reqwest::Client::new().get(&url).send().await.expect("send");
         let cancelled = AtomicBool::new(false);
         let started = std::time::Instant::now();
-        let prefix = read_error_prefix(response, 16, Duration::from_millis(300), &cancelled).await;
+        let prefix =
+            read_error_prefix(response, 16, Duration::from_millis(300), &cancelled, &[]).await;
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "deadline honoured"
@@ -565,7 +590,8 @@ mod tests {
         let body = format!("{}lowercaseplainkeyvalue1", " ".repeat(40));
         let url = stalling_error_server(&body).await;
         let response = reqwest::Client::new().get(&url).send().await.expect("send");
-        let prefix = read_error_prefix(response, 60, Duration::from_millis(300), &cancelled).await;
+        let prefix =
+            read_error_prefix(response, 60, Duration::from_millis(300), &cancelled, &[]).await;
         assert!(!String::from_utf8_lossy(&prefix).contains("lowercaseplain"));
         assert_eq!(prefix, vec![b' '; 40]);
 
@@ -573,12 +599,35 @@ mod tests {
         let response = reqwest::Client::new().get(&url).send().await.expect("send");
         let started = std::time::Instant::now();
         let prefix =
-            read_error_prefix(response, 1024, Duration::from_millis(300), &cancelled).await;
+            read_error_prefix(response, 1024, Duration::from_millis(300), &cancelled, &[]).await;
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "stall cut short"
         );
         assert_eq!(prefix, b"{\"error\":\"x\"".to_vec());
+    }
+
+    #[test]
+    fn a_cut_capture_masks_whole_keys_before_trimming() {
+        let key = "lowercaseplainkeyvalue~1".to_string();
+        // Whole key, then the capture stalls: masked, never trimmed
+        // into a piece that masking could no longer match.
+        let out = clean_cut_capture(
+            br#"{"error":"bad key lowercaseplainkeyvalue~1"#,
+            std::slice::from_ref(&key),
+        );
+        assert!(!out.contains("lowercaseplain"), "{out}");
+        assert!(out.contains("bad key"), "{out}");
+        // Key cut at any point, including after the `~`: removed.
+        for cut in [5, 22, 23] {
+            let body = format!("{{\"error\":\"bad key {}", &key[..cut]);
+            let out = clean_cut_capture(body.as_bytes(), std::slice::from_ref(&key));
+            assert!(!out.contains(&key[..cut]), "{cut}: {out}");
+            assert!(out.contains("bad key"), "{out}");
+        }
+        // Unknown key cut short: the last word goes.
+        let out = clean_cut_capture(b"error: unknown sk~abc~de", &[]);
+        assert_eq!(out, "error: unknown ");
     }
 
     #[test]

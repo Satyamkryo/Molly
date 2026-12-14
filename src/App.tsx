@@ -345,30 +345,41 @@ export default function App() {
   // Every asset read is numbered. Only the newest read may replace
   // the asset data: an older read that resolves late (for example a
   // background poll begun before a delivery) would otherwise put
-  // back data from before the newest version existed. A superseded
-  // read hands its caller the newest read's result instead, when
-  // that read is for the same workspace.
+  // back data from before the newest version existed. Reads are
+  // compared only within one workspace (a delivery in another chat
+  // never cancels this chat's read). A superseded read hands its
+  // caller the newest read's result; if that newer read fails, the
+  // older successful result is applied instead, provided nothing
+  // newer than it has been applied meanwhile.
   const assetsSeqRef = useRef(0);
-  const assetsLatestRef = useRef<{
-    seq: number;
-    id: string;
-    promise: Promise<AssetBundle[]>;
-  } | null>(null);
+  const assetsLatestRef = useRef(
+    new Map<string, { seq: number; promise: Promise<AssetBundle[]> }>(),
+  );
+  const assetsAppliedRef = useRef(new Map<string, number>());
   const refreshAssets = useCallback((id: string, options?: { keepOpen?: boolean }) => {
     const seq = ++assetsSeqRef.current;
-    const promise = (async (): Promise<AssetBundle[]> => {
-      const result = await invoke<AssetBundle[]>("list_assets", { workspaceId: id });
-      const latest = assetsLatestRef.current;
-      if (latest && latest.seq !== seq) {
-        return latest.id === id ? latest.promise.catch(() => result) : result;
-      }
+    const keepOpen = options?.keepOpen ?? false;
+    const apply = (result: AssetBundle[]) => {
       // A refresh that resolves after the user switched elsewhere
       // must not overwrite the visible workspace's asset data.
-      if (workspaceIdRef.current !== id) return result;
-      applyAssets(result, options?.keepOpen ?? false);
+      if (workspaceIdRef.current !== id) return;
+      if ((assetsAppliedRef.current.get(id) ?? 0) > seq) return;
+      assetsAppliedRef.current.set(id, seq);
+      applyAssets(result, keepOpen);
+    };
+    const promise = (async (): Promise<AssetBundle[]> => {
+      const result = await invoke<AssetBundle[]>("list_assets", { workspaceId: id });
+      const latest = assetsLatestRef.current.get(id);
+      if (latest && latest.seq !== seq) {
+        return latest.promise.catch(() => {
+          apply(result);
+          return result;
+        });
+      }
+      apply(result);
       return result;
     })();
-    assetsLatestRef.current = { seq, id, promise };
+    assetsLatestRef.current.set(id, { seq, promise });
     return promise;
   }, []);
   function applyAssets(result: AssetBundle[], keepOpen: boolean) {
@@ -1095,10 +1106,10 @@ export default function App() {
       // out so it never delays Molly's answer. The core redacts the
       // message first and falls back to the plain first-message
       // title, so a pasted secret can never become a chat name.
-      // Only a reply that was admitted and answered asks the chat
-      // service for a title; when the reply never ran (refused,
-      // over budget, failed), the chat is named locally from the
-      // stored, already-redacted first message and nothing is sent.
+      // Only a reply that was admitted and finished (not stopped, not
+      // failed) asks the chat service for a title, once the turn has
+      // returned; otherwise the chat is named locally from the stored,
+      // already-redacted first message and nothing is sent.
       let titleStarted = false;
       const nameChat = (askService: boolean) => {
         if (!isFirstTurn || titleStarted) return;
@@ -1107,7 +1118,7 @@ export default function App() {
           let title = "";
           try {
             if (!askService) throw new Error("named locally");
-            title = (await suggestChatTitle(wsId, text)).trim();
+            title = (await suggestChatTitle(wsId)).trim();
           } catch {
             try {
               const messages = await listMessages(wsId);
@@ -1132,12 +1143,11 @@ export default function App() {
             if (!stillSelected()) return;
             dispatch({ type: "token", text: token });
           },
-          () => {
-            endReply();
-            nameChat(true);
-          },
+          endReply,
         );
-        nameChat(true);
+        // A stopped reply is not a finished one: name the chat
+        // locally rather than ask the chat service.
+        nameChat(!dto.stopped);
         if (!stillSelected()) return;
         if (dto.brief) {
           dispatch({ type: "brief_proposed", brief: dto.brief });

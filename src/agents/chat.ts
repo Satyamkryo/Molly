@@ -85,13 +85,14 @@ export async function sendMessage(
 }
 
 /**
- * A polished name for a new chat from the user's first message. The
- * core redacts the message before the model sees it and always
- * returns a usable name (the plain first-message title when no model
- * can suggest one).
+ * A polished name for a new chat from its stored first message. The
+ * core reads that message itself (never text from here), redacts it,
+ * and asks the chat service only once Molly's reply to it was saved;
+ * otherwise, or when no model can suggest one, it returns the plain
+ * first-message title.
  */
-export async function suggestChatTitle(workspaceId: string, text: string): Promise<string> {
-  return invoke<string>("suggest_chat_title", { workspaceId, text });
+export async function suggestChatTitle(workspaceId: string): Promise<string> {
+  return invoke<string>("suggest_chat_title", { workspaceId });
 }
 
 export async function stopReply(workspaceId: string): Promise<void> {

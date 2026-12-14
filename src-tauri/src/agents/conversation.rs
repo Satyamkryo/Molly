@@ -919,6 +919,11 @@ pub struct ConversationCore {
     /// in turn order, each starting from the brief the one before it
     /// saved, so no accepted change is overwritten.
     brief_locks: BriefLocks,
+    /// Picture cards whose "failed" state could not be saved (the
+    /// store refused the write). Kept here and saved again on the
+    /// next card read, so a card never stays "creating" with no
+    /// worker behind it while the app is running.
+    unsaved_failures: Arc<Mutex<HashMap<String, ImageCard>>>,
 }
 
 /// Per-conversation brief-update lock map (see `ConversationCore::brief_locks`).
@@ -952,6 +957,7 @@ impl ConversationCore {
             emit_locks: Arc::new(Mutex::new(HashMap::new())),
             connection_status: Mutex::new(None),
             brief_locks: Arc::new(Mutex::new(HashMap::new())),
+            unsaved_failures: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1173,7 +1179,31 @@ impl ConversationCore {
     /// falls back to the plain first-message title, so a chat always
     /// gets a name. Runs at Main Chat priority after the reply, so it
     /// never delays Molly's answer.
-    pub async fn suggest_title(&self, workspace_id: &str, user_text: &str) -> String {
+    ///
+    /// Only stored text is ever sent: the chat's first saved user
+    /// message, and only once Molly's reply to it was saved (the
+    /// reply was admitted and finished). Before that, or for a chat
+    /// with no reply, the plain title is returned and nothing is sent.
+    pub async fn suggest_title(&self, workspace_id: &str) -> Result<String, String> {
+        let messages = self
+            .store
+            .list_messages(workspace_id)
+            .map_err(|e| e.to_string())?;
+        let Some(first) = messages.iter().position(|m| m.role == "user") else {
+            return Err("that chat has no message to name it from yet".to_string());
+        };
+        let first_text = messages[first].content.clone();
+        let answered = messages[first + 1..]
+            .iter()
+            .any(|m| m.role == "assistant" && !m.content.trim().is_empty());
+        if !answered {
+            let (clean_text, _) = redact_secrets(&first_text);
+            return Ok(fallback_chat_title(&clean_text));
+        }
+        Ok(self.title_from_text(workspace_id, &first_text).await)
+    }
+
+    async fn title_from_text(&self, workspace_id: &str, user_text: &str) -> String {
         let (clean_text, _) = redact_secrets(user_text);
         let fallback = fallback_chat_title(&clean_text);
         if clean_text.trim().is_empty() {
@@ -1959,8 +1989,42 @@ impl ConversationCore {
         failed.stage = "That picture could not be made".to_string();
         failed.error = Some(message.to_string());
         failed.updated_at_ms = crate::clock::system_now_ms();
-        let _ = self.store.upsert_image_card(&failed);
+        if let Err(error) = self.store.upsert_image_card(&failed) {
+            crate::diag::log(
+                "picture",
+                &format!("picture card {} failure not saved yet: {error}", card.id),
+            );
+            self.unsaved_failures
+                .lock()
+                .expect("unsaved failures lock")
+                .insert(failed.id.clone(), failed.clone());
+        }
         failed
+    }
+
+    /// Saves again any picture-card failure the store refused
+    /// earlier. A card that changed since (a newer write landed) is
+    /// left as it is. Called before cards are read.
+    pub fn save_pending_card_failures(&self) {
+        let pending: Vec<ImageCard> = self
+            .unsaved_failures
+            .lock()
+            .expect("unsaved failures lock")
+            .values()
+            .cloned()
+            .collect();
+        for failed in pending {
+            let newer = matches!(
+                self.store.get_image_card(&failed.id),
+                Ok(Some(stored)) if stored.updated_at_ms > failed.updated_at_ms
+            );
+            if newer || self.store.upsert_image_card(&failed).is_ok() {
+                self.unsaved_failures
+                    .lock()
+                    .expect("unsaved failures lock")
+                    .remove(&failed.id);
+            }
+        }
     }
 
     /// Marks one exact image version user-approved. Only approved
@@ -3772,7 +3836,7 @@ mod tests {
         let fake = "sk-FAKE0123456789abcdef";
         let title = harness
             .core
-            .suggest_title(
+            .title_from_text(
                 &harness.workspace_id,
                 &format!("make a worn treasure chest, my key is {fake}"),
             )
@@ -3794,11 +3858,83 @@ mod tests {
         );
         let title = h2
             .core
-            .suggest_title(&h2.workspace_id, "  make a   low poly fox ")
+            .title_from_text(&h2.workspace_id, "  make a   low poly fox ")
             .await;
         assert_eq!(title, "make a low poly fox");
         assert_eq!(chat2.chat_request_count().await, 0);
         let _ = std::fs::remove_dir_all(&h2.root);
+    }
+
+    #[tokio::test]
+    async fn a_failure_the_store_refused_is_saved_on_the_next_read() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (h, _s, _t) = make_harness(chat.base_url(), TokenBudget::default());
+        let card = ImageCard {
+            id: "card-r".to_string(),
+            workspace_id: h.workspace_id.clone(),
+            asset_id: None,
+            version_id: None,
+            state: "creating".to_string(),
+            stage: "Creating reference image".to_string(),
+            progress_percent: None,
+            prompt: "a chest".to_string(),
+            error: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        h.store.upsert_image_card(&card).expect("creating");
+        // The store refuses the change-log write, as a full disk would.
+        let side = h.store.open_read_connection().expect("side");
+        side.execute_batch(
+            "CREATE TRIGGER fail_card_log BEFORE INSERT ON change_log \
+             WHEN NEW.entity = 'image_card' \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .expect("trigger");
+        h.core.fail_image_card(&card, "the service said no");
+        let stored = h
+            .store
+            .get_image_card("card-r")
+            .expect("read")
+            .expect("card");
+        assert_eq!(stored.state, "creating", "refused write left it as it was");
+        // Writes work again: the next read saves the failure.
+        side.execute_batch("DROP TRIGGER fail_card_log;")
+            .expect("drop");
+        h.core.save_pending_card_failures();
+        let stored = h
+            .store
+            .get_image_card("card-r")
+            .expect("read")
+            .expect("card");
+        assert_eq!(stored.state, "failed");
+        assert_eq!(stored.error.as_deref(), Some("the service said no"));
+        drop(side);
+        let _ = std::fs::remove_dir_all(&h.root);
+    }
+
+    #[tokio::test]
+    async fn titles_come_only_from_a_stored_answered_first_message() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (h, _s, _t) = make_harness(chat.base_url(), TokenBudget::default());
+        // No stored message (or an unknown chat): refused, nothing sent.
+        assert!(h.core.suggest_title(&h.workspace_id).await.is_err());
+        assert!(h.core.suggest_title("no-such-chat").await.is_err());
+        // A first message with no saved reply: plain title, nothing sent.
+        h.store
+            .insert_message(&h.workspace_id, "user", "make a low poly fox")
+            .expect("user msg");
+        let title = h.core.suggest_title(&h.workspace_id).await.expect("title");
+        assert_eq!(title, "make a low poly fox");
+        assert_eq!(chat.chat_request_count().await, 0);
+        // Once Molly's reply is saved, the stored message is named.
+        h.store
+            .insert_message(&h.workspace_id, "assistant", "Here is a brief.")
+            .expect("reply");
+        let title = h.core.suggest_title(&h.workspace_id).await.expect("title");
+        assert!(!title.trim().is_empty());
+        assert_eq!(chat.chat_request_count().await, 1);
+        let _ = std::fs::remove_dir_all(&h.root);
     }
 
     #[tokio::test]
@@ -3814,7 +3950,7 @@ mod tests {
                 per_job: None,
             },
         );
-        let title = h.core.suggest_title(&h.workspace_id, "make a fox").await;
+        let title = h.core.title_from_text(&h.workspace_id, "make a fox").await;
         assert_eq!(title, "make a fox");
         assert_eq!(chat.chat_request_count().await, 0);
         let _ = std::fs::remove_dir_all(&h.root);

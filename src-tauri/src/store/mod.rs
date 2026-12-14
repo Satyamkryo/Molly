@@ -1217,6 +1217,22 @@ impl Store {
         Ok(out)
     }
 
+    /// Claims this data folder for the running app: an exclusive
+    /// lock on `<root>/molly.lock`, held until the returned file is
+    /// dropped (the app keeps it for its whole run). `None` means
+    /// another running copy of Molly already holds it, so its work
+    /// is live and startup recovery must leave it alone.
+    pub fn claim_instance_lock(&self) -> Option<std::fs::File> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.root().join("molly.lock"))
+            .ok()?;
+        file.try_lock().ok()?;
+        Some(file)
+    }
+
     /// Startup recovery for picture cards: nothing is working on a
     /// card at launch, so one still marked `"creating"` was cut off
     /// when the app closed. It is marked failed with a plain note
@@ -2643,6 +2659,21 @@ mod tests {
         let expected: Vec<String> = (0..24).map(|i| format!("message-{i}")).collect();
         let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
         assert_eq!(contents, expected_refs);
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_one_copy_holds_the_instance_lock() {
+        let root = temp_root("instance-lock");
+        let store = Store::open(root.clone()).expect("open store");
+        let first = store.claim_instance_lock().expect("first claim");
+        assert!(store.claim_instance_lock().is_none(), "second copy refused");
+        drop(first);
+        assert!(
+            store.claim_instance_lock().is_some(),
+            "free again once released"
+        );
         drop(store);
         let _ = fs::remove_dir_all(&root);
     }

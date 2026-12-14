@@ -39,6 +39,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// The data-folder lock this process holds for its whole run (see
+/// `Store::claim_instance_lock`).
+static INSTANCE_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::Manager;
@@ -1922,9 +1926,8 @@ async fn send_message(
 async fn suggest_chat_title(
     state: tauri::State<'_, AppState>,
     workspace_id: String,
-    text: String,
 ) -> Result<String, String> {
-    Ok(state.core.suggest_title(&workspace_id, &text).await)
+    state.core.suggest_title(&workspace_id).await
 }
 
 /// Stops the streaming reply only. Running generations continue.
@@ -2259,6 +2262,7 @@ fn list_image_cards(
     state: tauri::State<'_, AppState>,
     workspace_id: String,
 ) -> Result<Vec<ImageCardDto>, String> {
+    state.core.save_pending_card_failures();
     let cards = state
         .store
         .list_image_cards(&workspace_id)
@@ -2390,11 +2394,20 @@ pub fn run() {
             }
             // A picture card still "creating" at launch lost its
             // worker when the app closed: mark it failed so it does
-            // not show a placeholder forever.
-            match store.fail_interrupted_image_cards(clock::system_now_ms()) {
-                Ok(0) => {}
-                Ok(count) => eprintln!("picture recovery: {count} interrupted picture card(s)"),
-                Err(error) => eprintln!("picture recovery failed: {error}"),
+            // not show a placeholder forever. Only when this copy is
+            // the only one running: another copy's pictures are live.
+            match store.claim_instance_lock() {
+                Some(lock) => {
+                    let _ = INSTANCE_LOCK.set(lock);
+                    match store.fail_interrupted_image_cards(clock::system_now_ms()) {
+                        Ok(0) => {}
+                        Ok(count) => {
+                            eprintln!("picture recovery: {count} interrupted picture card(s)")
+                        }
+                        Err(error) => eprintln!("picture recovery failed: {error}"),
+                    }
+                }
+                None => eprintln!("picture recovery skipped: another copy of Molly is running"),
             }
             // Crash recovery for review images: sweep any temporary
             // six-view pictures left by an interrupted run. Real
