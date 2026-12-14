@@ -32,7 +32,7 @@ import Gallery, {
   type GalleryImageItem,
   type GalleryItem,
 } from "./ui/Gallery";
-import { chatTitleFromUserText, selectChatProfile } from "./ui/chatModel";
+import { chatTitleFromUserText, selectChatProfile, startupChatId } from "./ui/chatModel";
 import Conversation from "./chat/Conversation";
 import ImageModal from "./chat/ImageModal";
 import { PanelIcon, CubeIcon } from "./ui/icons";
@@ -695,7 +695,7 @@ export default function App() {
   }, [pendingCardVersionId, chatState.items]);
 
   // First load: workspaces. No workspace is created up front —
-  // with no started chat the app opens on the home surface, and a
+  // the app always opens on the home surface, and a
   // chat only comes into being (and appears in the sidebar) when
   // its first message is sent.
   useEffect(() => {
@@ -720,7 +720,10 @@ export default function App() {
         const list = await invoke<Workspace[]>("list_workspaces");
         if (!startupCurrent(null)) return;
         setWorkspaces(list);
-        const first = list.find((w) => (w.messageCount ?? 0) > 0) ?? null;
+        // The app always opens on the home screen; chats stay in
+        // the sidebar. Only a dev screenshot seed opens a chat.
+        const firstId = startupChatId(list, seed);
+        const first = firstId ? (list.find((w) => w.id === firstId) ?? null) : null;
         if (!first) {
           setAtHome(true);
           // Restore the home surface's cached draft from the

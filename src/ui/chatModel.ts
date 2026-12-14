@@ -63,3 +63,17 @@ export function hasConnectedChatModel(
 ): boolean {
   return selectChatProfile(profiles, selected) !== null;
 }
+
+/**
+ * The chat to open when the app starts. The app always starts on
+ * the home screen, so this is null in normal use. Only the
+ * dev-only screenshot seed (`?screen=…` under `tauri:dev`) opens
+ * the most recent started chat, because its captures need one.
+ */
+export function startupChatId(
+  workspaces: readonly { id: string; messageCount?: number | null }[],
+  devSeed: string | null,
+): string | null {
+  if (devSeed === null) return null;
+  return workspaces.find((w) => (w.messageCount ?? 0) > 0)?.id ?? null;
+}
