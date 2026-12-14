@@ -505,6 +505,47 @@ describe("test-night fixes", () => {
     expect(cards[1]?.imageDataUrl).toBeNull();
   });
 
+  it("never lets an older store snapshot undo a newer live card event", () => {
+    let state = chatReducer(initialChatState, {
+      type: "delivery",
+      event: cardMoved("card-1", "v1"),
+    });
+    // A re-read starts now…
+    const readSeq = state.eventSeq;
+    // …then the user asks for a revision: the card goes back to creating.
+    state = chatReducer(state, {
+      type: "delivery",
+      event: {
+        conversationId: "ws",
+        cardId: "card-1",
+        kind: { kind: "cardStarted", stage: "Creating revised reference picture" },
+      },
+    });
+    // The re-read lands with the pre-revision "ready" snapshot.
+    const stale = {
+      cardId: "card-1",
+      versionId: "v1",
+      state: "ready" as const,
+      stage: "Reference image ready",
+      percent: null,
+      versions: ["v1"],
+      approvedVersionId: null,
+      error: null,
+    };
+    state = chatReducer(state, { type: "cards_synced", readSeq, cards: [stale] });
+    const card = state.items.flatMap((i) => (i.type === "imageCard" ? [i.card] : []))[0];
+    expect(card?.state).toBe("creating");
+    // A read that began after the event is applied as usual.
+    state = chatReducer(state, {
+      type: "cards_synced",
+      readSeq: state.eventSeq,
+      cards: [{ ...stale, versionId: "v2", versions: ["v1", "v2"] }],
+    });
+    const after = state.items.flatMap((i) => (i.type === "imageCard" ? [i.card] : []))[0];
+    expect(after?.state).toBe("ready");
+    expect(after?.versionId).toBe("v2");
+  });
+
   it("keeps a failed card's reason across a reload", () => {
     const state = chatReducer(initialChatState, {
       type: "cards_loaded",

@@ -26,13 +26,7 @@ export default function ImageCard({ card, onOpen, onApprove }: Props) {
         type="button"
         className="reference-thumb"
         onClick={() => onOpen(card.cardId)}
-        aria-label={
-          card.state === "ready"
-            ? "Open the reference picture larger"
-            : card.state === "failed"
-              ? "Reference picture could not be made"
-              : "Reference picture in progress"
-        }
+        aria-label={thumbLabel(card)}
       >
         {/* A failed revision keeps showing the earlier picture it
             would have replaced; that version is still there. */}
@@ -101,4 +95,19 @@ export default function ImageCard({ card, onOpen, onApprove }: Props) {
       </div>
     </div>
   );
+}
+
+/**
+ * The thumbnail button's name. A failed revision still shows (and
+ * opens) the earlier picture, so it is named as that open action;
+ * the failure itself is announced in the card's status region.
+ */
+export function thumbLabel(card: Pick<ImageCardData, "state" | "imageDataUrl">): string {
+  if (card.state === "ready") return "Open the reference picture larger";
+  if (card.state === "failed") {
+    return card.imageDataUrl
+      ? "Open the earlier reference picture larger"
+      : "Reference picture could not be made";
+  }
+  return "Reference picture in progress";
 }

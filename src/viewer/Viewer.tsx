@@ -14,6 +14,7 @@ import {
   cameraPositionForView,
   fitDistance,
   type PresetView,
+  type ViewCommand,
 } from "../podium/camera";
 
 export interface ViewRequest {
@@ -32,6 +33,8 @@ interface ViewerProps {
   viewRequest: ViewRequest | null;
   /** Increment to refit the camera to the model (iso view). */
   fitNonce: number;
+  /** Keyboard turn / move / zoom request (new nonce each time). */
+  command?: { command: ViewCommand; nonce: number } | null;
   onTriangles: (triangles: number) => void;
   onFps: (fps: number) => void;
 }
@@ -198,6 +201,60 @@ function Controls() {
   );
 }
 
+/** Applies keyboard turn / move / zoom steps around the orbit
+ * target, within the same distance limits the pointer has. */
+function CommandApplier({
+  command,
+}: {
+  command: { command: ViewCommand; nonce: number } | null;
+}) {
+  const camera = useThree((state) => state.camera);
+  const invalidate = useThree((state) => state.invalidate);
+  const controls = useThree((state) => state.controls) as unknown as
+    | {
+        target: THREE.Vector3;
+        update: () => void;
+        minDistance?: number;
+        maxDistance?: number;
+      }
+    | null;
+  const nonce = command?.nonce ?? 0;
+  useEffect(() => {
+    if (!command || !controls) return;
+    const cmd = command.command;
+    const target = controls.target;
+    const offset = camera.position.clone().sub(target);
+    if (cmd.kind === "orbit") {
+      const spherical = new THREE.Spherical().setFromVector3(offset);
+      spherical.theta += cmd.dTheta;
+      spherical.phi = Math.min(Math.PI - 0.01, Math.max(0.01, spherical.phi + cmd.dPhi));
+      offset.setFromSpherical(spherical);
+      camera.position.copy(target).add(offset);
+    } else if (cmd.kind === "pan") {
+      const distance = offset.length();
+      const right = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 0);
+      const up = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 1);
+      const move = right
+        .multiplyScalar(cmd.dx * distance)
+        .add(up.multiplyScalar(cmd.dy * distance));
+      camera.position.add(move);
+      target.add(move);
+    } else if (cmd.kind === "zoom") {
+      const min = controls.minDistance ?? 0;
+      const max = controls.maxDistance ?? Infinity;
+      const next = Math.min(max, Math.max(min, offset.length() * cmd.factor));
+      offset.setLength(next);
+      camera.position.copy(target).add(offset);
+    }
+    camera.lookAt(target);
+    controls.update();
+    invalidate();
+    // The nonce stands in for the request identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nonce]);
+  return null;
+}
+
 /** Applies preset-view, axis-snap and fit requests to the camera.
  * Distance and clipping planes derive from the loaded scene's
  * bounding radius (`radius`, reported by Model once its bounds are
@@ -283,6 +340,7 @@ export default function Viewer({
   fpsCap,
   viewRequest,
   fitNonce,
+  command = null,
   onTriangles,
   onFps,
 }: ViewerProps) {
@@ -346,6 +404,7 @@ export default function Viewer({
         radiusRef={radiusRef}
       />
       <Controls />
+      <CommandApplier command={command} />
       <FpsMeter onFps={onFps} />
       <GizmoHelper alignment="bottom-right" margin={[64, 196]}>
         <GizmoViewport

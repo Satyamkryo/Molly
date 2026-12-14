@@ -144,6 +144,9 @@ function seedToScreen(seed: SeedScreen | null): { screen: Screen; tab: SettingsT
   return { screen: "chat", tab: "models" };
 }
 
+/** App actions that move the user to another screen or chat. */
+const NAVIGATION_ACTIONS = new Set(["open_settings", "open_gallery", "new_chat"]);
+
 export default function App() {
   const seed = useMemo(() => screenSeed(), []);
   const seedVp = useMemo(() => seedToScreen(seed), [seed]);
@@ -330,8 +333,10 @@ export default function App() {
     }
   }, []);
 
-  const refreshAssetsRef = useRef<(id: string) => Promise<AssetBundle[]>>(async () => []);
-  const refreshAssets = useCallback(async (id: string) => {
+  const refreshAssetsRef = useRef<
+    (id: string, options?: { keepOpen?: boolean }) => Promise<AssetBundle[]>
+  >(async () => []);
+  const refreshAssets = useCallback(async (id: string, options?: { keepOpen?: boolean }) => {
     const result = await invoke<AssetBundle[]>("list_assets", { workspaceId: id });
     // A refresh that resolves after the user switched elsewhere
     // must not overwrite the visible workspace's asset data.
@@ -339,6 +344,7 @@ export default function App() {
     setBundles(result);
     dispatchPodium({
       type: "assets_loaded",
+      keepOpen: options?.keepOpen ?? false,
       versions: result.flatMap((bundle) =>
         bundle.versions
           .filter((v) => v.kind === "glb")
@@ -407,13 +413,32 @@ export default function App() {
   // cards, models and jobs from the store, so new versions and
   // finished models appear without leaving the chat and coming back.
   const resyncBusyRef = useRef(false);
+  // A re-read asked for while Molly is replying waits for the reply
+  // to end: finished pictures, models and errors are held until then
+  // (the same boundary the delivery queue keeps), never revealed
+  // mid-reply by a poll.
+  const resyncPendingRef = useRef<string | null>(null);
   const resyncWorkspace = useCallback(
     async (ws: string) => {
-      if (!isTauri() || resyncBusyRef.current) return;
+      if (!isTauri()) return;
+      if (chatStateRef.current.replyStreaming) {
+        resyncPendingRef.current = ws;
+        return;
+      }
+      if (resyncBusyRef.current) return;
       resyncBusyRef.current = true;
+      const heldForReply = () => {
+        if (!chatStateRef.current.replyStreaming) return false;
+        resyncPendingRef.current = ws;
+        return true;
+      };
       try {
-        await refreshAssetsRef.current(ws).catch(() => []);
+        // Background refresh: never reopens a collapsed podium.
+        await refreshAssetsRef.current(ws, { keepOpen: true }).catch(() => []);
         if (workspaceIdRef.current !== ws) return;
+        // Noted before the read: live card events after this point
+        // are newer than the snapshot (see `cardEventSeq`).
+        const readSeq = chatStateRef.current.eventSeq;
         const cards = await listImageCards(ws);
         const withVersions = await Promise.all(
           cards.map(async (c) => ({
@@ -421,13 +446,14 @@ export default function App() {
             versions: await listImageCardVersions(c.id).catch(() => [] as string[]),
           })),
         );
-        if (workspaceIdRef.current !== ws) return;
+        if (workspaceIdRef.current !== ws || heldForReply()) return;
         const shownVersion = new Map<string, string | null>();
         for (const item of chatStateRef.current.items) {
           if (item.type === "imageCard") shownVersion.set(item.card.cardId, item.card.versionId);
         }
         dispatch({
           type: "cards_synced",
+          readSeq,
           cards: withVersions.map(({ c, versions }) => ({
             cardId: c.id,
             versionId: c.versionId,
@@ -450,7 +476,7 @@ export default function App() {
             .catch(() => {});
         }
         const jobs = await listJobs(ws);
-        if (workspaceIdRef.current !== ws) return;
+        if (workspaceIdRef.current !== ws || heldForReply()) return;
         for (const event of settledJobEvents(chatStateRef.current, ws, jobs)) {
           applyDelivery(event);
         }
@@ -464,6 +490,16 @@ export default function App() {
   );
   const resyncRef = useRef(resyncWorkspace);
   resyncRef.current = resyncWorkspace;
+
+  // Run a re-read held back during a reply as soon as it ends.
+  const replyStreamingNow = chatState.replyStreaming;
+  useEffect(() => {
+    if (replyStreamingNow) return;
+    const pending = resyncPendingRef.current;
+    if (!pending) return;
+    resyncPendingRef.current = null;
+    if (workspaceIdRef.current === pending) void resyncRef.current(pending);
+  }, [replyStreamingNow]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -1090,7 +1126,14 @@ export default function App() {
           });
         }
         if (dto.appAction) {
-          void applyAppAction(dto.appAction);
+          // The composer unlocks before this result arrives, so a
+          // newer message may already be underway: a late request
+          // to move elsewhere (new chat, Settings, Gallery) from an
+          // older turn must not pull the user away from it.
+          const navigates = NAVIGATION_ACTIONS.has(dto.appAction.action);
+          if (!navigates || turnSeqRef.current === turnId) {
+            void applyAppAction(dto.appAction);
+          }
         }
       } catch (error) {
         if (!stillSelected()) return;

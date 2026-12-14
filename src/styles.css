@@ -783,6 +783,12 @@ body.panel-resizing * {
   padding-bottom: var(--space-4);
 }
 
+/* Wrapper for the brief pinned last: takes no box of its own, so the
+   brief keeps its place in the column's layout. */
+.pinned-brief {
+  display: contents;
+}
+
 .message {
   font-size: 15px;
   line-height: 22px;
@@ -1682,6 +1688,11 @@ body.panel-resizing * {
 .viewer-host {
   position: absolute;
   inset: 0;
+}
+/* The 3D view takes keyboard focus; its ring sits inside the stage
+   so the panel edge cannot clip it. */
+.viewer-host:focus-visible {
+  outline-offset: -4px;
 }
 
 .podium-topbar {

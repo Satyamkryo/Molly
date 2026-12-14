@@ -99,6 +99,10 @@ pub type TokenSink = Arc<dyn Fn(String) + Send + Sync>;
 /// empty, so the empty string cannot be confused with reply text.
 pub const REPLY_DONE_MARKER: &str = "";
 
+/// Tokens a chat-title request must leave free in the conversation
+/// budget: room for one more reply and its brief update.
+const TITLE_BUDGET_HEADROOM: i64 = 4_096;
+
 /// Outcome of one chat turn.
 #[derive(Debug, Clone)]
 pub struct TurnOutcome {
@@ -907,7 +911,18 @@ pub struct ConversationCore {
     /// (see [`ConnectionStatusProvider`]); interior-mutable so the
     /// app can install it after construction.
     connection_status: Mutex<Option<ConnectionStatusProvider>>,
+    /// Per-conversation brief-update locks. The composer unlocks as
+    /// soon as a reply's words finish, so a second turn can reach its
+    /// brief update while the first is still in its own. Each update
+    /// reads the stored brief, asks the model, and saves a whole
+    /// replacement: holding this lock across all three keeps updates
+    /// in turn order, each starting from the brief the one before it
+    /// saved, so no accepted change is overwritten.
+    brief_locks: BriefLocks,
 }
+
+/// Per-conversation brief-update lock map (see `ConversationCore::brief_locks`).
+type BriefLocks = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 
 /// Per-conversation emit-lock map (see `ConversationCore::emit_locks`).
 type EmitLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
@@ -936,7 +951,15 @@ impl ConversationCore {
             stop_flags: Arc::new(Mutex::new(HashMap::new())),
             emit_locks: Arc::new(Mutex::new(HashMap::new())),
             connection_status: Mutex::new(None),
+            brief_locks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn brief_lock(&self, conversation_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.brief_locks.lock().expect("brief locks poisoned");
+        map.entry(conversation_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// Installs the redacted-connection source used to tell Main
@@ -1174,6 +1197,16 @@ impl ConversationCore {
             job_id: None,
         };
         let estimated = estimate_tokens(&excerpt) + 64;
+        // A name is cosmetic: ask for one only when the conversation
+        // budget would still have room for the work being named (a
+        // further reply and brief update) afterwards. Otherwise keep
+        // the plain title and spend nothing.
+        if !self
+            .scheduler
+            .can_admit(&scope, estimated + TITLE_BUDGET_HEADROOM, 0, None)
+        {
+            return fallback;
+        }
         let Ok(ticket) =
             self.scheduler
                 .enqueue(RolePriority::MainChat, "main-chat-title", scope, estimated)
@@ -1378,6 +1411,11 @@ impl ConversationCore {
 
         // Brief extraction: a second Main Chat call whose structured
         // output is validated before it can touch the stored brief.
+        // Held from reading the stored brief until the save, so
+        // overlapping turns update it one after another (see
+        // `brief_locks`). Taken in arrival order: tokio's mutex is fair.
+        let brief_lock = self.brief_lock(&conversation_id);
+        let _brief_guard = brief_lock.lock().await;
         let ids = self.registered_tool_ids();
         let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         let current = load_brief(&self.store, workspace_id).unwrap_or(None);
@@ -1508,6 +1546,25 @@ impl ConversationCore {
             .upsert_image_card(&card)
             .map_err(|e| e.to_string())?;
         Ok(card)
+    }
+
+    /// Marks an existing card as making a revision and persists that
+    /// *before* the caller publishes `CardStarted`, so a store read
+    /// made after the event can never find the card still "ready"
+    /// with its previous version (which a refresh would then show as
+    /// if the revision had already settled). The previous version id
+    /// stays on the card: a failed revision keeps showing it.
+    pub fn begin_image_revision(&self, card: &ImageCard, stage: &str) -> Result<ImageCard, String> {
+        let mut pending = card.clone();
+        pending.state = "creating".to_string();
+        pending.stage = stage.to_string();
+        pending.progress_percent = None;
+        pending.error = None;
+        pending.updated_at_ms = crate::clock::system_now_ms();
+        self.store
+            .upsert_image_card(&pending)
+            .map_err(|e| e.to_string())?;
+        Ok(pending)
     }
 
     /// Runs the Artist + image-service leg for a begun card and
@@ -3745,6 +3802,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn title_never_eats_the_headroom_a_reply_needs() {
+        // Enough budget for the title request alone, but not for the
+        // title plus the reply/brief headroom: no model call, and the
+        // plain title, with nothing charged.
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (h, _s, _t) = make_harness(
+            chat.base_url(),
+            TokenBudget {
+                per_conversation: Some(TITLE_BUDGET_HEADROOM),
+                per_job: None,
+            },
+        );
+        let title = h.core.suggest_title(&h.workspace_id, "make a fox").await;
+        assert_eq!(title, "make a fox");
+        assert_eq!(chat.chat_request_count().await, 0);
+        let _ = std::fs::remove_dir_all(&h.root);
+    }
+
+    #[tokio::test]
+    async fn brief_updates_wait_for_the_one_before() {
+        // While an earlier turn holds the brief update, a new turn's
+        // reply still finishes, but its brief update waits its turn.
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, sink, on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let lock = harness.core.brief_lock(&harness.workspace_id);
+        let held = lock.clone().lock_owned().await;
+        let core = harness.core.clone();
+        let turn = {
+            let core = core.clone();
+            let ws = harness.workspace_id.clone();
+            tokio::spawn(async move {
+                core.turn(&ws, "make a worn treasure chest", &on_token, &sink)
+                    .await
+            })
+        };
+        let log = harness.log.clone();
+        wait_until("reply done", || {
+            log.lock().expect("log").iter().any(|l| l == "reply_done")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !turn.is_finished(),
+            "brief update waits for the earlier one"
+        );
+        drop(held);
+        let outcome = tokio::time::timeout(Duration::from_secs(10), turn)
+            .await
+            .expect("finishes once released")
+            .expect("join")
+            .expect("turn ok");
+        assert!(outcome.brief.is_some());
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
     async fn turn_proposes_persisted_brief_and_budget_stops_cleanly() {
         let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
         let (harness, sink, on_token) = make_harness(chat.base_url(), TokenBudget::default());
@@ -3996,6 +4109,55 @@ mod tests {
             submitted["prompt"].is_null(),
             "image route sends no text prompt"
         );
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn a_revision_is_stored_as_creating_before_it_is_announced() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let image_server = MockMollyServer::start(MollyMode::ImageService).await;
+        let client = fast_client(&image_server.base_url(), 10);
+        let card = harness
+            .core
+            .begin_image_card(&harness.workspace_id, "Creating reference image")
+            .expect("card");
+        let first = harness
+            .core
+            .complete_reference_image(&card, "worn treasure chest", &client, &sink)
+            .await
+            .expect("first image");
+        let v1 = first.version_id.clone().expect("v1");
+        assert_eq!(first.state, "ready");
+
+        let pending = harness
+            .core
+            .begin_image_revision(&first, "Creating revised reference picture")
+            .expect("pending");
+        let stored = harness
+            .store
+            .get_image_card(&first.id)
+            .expect("read")
+            .expect("card");
+        // A refresh now sees the revision underway, never the old
+        // ready state, and the earlier version is still on the card.
+        assert_eq!(stored.state, "creating");
+        assert_eq!(stored.version_id.as_deref(), Some(v1.as_str()));
+        assert!(stored.error.is_none());
+
+        let region = Region {
+            x: 0.2,
+            y: 0.3,
+            width: 0.3,
+            height: 0.2,
+        };
+        let revised = harness
+            .core
+            .complete_image_edit(&pending, &v1, region, "make the lid darker", &client, &sink)
+            .await
+            .expect("revision");
+        assert_eq!(revised.state, "ready");
+        assert_ne!(revised.version_id.as_deref(), Some(v1.as_str()));
         let _ = std::fs::remove_dir_all(&harness.root);
     }
 

@@ -129,3 +129,58 @@ export function boundingSphereRadius(min: Vec3, max: Vec3): number {
   const dz = max[2] - min[2];
   return Math.max(Math.hypot(dx, dy, dz) / 2, 0.05);
 }
+
+/** A keyboard request for the 3D view. */
+export type ViewCommand =
+  | { kind: "orbit"; dTheta: number; dPhi: number }
+  | { kind: "pan"; dx: number; dy: number }
+  | { kind: "zoom"; factor: number }
+  | { kind: "view"; view: PresetView }
+  | { kind: "reset" };
+
+/** One keyboard step: 15° of turn, a tenth of the view of movement. */
+const ORBIT_STEP = Math.PI / 12;
+const PAN_STEP = 0.1;
+const ZOOM_STEP = 1.2;
+
+/**
+ * Keyboard access to the 3D view (the pointer gestures' equivalents):
+ * arrows turn the model, Shift+arrows move the view, + and − zoom,
+ * F/B/L/R/T show the front, back, left, right and top, and Home or 0
+ * resets. `null` for any other key, which is left to the page.
+ */
+export function keyboardViewCommand(key: string, shift: boolean): ViewCommand | null {
+  switch (key) {
+    case "ArrowLeft":
+      return shift ? { kind: "pan", dx: -PAN_STEP, dy: 0 } : { kind: "orbit", dTheta: -ORBIT_STEP, dPhi: 0 };
+    case "ArrowRight":
+      return shift ? { kind: "pan", dx: PAN_STEP, dy: 0 } : { kind: "orbit", dTheta: ORBIT_STEP, dPhi: 0 };
+    case "ArrowUp":
+      return shift ? { kind: "pan", dx: 0, dy: PAN_STEP } : { kind: "orbit", dTheta: 0, dPhi: -ORBIT_STEP };
+    case "ArrowDown":
+      return shift ? { kind: "pan", dx: 0, dy: -PAN_STEP } : { kind: "orbit", dTheta: 0, dPhi: ORBIT_STEP };
+    case "+":
+    case "=":
+      return { kind: "zoom", factor: 1 / ZOOM_STEP };
+    case "-":
+    case "_":
+      return { kind: "zoom", factor: ZOOM_STEP };
+    case "Home":
+    case "0":
+      return { kind: "reset" };
+  }
+  switch (key.toLowerCase()) {
+    case "f":
+      return { kind: "view", view: "front" };
+    case "b":
+      return { kind: "view", view: "back" };
+    case "l":
+      return { kind: "view", view: "left" };
+    case "r":
+      return { kind: "view", view: "right" };
+    case "t":
+      return { kind: "view", view: "top" };
+    default:
+      return null;
+  }
+}

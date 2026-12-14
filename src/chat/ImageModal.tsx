@@ -14,7 +14,7 @@ interface Props {
 /**
  * Reference picture, enlarged (design ImageModal): the picture on
  * the left over the dark stage, the comment panel on the right.
- * Drag on the picture to mark the area; "Make a revised version" hands the
+ * Drag on the picture to mark the area; "Make a new version" hands the
  * exact version, region and comment on without approving the
  * result. Esc closes. Earlier versions stay reachable at the top.
  */
@@ -325,10 +325,11 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
             aria-label="What should change in this picture?"
           />
           <p className="modal-info">
-            This makes a new version of this exact picture. If the image model can edit just
-            this area, only that part changes. If it cannot, other details may change too.
-            This version stays available either way. For a different picture, close this and
-            use "Create a reference picture first" on the brief instead.
+            This asks for a new version based on your note. Some picture services edit this
+            picture itself (with a marked area, only that part changes); others draw a fresh
+            picture from its description and your note, so other details may change. This
+            version stays available either way. For a different picture, close this and use
+            "Create a reference picture first" on the brief instead.
           </p>
           <div className="modal-spacer" />
           <button
@@ -337,7 +338,7 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
             onClick={send}
             disabled={!comment.trim() || !viewingId || !pixelsLoaded}
           >
-            Make a revised version
+            Make a new version
           </button>
           <button
             type="button"

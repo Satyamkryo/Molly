@@ -39,6 +39,26 @@ export function isNearBottom(
   return scrollHeight - scrollTop - clientHeight <= threshold;
 }
 
+/**
+ * Where to scroll so the conversation follows the latest words. With
+ * no pinned brief below them that is simply the bottom. With one, the
+ * latest reply (`anchorBottom`, its bottom edge in scroll
+ * coordinates) must stay in view even when the brief is taller than
+ * the window: its end sits about two thirds of the way down and the
+ * brief's top shows beneath it; a short brief fits and the bottom is
+ * used.
+ */
+export function followScrollTarget(
+  scrollHeight: number,
+  clientHeight: number,
+  anchorBottom: number | null,
+): number {
+  const bottom = Math.max(0, scrollHeight - clientHeight);
+  if (anchorBottom === null) return bottom;
+  const keepReplyInView = Math.max(0, Math.round(anchorBottom - clientHeight * 0.65));
+  return Math.min(bottom, keepReplyInView);
+}
+
 /** Molly's "thinking" row: a breathing mark and a softly cycling label. */
 function ThinkingIndicator() {
   const [index, setIndex] = useState(0);
@@ -94,7 +114,9 @@ export default function Conversation(props: Props) {
   // keep it there unless the user has scrolled up to read earlier
   // messages, in which case their place is left alone.
   const scrollRef = useRef<HTMLDivElement>(null);
+  const briefRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
+  const targetRef = useRef(0);
   const userCountRef = useRef(0);
   const firstIdRef = useRef<string | null>(null);
   const userCount = items.reduce((n, item) => (item.type === "user" ? n + 1 : n), 0);
@@ -107,14 +129,24 @@ export default function Conversation(props: Props) {
     }
     userCountRef.current = userCount;
     firstIdRef.current = firstId;
-    if (stickRef.current) {
-      el.scrollTop = el.scrollHeight;
-    }
+    if (!stickRef.current) return;
+    // The latest words sit just above the pinned brief, if any.
+    const anchor = briefRef.current?.previousElementSibling ?? null;
+    const anchorBottom = anchor
+      ? anchor.getBoundingClientRect().bottom - el.getBoundingClientRect().top + el.scrollTop
+      : null;
+    const target = followScrollTarget(el.scrollHeight, el.clientHeight, anchorBottom);
+    targetRef.current = target;
+    el.scrollTop = target;
   }, [items, thinking, userCount, firstId]);
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    stickRef.current = isNearBottom(el.scrollHeight, el.scrollTop, el.clientHeight);
+    // Still following when at (or past) the follow point, or at the
+    // very end; scrolled up to read earlier messages otherwise.
+    stickRef.current =
+      isNearBottom(el.scrollHeight, el.scrollTop, el.clientHeight) ||
+      el.scrollTop >= targetRef.current - STICK_THRESHOLD;
   };
 
   const renderItem = (item: ChatItem) => {
@@ -254,11 +286,19 @@ export default function Conversation(props: Props) {
     }
   };
 
+  const ordered = orderForDisplay(items);
+  const pinnedBriefs = ordered.filter((item) => item.type === "brief");
+
   return (
     <div className="transcript" aria-label="Conversation" ref={scrollRef} onScroll={onScroll}>
       <div className="transcript-column">
-        {orderForDisplay(items).map(renderItem)}
+        {ordered.filter((item) => item.type !== "brief").map(renderItem)}
         {thinking ? <ThinkingIndicator /> : null}
+        {pinnedBriefs.length > 0 ? (
+          <div ref={briefRef} className="pinned-brief">
+            {pinnedBriefs.map(renderItem)}
+          </div>
+        ) : null}
       </div>
     </div>
   );

@@ -54,15 +54,83 @@ pub fn log(area: &str, message: &str) {
     }
 }
 
-/// One redacted, bounded, single-line entry.
+/// One redacted, bounded, single-line entry. Web addresses are
+/// replaced with "(address)" and secret-looking tokens are removed
+/// even when glued to JSON punctuation (`"error":"sk-…"`).
 pub fn format_line(now_ms: i64, area: &str, message: &str) -> String {
-    let (clean, _) = crate::agents::persona::redact_secrets(message);
+    let clean = scrub(message, &[]);
     let flat: String = clean
         .chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
         .take(MAX_LINE_CHARS)
         .collect();
     format!("{now_ms} [{area}] {flat}\n")
+}
+
+/// Removes what must never reach the log: every `secrets` value (the
+/// configured key, matched by value), web addresses, and anything
+/// the shared redactor recognises as a secret — checked word by word
+/// *and* run by run, so a key inside JSON quotes is caught too.
+pub fn scrub(text: &str, secrets: &[&str]) -> String {
+    let masked = crate::net::mask_secrets(text, secrets);
+    let no_urls = strip_urls(&masked);
+    let (redacted, _) = crate::agents::persona::redact_secrets(&no_urls);
+    redact_runs(&redacted)
+}
+
+/// Replaces `http://…` and `https://…` up to the next space, quote
+/// or bracket with "(address)".
+fn strip_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let next = [lower.find("http://"), lower.find("https://")]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(start) = next else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail
+            .char_indices()
+            .find(|(_, c)| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | '<' | '>')
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(tail.len());
+        out.push_str("(address)");
+        rest = &tail[end..];
+    }
+}
+
+/// Runs the shared redactor over each run of token characters on its
+/// own, so punctuation around a key (`:"sk-…"`) cannot hide it.
+fn redact_runs(text: &str) -> String {
+    let is_token =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '=');
+    let mut out = String::with_capacity(text.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if !run.is_empty() {
+            let (clean, _) = crate::agents::persona::redact_secrets(run);
+            out.push_str(&clean);
+            run.clear();
+        }
+    };
+    for c in text.chars() {
+        if is_token(c) {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
 }
 
 /// Short, redacted excerpt of a service reply body for the log.
@@ -95,6 +163,29 @@ mod tests {
         assert_eq!(line.matches('\n').count(), 1);
         let long = format_line(1, "x", &"a".repeat(10_000));
         assert!(long.len() < MAX_LINE_CHARS + 32);
+    }
+
+    #[test]
+    fn keys_inside_json_addresses_and_configured_values_are_removed() {
+        let echoed = r#"{"error":"sk-abcdefghijklmnopqrstuvwxyz0123456789"}"#;
+        let line = format_line(1, "picture", echoed);
+        assert!(
+            !line.contains("sk-abcdefghijklmnopqrstuvwxyz0123456789"),
+            "{line}"
+        );
+        assert!(line.contains("error"), "{line}");
+
+        let line = format_line(
+            1,
+            "picture",
+            "error sending request for url (https://images.example.test/v1/images?x=1): reset",
+        );
+        assert!(!line.contains("images.example.test"), "{line}");
+        assert!(line.contains("(address)"), "{line}");
+
+        let odd_key = "plainlowercasekeyvalue";
+        let scrubbed = scrub(&format!("{{\"detail\":\"{odd_key}\"}}"), &[odd_key]);
+        assert!(!scrubbed.contains(odd_key), "{scrubbed}");
     }
 
     #[test]

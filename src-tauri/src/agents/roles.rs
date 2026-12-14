@@ -840,7 +840,8 @@ pub const MAIN_CHAT_BUTTONS_RULE: &str = "\nWhat starts work: chatting never sta
      conversation, and the user starts the work with buttons: \"Make it\" on the \
      brief card makes the 3D model, \"Create a reference picture first\" on the \
      brief card makes a picture, \"Comment on image\" on a picture asks for a \
-     revised version of that exact picture, and \"Export GLB\" on a finished \
+     new version of that picture (depending on the picture service it may be redrawn \
+     rather than edited, so other details can change), and \"Export GLB\" on a finished \
      model saves the file. Never say that you are making, drawing, generating, \
      revising or exporting something, or that it is already underway, because of \
      a chat message. When the user asks for one of these, say the brief is ready \

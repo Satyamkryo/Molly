@@ -116,6 +116,46 @@ async fn wait_for_cancel(cancelled: &AtomicBool) {
     }
 }
 
+/// How long a failed reply's body may take to arrive for the log
+/// before the plain error is returned without it.
+const DIAGNOSTIC_READ_TIMEOUT: Duration = Duration::from_secs(3);
+/// How much of a failed reply's body is kept for the log.
+const DIAGNOSTIC_PREFIX_BYTES: usize = 16 * 1024;
+
+/// Reads only the start of a failed reply, for the log: stops at
+/// `limit` and keeps what it already has (a large or endless body
+/// still yields its opening words), gives up after `deadline`, and
+/// stops on cancellation. Never fails — an empty prefix just logs
+/// as an empty reply.
+async fn read_error_prefix(
+    mut response: reqwest::Response,
+    limit: usize,
+    deadline: Duration,
+    cancelled: &AtomicBool,
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let read = async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(cancelled) => return,
+                chunk = response.chunk() => match chunk {
+                    Ok(Some(bytes)) => {
+                        let room = limit.saturating_sub(buf.len());
+                        buf.extend_from_slice(&bytes[..bytes.len().min(room)]);
+                        if buf.len() >= limit {
+                            return;
+                        }
+                    }
+                    _ => return,
+                },
+            }
+        }
+    };
+    let _ = tokio::time::timeout(deadline, read).await;
+    buf
+}
+
 /// Bounded body read: stops when `limit` is crossed instead of
 /// buffering an unbounded body first, so a malicious service
 /// cannot OOM the app. Cancellation stays active while reading.
@@ -222,6 +262,20 @@ impl OpenAiImageClient {
     /// (nothing reached the service); statuses never retry and
     /// never echo a body. Cancellation is honoured before, during
     /// and between attempts.
+    /// Values that must never reach the log: the configured key.
+    fn secret_values(&self) -> Vec<&str> {
+        self.api_key.as_deref().into_iter().collect()
+    }
+
+    /// A reply excerpt for the log, with the configured key masked
+    /// by value *before* it is cut short (so a cut can never leave
+    /// a recognisable piece of it behind) and then scrubbed.
+    fn log_excerpt(&self, bytes: &[u8]) -> String {
+        let text = String::from_utf8_lossy(bytes);
+        let masked = crate::diag::scrub(&text, &self.secret_values());
+        crate::diag::body_excerpt(masked.as_bytes())
+    }
+
     pub async fn generate_image_bytes(
         &self,
         prompt: &str,
@@ -294,7 +348,13 @@ impl OpenAiImageClient {
                              when ready."
                             .to_string());
                     }
-                    crate::diag::log("picture", &format!("image request failed to send: {error}"));
+                    crate::diag::log(
+                        "picture",
+                        &crate::diag::scrub(
+                            &format!("image request failed to send: {error}"),
+                            &self.secret_values(),
+                        ),
+                    );
                     return Err(net::plain_transport_error(&error));
                 }
             };
@@ -303,10 +363,14 @@ impl OpenAiImageClient {
                 // The chat gets the plain sentence; the local log
                 // gets the service's own words so the cause can be
                 // found (bounded, redacted, never the address).
-                let detail = read_limited_body(response, 16 * 1024, cancelled)
-                    .await
-                    .map(|bytes| crate::diag::body_excerpt(&bytes))
-                    .unwrap_or_else(|_| "(reply unreadable)".to_string());
+                let prefix = read_error_prefix(
+                    response,
+                    DIAGNOSTIC_PREFIX_BYTES,
+                    DIAGNOSTIC_READ_TIMEOUT,
+                    cancelled,
+                )
+                .await;
+                let detail = self.log_excerpt(&prefix);
                 crate::diag::log(
                     "picture",
                     &format!(
@@ -332,7 +396,7 @@ impl OpenAiImageClient {
                         "picture",
                         &format!(
                             "image service reply was not JSON: {}",
-                            crate::diag::body_excerpt(&body_bytes)
+                            self.log_excerpt(&body_bytes)
                         ),
                     );
                     return Err(READ_ERROR.to_string());
@@ -347,7 +411,7 @@ impl OpenAiImageClient {
                     "picture",
                     &format!(
                         "image service reply had no picture in `data`: {}",
-                        crate::diag::body_excerpt(&body_bytes)
+                        self.log_excerpt(&body_bytes)
                     ),
                 );
                 return Err(READ_ERROR.to_string());
@@ -427,6 +491,67 @@ mod tests {
             idle_timeout: Duration::from_millis(250),
             max_connect_retries: 2,
         }
+    }
+
+    /// A service that sends error headers, the start of a body far
+    /// larger than the diagnostic limit, then stalls.
+    async fn stalling_error_server(prefix: &'static str) -> String {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut scratch = [0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut scratch).await;
+                let head = "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: 200000\r\n\r\n";
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(prefix.as_bytes()).await;
+                let _ = socket.flush().await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn error_prefix_is_kept_and_a_stalled_body_does_not_hold_the_error() {
+        let url = stalling_error_server("{\"error\":\"model not allowed for images\"").await;
+        let response = reqwest::Client::new().get(&url).send().await.expect("send");
+        let cancelled = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let prefix = read_error_prefix(response, 16, Duration::from_millis(300), &cancelled).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "deadline honoured"
+        );
+        // Oversized declared length: the opening bytes are still kept,
+        // cut at the limit.
+        assert_eq!(prefix, b"{\"error\":\"model ".to_vec());
+
+        let url = stalling_error_server("{\"error\":\"x\"").await;
+        let response = reqwest::Client::new().get(&url).send().await.expect("send");
+        let started = std::time::Instant::now();
+        let prefix =
+            read_error_prefix(response, 1024, Duration::from_millis(300), &cancelled).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "stall cut short"
+        );
+        assert_eq!(prefix, b"{\"error\":\"x\"".to_vec());
+    }
+
+    #[test]
+    fn log_excerpt_masks_the_configured_key_by_value() {
+        let client = OpenAiImageClient::new(
+            "http://127.0.0.1:9/v1",
+            Some("lowercaseplainkeyvalue1".to_string()),
+            None,
+        );
+        let excerpt = client.log_excerpt(br#"{"error":"bad key lowercaseplainkeyvalue1"}"#);
+        assert!(!excerpt.contains("lowercaseplainkeyvalue1"), "{excerpt}");
+        assert!(excerpt.contains("bad key"), "{excerpt}");
     }
 
     #[tokio::test]

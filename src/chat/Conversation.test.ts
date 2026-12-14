@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isNearBottom, THINKING_LABELS } from "./Conversation";
+import { followScrollTarget, isNearBottom, THINKING_LABELS } from "./Conversation";
 
 describe("transcript auto-scroll", () => {
   it("follows new content only while the reader is at the latest message", () => {
@@ -21,5 +21,25 @@ describe("thinking indicator", () => {
       expect(label.trim()).toBe(label);
       expect(label.length).toBeGreaterThan(0);
     }
+  });
+});
+
+describe("follow target with a pinned brief", () => {
+  it("is the bottom without a brief or when the brief fits", () => {
+    expect(followScrollTarget(3000, 600, null)).toBe(2400);
+    // Reply ends at 2900; a short brief below fits: bottom.
+    expect(followScrollTarget(3000, 600, 2900)).toBe(2400);
+  });
+
+  it("keeps the reply in view when the brief is taller than the window", () => {
+    // Reply ends at 1500, then a 1500px brief: scrolling to the
+    // bottom (2400) would hide the reply entirely.
+    const target = followScrollTarget(3000, 600, 1500);
+    expect(target).toBeLessThan(1500);
+    expect(target + 600).toBeGreaterThan(1500);
+  });
+
+  it("never goes below zero", () => {
+    expect(followScrollTarget(300, 600, 100)).toBe(0);
   });
 });

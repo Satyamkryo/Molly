@@ -2181,12 +2181,15 @@ async fn comment_on_image(
     let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
     let service = image_service_for(&profile, key)?;
     let sink = delivery_sink(app);
+    let stage = "Creating revised reference picture";
+    // Persisted first, then announced: see `begin_image_revision`.
+    let card = state.core.begin_image_revision(&card, stage)?;
     state.core.deliver_event(
         DeliveryEvent::for_card(
             &workspace_id,
             &card.id,
             DeliveryKind::CardStarted {
-                stage: "Creating revised reference picture".to_string(),
+                stage: stage.to_string(),
                 percent: None,
             },
         ),

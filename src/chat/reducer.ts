@@ -96,6 +96,13 @@ export interface ChatState {
    * tokens always land there until `reply_ended`, even when other
    * items (cards, notices) were inserted after it meanwhile. */
   activeReplyId: string | null;
+  /** Counts live picture-card events. A store re-read notes this
+   * number when it starts, so a snapshot read before a newer live
+   * event (a revision starting, a new version arriving) is
+   * recognised as older and never replaces that newer state. */
+  eventSeq: number;
+  /** Per card: `eventSeq` at its latest live event. */
+  cardEventSeq: Record<string, number>;
 }
 
 export const initialChatState: ChatState = {
@@ -107,6 +114,8 @@ export const initialChatState: ChatState = {
   finishedJobIds: [],
   approvedImageVersionId: null,
   activeReplyId: null,
+  eventSeq: 0,
+  cardEventSeq: {},
 };
 
 export type ChatAction =
@@ -135,6 +144,9 @@ export type ChatAction =
        * place: state, stage, versions and errors update; pixels are
        * kept when the version is unchanged; unseen cards are added. */
       type: "cards_synced";
+      /** `eventSeq` when the store read began; cards with a live
+       *  event after that keep their newer state. */
+      readSeq?: number;
       cards: {
         cardId: string;
         versionId: string | null;
@@ -563,6 +575,14 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       let items = state.items;
       for (const c of action.cards) {
         const current = existingCard(items, c.cardId);
+        // A live event for this card arrived after the read began:
+        // the snapshot is older than what is shown, so skip it.
+        if (
+          action.readSeq !== undefined &&
+          (state.cardEventSeq[c.cardId] ?? 0) > action.readSeq
+        ) {
+          continue;
+        }
         // A card still creating here may have been started by an
         // event the store has not caught up with yet: keep it.
         if (current && current.state === "creating" && c.state === "creating") continue;
@@ -587,8 +607,13 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       }
       return { ...state, items };
     }
-    case "delivery":
-      return applyDelivery(state, action.event, action.imageDataUrl);
+    case "delivery": {
+      const next = applyDelivery(state, action.event, action.imageDataUrl);
+      const cardId = action.event.cardId;
+      if (!cardId) return next;
+      const eventSeq = state.eventSeq + 1;
+      return { ...next, eventSeq, cardEventSeq: { ...next.cardEventSeq, [cardId]: eventSeq } };
+    }
     case "image_data_loaded": {
       const index = state.items.findIndex(
         (item) => item.type === "imageCard" && item.card.cardId === action.cardId,
