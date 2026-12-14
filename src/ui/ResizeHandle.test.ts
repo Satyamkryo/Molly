@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   clampPanelWidth,
+  limitToChatRoom,
+  CHAT_PANEL_MIN,
   parsePanelWidths,
   DEFAULT_PANEL_WIDTHS,
   PODIUM_WIDTH_MAX,
@@ -42,5 +44,26 @@ describe("panel widths", () => {
       sidebar: SIDEBAR_WIDTH_MIN,
       podium: PODIUM_WIDTH_MAX,
     });
+  });
+});
+
+describe("chat room limit", () => {
+  it("lets a panel grow only into the chat's spare room", () => {
+    // Chat is 600 wide: 180 to spare above the minimum.
+    expect(limitToChatRoom(900, 500, CHAT_PANEL_MIN + 180, 320)).toBe(680);
+    expect(limitToChatRoom(600, 500, CHAT_PANEL_MIN + 180, 320)).toBe(600);
+  });
+
+  it("stops growth when the chat is already at its minimum", () => {
+    expect(limitToChatRoom(700, 500, CHAT_PANEL_MIN, 320)).toBe(500);
+    expect(limitToChatRoom(700, 500, CHAT_PANEL_MIN - 50, 320)).toBe(500);
+  });
+
+  it("never limits shrinking", () => {
+    expect(limitToChatRoom(340, 500, CHAT_PANEL_MIN - 50, 320)).toBe(340);
+  });
+
+  it("never returns less than the panel minimum", () => {
+    expect(limitToChatRoom(400, 200, CHAT_PANEL_MIN, 320)).toBe(320);
   });
 });

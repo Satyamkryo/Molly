@@ -14,6 +14,7 @@ import Appearance from "./settings/Appearance";
 import Podium from "./podium/Podium";
 import Sidebar, { type SidebarScreen } from "./ui/Sidebar";
 import ResizeHandle, {
+  limitToChatRoom,
   loadPanelWidths,
   savePanelWidths,
   PODIUM_WIDTH_DEFAULT,
@@ -1975,7 +1976,12 @@ export default function App() {
                 max={PODIUM_WIDTH_MAX}
                 defaultWidth={PODIUM_WIDTH_DEFAULT}
                 direction={-1}
-                onChange={(podium) => setPanelWidths((prev) => ({ ...prev, podium }))}
+                onChange={(podium) =>
+                  setPanelWidths((prev) => ({
+                    ...prev,
+                    podium: limitWithinChat(".podium", podium, prev.podium, PODIUM_WIDTH_MIN),
+                  }))
+                }
               />
             ) : null}
           <Podium
@@ -2034,7 +2040,12 @@ export default function App() {
           max={SIDEBAR_WIDTH_MAX}
           defaultWidth={SIDEBAR_WIDTH_DEFAULT}
           direction={1}
-          onChange={(sidebar) => setPanelWidths((prev) => ({ ...prev, sidebar }))}
+          onChange={(sidebar) =>
+            setPanelWidths((prev) => ({
+              ...prev,
+              sidebar: limitWithinChat(".sidebar", sidebar, prev.sidebar, SIDEBAR_WIDTH_MIN),
+            }))
+          }
         />
       ) : null}
       {content}
@@ -2070,6 +2081,24 @@ export default function App() {
       </span>
     </div>
   );
+}
+
+/** Keep a dragged panel from squeezing the chat panel below its
+ *  minimum, measured from the rendered layout. With no chat panel
+ *  on screen (settings, gallery) the request passes through. */
+function limitWithinChat(
+  panelSelector: string,
+  requested: number,
+  stored: number,
+  min: number,
+): number {
+  const chat = document.querySelector<HTMLElement>(".main-panel");
+  const panel = document.querySelector<HTMLElement>(panelSelector);
+  if (!chat || !panel) return requested;
+  // The stored width can be larger than what is shown when the
+  // window is small; growth is measured from the rendered width.
+  const current = Math.min(stored, panel.getBoundingClientRect().width);
+  return limitToChatRoom(requested, current, chat.getBoundingClientRect().width, min);
 }
 
 function convertFileSrcSafe(path: string): string {

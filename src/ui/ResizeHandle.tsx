@@ -18,6 +18,12 @@ export const PODIUM_WIDTH_DEFAULT = 560;
 export const PODIUM_WIDTH_MIN = 320;
 export const PODIUM_WIDTH_MAX = 960;
 
+/** The chat panel between the sidebar and the podium never gets
+ *  narrower than this while a sash is dragged; past it the drag
+ *  stops instead of crushing the conversation. Matches the
+ *  `.main-panel` min-width in styles.css. */
+export const CHAT_PANEL_MIN = 420;
+
 export interface PanelWidths {
   sidebar: number;
   podium: number;
@@ -31,6 +37,23 @@ export const DEFAULT_PANEL_WIDTHS: PanelWidths = {
 export function clampPanelWidth(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
   return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+/**
+ * Limit a requested panel width so the chat panel keeps at least
+ * `CHAT_PANEL_MIN`. `current` is the panel's rendered width and
+ * `chatWidth` the chat panel's rendered width; shrinking is never
+ * limited, growing may use only the chat's spare room.
+ */
+export function limitToChatRoom(
+  requested: number,
+  current: number,
+  chatWidth: number,
+  min: number,
+): number {
+  if (!Number.isFinite(chatWidth) || requested <= current) return requested;
+  const room = Math.max(0, chatWidth - CHAT_PANEL_MIN);
+  return Math.max(min, Math.min(requested, Math.round(current + room)));
 }
 
 function widthOr(value: unknown, fallback: number, min: number, max: number): number {

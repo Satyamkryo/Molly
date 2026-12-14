@@ -149,7 +149,10 @@ button:disabled {
 
 .main-panel {
   flex: 1 1 0;
-  min-width: 0;
+  /* The chat never gets crushed by the podium or the sidebar:
+     they shrink first (see CHAT_PANEL_MIN in ResizeHandle.tsx).
+     Lowered for small windows in the 1024px block. */
+  min-width: 420px;
   min-height: 0;
   /* Same explicit height as the podium card, so the two cards
      always share top and bottom edges at any window size. */
@@ -207,6 +210,11 @@ button:disabled {
 
 .sidebar-collapsed {
   width: 52px;
+}
+/* A wide saved sidebar gives way on mid-size windows, so the chat
+   (420px) and the podium (320px) still fit beside it. */
+.sidebar:not(.sidebar-collapsed) {
+  max-width: max(220px, calc(100vw - 780px));
 }
 
 /* Podium full view: the chat-list panel collapses away too, so
@@ -777,6 +785,9 @@ body.panel-resizing * {
 
 .transcript-column {
   width: min(760px, 100%);
+  /* Cards inside follow the column's own width (not the window),
+     so a narrow chat panel stacks them instead of squeezing. */
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
@@ -1657,6 +1668,21 @@ body.panel-resizing * {
   font-size: 14px;
   line-height: 21px;
   max-width: 420px;
+}
+
+/* Narrow chat column: the picture sits above its text rather than
+   beside it, so the text never wraps one word per line. */
+@container (max-width: 520px) {
+  .reference-card {
+    flex-direction: column;
+  }
+  .reference-thumb {
+    width: 100%;
+    height: 200px;
+  }
+  .brief-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* Podium */
