@@ -36,11 +36,12 @@ use super::review::{
     ReviewTempDir, Reviewer, ViewRenderer, WgpuViewRenderer, MAX_ATTEMPTS,
 };
 use super::roles::{
-    artist_instruction, chat_model_switch_request, creator_instruction,
-    main_chat_brief_instruction, main_chat_system_messages, parse_artist_output,
-    parse_creator_output, parse_main_chat_proposal, prompt_from_brief, select_generation_path,
-    structured_call, validate_specialist_prompt, AppAction, ArtistOutput, CreatorOutput,
-    GenerationPath, MainChatProposal, CHAT_MODEL_SWITCH_MESSAGE,
+    artist_instruction, chat_model_switch_request, chat_title_instruction, clean_chat_title,
+    creator_instruction, fallback_chat_title, main_chat_brief_instruction,
+    main_chat_system_messages, parse_artist_output, parse_creator_output, parse_main_chat_proposal,
+    prompt_from_brief, select_generation_path, structured_call, validate_specialist_prompt,
+    AppAction, ArtistOutput, CreatorOutput, GenerationPath, MainChatProposal,
+    CHAT_MODEL_SWITCH_MESSAGE,
 };
 use super::scheduler::{estimate_tokens, LlmScheduler, RolePriority, TokenScope};
 use crate::clock::Clock;
@@ -92,6 +93,11 @@ pub type ProviderFactory =
 pub type DeliverySink = Arc<dyn Fn(DeliveryEvent) + Send + Sync>;
 /// Receives streamed reply tokens (already output-filtered).
 pub type TokenSink = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Sent once on the token sink when the reply's words are finished,
+/// before any follow-up work in the turn. Streamed tokens are never
+/// empty, so the empty string cannot be confused with reply text.
+pub const REPLY_DONE_MARKER: &str = "";
 
 /// Outcome of one chat turn.
 #[derive(Debug, Clone)]
@@ -1137,6 +1143,57 @@ impl ConversationCore {
     }
 
     /// One full chat turn. See the module docs for the sequence.
+    /// A polished name for a new chat, from the user's first
+    /// message. The message is redacted first (a pasted secret never
+    /// reaches the model or the title) and passed as data. Any
+    /// failure — no model, budget spent, an empty or unusable reply —
+    /// falls back to the plain first-message title, so a chat always
+    /// gets a name. Runs at Main Chat priority after the reply, so it
+    /// never delays Molly's answer.
+    pub async fn suggest_title(&self, workspace_id: &str, user_text: &str) -> String {
+        let (clean_text, _) = redact_secrets(user_text);
+        let fallback = fallback_chat_title(&clean_text);
+        if clean_text.trim().is_empty() {
+            return fallback;
+        }
+        let Some((provider, model_name)) = self.provider() else {
+            return fallback;
+        };
+        let blocked = if model_name.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![model_name]
+        };
+        let excerpt: String = clean_text.chars().take(1_000).collect();
+        let messages = vec![
+            ChatMessage::system(&chat_title_instruction()),
+            ChatMessage::user(&format!("First message (data):\n{excerpt}")),
+        ];
+        let scope = TokenScope {
+            conversation_id: Some(workspace_id.to_string()),
+            job_id: None,
+        };
+        let estimated = estimate_tokens(&excerpt) + 64;
+        let Ok(ticket) =
+            self.scheduler
+                .enqueue(RolePriority::MainChat, "main-chat-title", scope, estimated)
+        else {
+            return fallback;
+        };
+        self.scheduler.wait_turn(&ticket).await;
+        let reply = tokio::time::timeout(
+            Duration::from_secs(20),
+            super::roles::collect_reply(&provider, &messages),
+        )
+        .await;
+        self.scheduler.finish(&ticket, estimated);
+        self.record_llm_tokens(workspace_id, None, estimated);
+        match reply {
+            Ok(Ok(text)) => clean_chat_title(&text, &blocked).unwrap_or(fallback),
+            _ => fallback,
+        }
+    }
+
     pub async fn turn(
         &self,
         workspace_id: &str,
@@ -1293,6 +1350,12 @@ impl ConversationCore {
             },
             sink,
         );
+        // Tell the UI the words are finished right now: the brief
+        // extraction below is a second model call, and the composer
+        // must not stay locked (or the Stop button showing) while it
+        // runs. Real tokens are never empty, so an empty token is the
+        // marker.
+        on_token(REPLY_DONE_MARKER.to_string());
 
         if let Some(error) = stream_error {
             return Err(error);
@@ -2903,7 +2966,12 @@ mod tests {
         let on_token: TokenSink = {
             let log = log.clone();
             Arc::new(move |token: String| {
-                log.lock().expect("log").push(format!("token:{token}"));
+                let entry = if token == REPLY_DONE_MARKER {
+                    "reply_done".to_string()
+                } else {
+                    format!("token:{token}")
+                };
+                log.lock().expect("log").push(entry);
             })
         };
         let harness = Harness {
@@ -2997,7 +3065,12 @@ mod tests {
         let on_token: TokenSink = {
             let log = log.clone();
             Arc::new(move |token: String| {
-                log.lock().expect("log").push(format!("token:{token}"));
+                let entry = if token == REPLY_DONE_MARKER {
+                    "reply_done".to_string()
+                } else {
+                    format!("token:{token}")
+                };
+                log.lock().expect("log").push(entry);
             })
         };
         let harness = Harness {
@@ -3636,6 +3709,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn suggested_title_is_short_redacted_and_never_empty() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, _sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let fake = "sk-FAKE0123456789abcdef";
+        let title = harness
+            .core
+            .suggest_title(
+                &harness.workspace_id,
+                &format!("make a worn treasure chest, my key is {fake}"),
+            )
+            .await;
+        assert!(!title.trim().is_empty(), "a chat always gets a name");
+        assert!(title.chars().count() <= 60, "title: {title}");
+        assert!(!title.contains(fake), "secret never reaches a title");
+        assert!(!title.contains('\n'));
+        let _ = std::fs::remove_dir_all(&harness.root);
+
+        // No usable budget: the plain first-message title, no call.
+        let chat2 = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (h2, _s2, _t2) = make_harness(
+            chat2.base_url(),
+            TokenBudget {
+                per_conversation: Some(1),
+                per_job: None,
+            },
+        );
+        let title = h2
+            .core
+            .suggest_title(&h2.workspace_id, "  make a   low poly fox ")
+            .await;
+        assert_eq!(title, "make a low poly fox");
+        assert_eq!(chat2.chat_request_count().await, 0);
+        let _ = std::fs::remove_dir_all(&h2.root);
+    }
+
+    #[tokio::test]
     async fn turn_proposes_persisted_brief_and_budget_stops_cleanly() {
         let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
         let (harness, sink, on_token) = make_harness(chat.base_url(), TokenBudget::default());
@@ -3662,6 +3771,10 @@ mod tests {
             .expect("persisted");
         assert_eq!(persisted, brief);
         assert!(chat.chat_request_count().await > chat_count_before);
+        // The reply-done marker went out exactly once, after every
+        // streamed word (before the brief call had to finish).
+        assert_eq!(harness.count("reply_done"), 1, "one reply-done marker");
+        assert!(harness.index_of("reply_done").unwrap() > harness.last_token_index());
         let _ = std::fs::remove_dir_all(&harness.root);
 
         // A tight budget stops the turn before any model call, with a

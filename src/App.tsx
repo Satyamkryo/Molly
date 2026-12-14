@@ -60,6 +60,7 @@ import {
   listJobs,
   listMessages,
   sendMessage,
+  suggestChatTitle,
   startReferenceImage,
   stopReply as stopReplyCmd,
   updateBrief,
@@ -216,6 +217,10 @@ export default function App() {
   const draftsRef = useRef<DraftCache>(drafts);
   draftsRef.current = drafts;
   const homeSendInFlightRef = useRef(false);
+  // Identifies the newest turn: the composer unlocks as soon as a
+  // reply's words finish, so an older turn still finishing its brief
+  // update must never end a newer turn's streaming state.
+  const turnSeqRef = useRef(0);
   // Synchronous selection: async continuations capture the workspace
   // they belong to and compare against this ref before updating
   // the visible transcript/viewer (see applyDelivery/sendText).
@@ -994,8 +999,6 @@ export default function App() {
 
   const sendText = useCallback(
     async (wsId: string, text: string) => {
-      // The first exchange names the chat: the brief title Molly
-      // proposes from it, or a dedicated title suggestion call.
       const isFirstTurn = !chatStateRef.current.items.some(
         (item) => item.type === "user",
       );
@@ -1006,11 +1009,57 @@ export default function App() {
         text,
       });
       const stillSelected = () => workspaceIdRef.current === wsId;
+      const turnId = ++turnSeqRef.current;
+      let replyClosed = false;
+      const endReply = () => {
+        if (replyClosed) return;
+        replyClosed = true;
+        if (stillSelected() && turnSeqRef.current === turnId) {
+          dispatch({ type: "reply_ended" });
+        }
+      };
+      // The first exchange names the chat: a polished title from the
+      // user's first message, asked for once the reply's words are
+      // out so it never delays Molly's answer. The core redacts the
+      // message first and falls back to the plain first-message
+      // title, so a pasted secret can never become a chat name.
+      let titleStarted = false;
+      const nameChat = () => {
+        if (!isFirstTurn || titleStarted) return;
+        titleStarted = true;
+        void (async () => {
+          let title = "";
+          try {
+            title = (await suggestChatTitle(wsId, text)).trim();
+          } catch {
+            try {
+              const messages = await listMessages(wsId);
+              const firstUser = messages.find((m) => m.role === "user");
+              if (firstUser) title = chatTitleFromUserText(firstUser.content);
+            } catch {
+              title = "";
+            }
+          }
+          try {
+            if (title) await renameWorkspace(wsId, title);
+          } finally {
+            await refreshWorkspaces();
+          }
+        })();
+      };
       try {
-        const dto = await sendMessage(wsId, text, (token) => {
-          if (!stillSelected()) return;
-          dispatch({ type: "token", text: token });
-        });
+        const dto = await sendMessage(
+          wsId,
+          text,
+          (token) => {
+            if (!stillSelected()) return;
+            dispatch({ type: "token", text: token });
+          },
+          () => {
+            endReply();
+            nameChat();
+          },
+        );
         if (!stillSelected()) return;
         if (dto.brief) {
           dispatch({ type: "brief_proposed", brief: dto.brief });
@@ -1043,26 +1092,6 @@ export default function App() {
         if (dto.appAction) {
           void applyAppAction(dto.appAction);
         }
-        if (isFirstTurn) {
-          // The chat is named from the user's own first message —
-          // never from a brief title or an LLM-suggested title, and
-          // never from the raw typed text: the title derives from
-          // the redacted text the backend saved in the transcript
-          // (the `text` here is pre-redaction and could carry a
-          // pasted secret into the persisted workspace title).
-          void (async () => {
-            let title = "";
-            try {
-              const messages = await listMessages(wsId);
-              const firstUser = messages.find((m) => m.role === "user");
-              if (firstUser) title = chatTitleFromUserText(firstUser.content);
-            } catch {
-              title = "";
-            }
-            if (title) await renameWorkspace(wsId, title);
-            await refreshWorkspaces();
-          })();
-        }
       } catch (error) {
         if (!stillSelected()) return;
         const message = String(error);
@@ -1073,7 +1102,8 @@ export default function App() {
           settingsAction: message.includes("Connect a model"),
         });
       } finally {
-        if (stillSelected()) dispatch({ type: "reply_ended" });
+        endReply();
+        nameChat();
         // First send makes the chat listable; refresh counts even
         // if the user already switched away mid-turn.
         if (isFirstTurn) void refreshWorkspaces();
@@ -1825,6 +1855,7 @@ export default function App() {
                   onExportVersion={(versionId) => void exportFromChat(versionId)}
                   exportPending={busy}
                   onOpenSettings={goSettings}
+                  thinking={chatState.replyStreaming && chatState.activeReplyId === null}
                 />
                 <div className="conversation-composer">{chatComposer}</div>
               </>

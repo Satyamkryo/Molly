@@ -45,10 +45,12 @@ export function selectChatProfile<T extends ChatProfileLike>(
 }
 
 /**
- * A chat's name comes from the user's own first message — never
- * from an LLM-suggested title: trimmed, whitespace collapsed to
- * single spaces, capped at 60 characters. Empty when the message
- * was blank.
+ * The plain fallback name for a chat, from the user's own first
+ * message (the redacted text the core saved): trimmed, whitespace
+ * collapsed to single spaces, capped at 60 characters. Empty when
+ * the message was blank. Normally the core's polished title
+ * (`suggestChatTitle`) is used; this is the fallback when that call
+ * cannot be made.
  */
 export function chatTitleFromUserText(text: string): string {
   return text.trim().replace(/\s+/g, " ").slice(0, 60);

@@ -1,6 +1,5 @@
 import { Component, useState, type ReactNode } from "react";
-import Viewer, { type ViewRequest } from "../viewer/Viewer";
-import type { PresetView } from "./camera";
+import Viewer from "../viewer/Viewer";
 import {
   traitSummary,
   type AssetBundleView,
@@ -64,13 +63,6 @@ class ViewerBoundary extends Component<
   }
 }
 
-const VIEW_BUTTONS: { view: PresetView; label: string }[] = [
-  { view: "iso", label: "Iso" },
-  { view: "front", label: "Front" },
-  { view: "right", label: "Right" },
-  { view: "top", label: "Top" },
-];
-
 /**
  * The podium (design Podium screen): the viewport fills the panel,
  * the asset name floats top-left, the version selector and full-view
@@ -104,7 +96,6 @@ export default function Podium(props: PodiumProps) {
   } = props;
 
   const [menuOpen, setMenuOpen] = useState(false);
-  const [viewRequest, setViewRequest] = useState<ViewRequest | null>(null);
   const [fitNonce, setFitNonce] = useState(0);
 
   const selectedBundle =
@@ -118,9 +109,6 @@ export default function Podium(props: PodiumProps) {
     versions.length > 0 &&
     selectedVersion.id === versions[0].id;
 
-  const snapTo = (view: PresetView) =>
-    setViewRequest((prev) => ({ view, nonce: (prev?.nonce ?? 0) + 1 }));
-
   return (
     <aside className={full ? "podium podium-full" : "podium"} aria-label="Podium">
       <div className="podium-stage">
@@ -130,7 +118,7 @@ export default function Podium(props: PodiumProps) {
               url={viewerUrl}
               active
               fpsCap={fpsCap}
-              viewRequest={viewRequest}
+              viewRequest={null}
               fitNonce={fitNonce}
               onTriangles={onTriangles}
               onFps={onFps}
@@ -237,14 +225,16 @@ export default function Podium(props: PodiumProps) {
             </div>
           ) : null}
           {viewerUrl ? (
-            <div className="podium-row podium-views" aria-label="Preset views">
-              {VIEW_BUTTONS.map(({ view, label }) => (
-                <button key={view} type="button" className="btn" onClick={() => snapTo(view)}>
-                  {label}
-                </button>
-              ))}
+            <div className="podium-row podium-views">
+              {/* No preset-view buttons: drag orbits all the way round,
+                  Ctrl+drag (or right-drag) moves the view, and the
+                  wheel zooms towards the pointer. One button brings
+                  the whole model back into frame after moving away. */}
+              <span className="podium-hint">
+                Drag to turn · Ctrl+drag to move · Scroll to zoom
+              </span>
               <button type="button" className="btn" onClick={() => setFitNonce((n) => n + 1)}>
-                Fit to model
+                Reset view
               </button>
             </div>
           ) : null}

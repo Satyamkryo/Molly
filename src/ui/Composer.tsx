@@ -129,9 +129,9 @@ export default function Composer(props: Props) {
               className="icon-btn composer-stop"
               onClick={onStop}
               aria-label="Stop reply"
+              title="Stop reply"
             >
               <StopIcon size={16} />
-              <span className="composer-stop-label">Stop reply</span>
             </button>
           ) : (
             <button

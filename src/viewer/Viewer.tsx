@@ -179,6 +179,20 @@ function Controls() {
       makeDefault
       enableDamping
       dampingFactor={0.12}
+      // Left drag orbits all the way round. Ctrl (or Shift) + left
+      // drag, and right drag, move the view across the model in
+      // screen space, so a zoomed-in view can travel to another
+      // part instead of staying pinned on the centre.
+      enablePan
+      screenSpacePanning
+      mouseButtons={{
+        LEFT: THREE.MOUSE.ROTATE,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.PAN,
+      }}
+      // The wheel zooms towards the pointer, so the part under the
+      // cursor stays under it while zooming in.
+      zoomToCursor
       onChange={() => invalidate()}
     />
   );

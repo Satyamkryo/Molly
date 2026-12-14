@@ -1,3 +1,4 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { orderForDisplay, type Brief, type ChatItem } from "./reducer";
 import BriefCard from "./BriefCard";
 import ImageCard from "./ImageCard";
@@ -18,6 +19,48 @@ interface Props {
   onExportVersion?: (versionId: string) => void;
   exportPending?: boolean;
   onOpenSettings: () => void;
+  /** True while Molly is preparing a reply and no words have arrived yet. */
+  thinking?: boolean;
+}
+
+/** Labels the thinking indicator cycles through while Molly prepares a reply. */
+export const THINKING_LABELS = ["Thinking", "Curating", "Shaping a reply"] as const;
+
+/** Distance from the bottom, in pixels, that still counts as "at the latest message". */
+const STICK_THRESHOLD = 96;
+
+/** Whether a scroll box is close enough to its end to keep following new content. */
+export function isNearBottom(
+  scrollHeight: number,
+  scrollTop: number,
+  clientHeight: number,
+  threshold = STICK_THRESHOLD,
+): boolean {
+  return scrollHeight - scrollTop - clientHeight <= threshold;
+}
+
+/** Molly's "thinking" row: a breathing mark and a softly cycling label. */
+function ThinkingIndicator() {
+  const [index, setIndex] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(
+      () => setIndex((i) => (i + 1) % THINKING_LABELS.length),
+      2200,
+    );
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <div className="thinking-row" role="status" aria-live="polite" aria-label="Molly is thinking">
+      <span className="thinking-mark" aria-hidden="true">
+        <span className="thinking-dot" />
+        <span className="thinking-dot" />
+        <span className="thinking-dot" />
+      </span>
+      <span key={index} className="thinking-label" aria-hidden="true">
+        {THINKING_LABELS[index]}…
+      </span>
+    </div>
+  );
 }
 
 function needsSettings(text: string): boolean {
@@ -43,7 +86,36 @@ export default function Conversation(props: Props) {
     onExportVersion,
     exportPending = false,
     onOpenSettings,
+    thinking = false,
   } = props;
+
+  // Follow the conversation: a new message from the user always
+  // brings the latest into view; Molly's streamed words and new cards
+  // keep it there unless the user has scrolled up to read earlier
+  // messages, in which case their place is left alone.
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
+  const userCountRef = useRef(0);
+  const firstIdRef = useRef<string | null>(null);
+  const userCount = items.reduce((n, item) => (item.type === "user" ? n + 1 : n), 0);
+  const firstId = items.length > 0 ? itemKey(items[0]) : null;
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (userCount > userCountRef.current || firstId !== firstIdRef.current) {
+      stickRef.current = true;
+    }
+    userCountRef.current = userCount;
+    firstIdRef.current = firstId;
+    if (stickRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [items, thinking, userCount, firstId]);
+  const onScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    stickRef.current = isNearBottom(el.scrollHeight, el.scrollTop, el.clientHeight);
+  };
 
   const renderItem = (item: ChatItem) => {
     switch (item.type) {
@@ -183,8 +255,23 @@ export default function Conversation(props: Props) {
   };
 
   return (
-    <div className="transcript" aria-label="Conversation">
-      <div className="transcript-column">{orderForDisplay(items).map(renderItem)}</div>
+    <div className="transcript" aria-label="Conversation" ref={scrollRef} onScroll={onScroll}>
+      <div className="transcript-column">
+        {orderForDisplay(items).map(renderItem)}
+        {thinking ? <ThinkingIndicator /> : null}
+      </div>
     </div>
   );
+}
+
+/** A stable identity for an item, used to notice a switch to another chat. */
+function itemKey(item: ChatItem): string {
+  switch (item.type) {
+    case "brief":
+      return "brief";
+    case "imageCard":
+      return `card-${item.card.cardId}`;
+    default:
+      return `${item.type}-${item.id}`;
+  }
 }
