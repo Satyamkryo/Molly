@@ -14,7 +14,7 @@ interface Props {
 /**
  * Reference picture, enlarged (design ImageModal): the picture on
  * the left over the dark stage, the comment panel on the right.
- * Drag on the picture to mark the area; "Send to Molly" hands the
+ * Drag on the picture to mark the area; "Make a new version" hands the
  * exact version, region and comment on without approving the
  * result. Esc closes. Earlier versions stay reachable at the top.
  */
@@ -312,7 +312,7 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
             </span>
           </div>
           <label className="modal-field" htmlFor="image-comment">
-            What should change?
+            What should change in this picture?
           </label>
           <textarea
             id="image-comment"
@@ -320,14 +320,16 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
             value={comment}
             disabled={!pixelsLoaded}
             onChange={(e) => setComment(e.target.value)}
-            placeholder="Say what should change."
+            placeholder="Say what should change in this picture."
             rows={4}
-            aria-label="What should change?"
+            aria-label="What should change in this picture?"
           />
           <p className="modal-info">
-            If the image model can edit just this area, only that part changes. If it cannot,
-            other details may change too, and I will make a new version. This version stays
-            available either way.
+            This asks for a new version based on your note. Some picture services edit this
+            picture itself (with a marked area, only that part changes); others draw a fresh
+            picture from its description and your note, so other details may change. This
+            version stays available either way. For a different picture, close this and use
+            "Create a reference picture first" on the brief instead.
           </p>
           <div className="modal-spacer" />
           <button
@@ -336,7 +338,7 @@ export default function ImageModal({ card, onClose, onComment, onApprove, onFetc
             onClick={send}
             disabled={!comment.trim() || !viewingId || !pixelsLoaded}
           >
-            Send to Molly
+            Make a new version
           </button>
           <button
             type="button"

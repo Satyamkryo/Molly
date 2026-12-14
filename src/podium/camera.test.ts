@@ -7,6 +7,7 @@ import {
   cameraPositionForView,
   dot,
   fitDistance,
+  keyboardViewCommand,
   length,
   normalize,
   viewDirection,
@@ -115,5 +116,29 @@ describe("bounds and normalize", () => {
   it("normalize handles the zero vector", () => {
     expectVecClose(normalize([0, 0, 0]), [0, 0, 1]);
     expectVecClose(normalize([3, 0, 4]), [0.6, 0, 0.8]);
+  });
+});
+
+describe("keyboard view commands", () => {
+  it("arrows turn, Shift+arrows move, +/- zoom", () => {
+    expect(keyboardViewCommand("ArrowLeft", false)?.kind).toBe("orbit");
+    expect(keyboardViewCommand("ArrowUp", true)?.kind).toBe("pan");
+    const zoomIn = keyboardViewCommand("+", false);
+    const zoomOut = keyboardViewCommand("-", false);
+    expect(zoomIn?.kind === "zoom" && zoomIn.factor < 1).toBe(true);
+    expect(zoomOut?.kind === "zoom" && zoomOut.factor > 1).toBe(true);
+  });
+
+  it("letters show named views and Home resets", () => {
+    expect(keyboardViewCommand("f", false)).toEqual({ kind: "view", view: "front" });
+    expect(keyboardViewCommand("R", true)).toEqual({ kind: "view", view: "right" });
+    expect(keyboardViewCommand("t", false)).toEqual({ kind: "view", view: "top" });
+    expect(keyboardViewCommand("Home", false)).toEqual({ kind: "reset" });
+  });
+
+  it("leaves other keys to the page", () => {
+    expect(keyboardViewCommand("Tab", false)).toBeNull();
+    expect(keyboardViewCommand("Enter", false)).toBeNull();
+    expect(keyboardViewCommand("x", false)).toBeNull();
   });
 });

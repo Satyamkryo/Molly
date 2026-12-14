@@ -386,9 +386,13 @@ enum Request {
         message: Message,
         reply: SyncSender<Result<()>>,
     },
+    /// With `unless_newer`, the update is skipped (in the same
+    /// statement) when the stored card was written later than `card`;
+    /// the reply says whether the row was written.
     UpsertImageCard {
         card: ImageCard,
-        reply: SyncSender<Result<()>>,
+        unless_newer: bool,
+        reply: SyncSender<Result<bool>>,
     },
     /// Atomically persists one image version and its card update in
     /// a single writer transaction: the version row and the card row
@@ -434,6 +438,11 @@ pub struct NewVersion {
     pub byte_len: i64,
     pub created_at_ms: i64,
 }
+
+/// The note on a picture card that was still being made when the
+/// app closed.
+pub const INTERRUPTED_PICTURE: &str =
+    "This picture was interrupted when the app closed. Ask again, or make a new version.";
 
 /// Handle to the store. Cloning is cheap; all clones talk to the same
 /// single writer thread.
@@ -1137,7 +1146,25 @@ impl Store {
     /// card's whole life).
     pub fn upsert_image_card(&self, card: &ImageCard) -> Result<()> {
         let card = card.clone();
-        self.send(move |reply| Request::UpsertImageCard { card, reply })
+        self.send(move |reply| Request::UpsertImageCard {
+            card,
+            unless_newer: false,
+            reply,
+        })
+        .map(|_| ())
+    }
+
+    /// Writes `card` only if the stored card was not written after it
+    /// (`updated_at` compared inside the same writer statement, so a
+    /// newer write landing in between can never be overwritten).
+    /// Returns whether the card was written.
+    pub fn upsert_image_card_unless_newer(&self, card: &ImageCard) -> Result<bool> {
+        let card = card.clone();
+        self.send(move |reply| Request::UpsertImageCard {
+            card,
+            unless_newer: true,
+            reply,
+        })
     }
 
     /// Atomically inserts one image version and updates its card in
@@ -1210,6 +1237,56 @@ impl Store {
             out.extend(self.list_image_cards(&workspace.id)?);
         }
         Ok(out)
+    }
+
+    /// Claims this data folder for the running app: an exclusive
+    /// lock on `<root>/molly.lock`, held until the returned file is
+    /// dropped (the app keeps it for its whole run). `None` means
+    /// another running copy of Molly already holds it, so its work
+    /// is live and startup recovery must leave it alone. An error
+    /// means the lock file itself could not be opened or locked (for
+    /// example it is read-only), which is not the same as another
+    /// copy running and is reported as such.
+    pub fn claim_instance_lock(&self) -> std::result::Result<Option<std::fs::File>, String> {
+        let path = self.root().join("molly.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => {
+                Err(format!("could not lock {}: {e}", path.display()))
+            }
+        }
+    }
+
+    /// Startup recovery for picture cards: nothing is working on a
+    /// card at launch, so one still marked `"creating"` was cut off
+    /// when the app closed. It is marked failed with a plain note
+    /// (an earlier picture, if any, stays), instead of showing a
+    /// placeholder that never finishes. Returns how many changed.
+    ///
+    /// Only cards last written before `before_ms` are touched: work
+    /// this process started (or any card written after that moment)
+    /// is never marked interrupted.
+    pub fn fail_interrupted_image_cards(&self, before_ms: i64, now_ms: i64) -> Result<usize> {
+        let mut changed = 0;
+        for mut card in self.list_all_image_cards()? {
+            if card.state != "creating" || card.updated_at_ms >= before_ms {
+                continue;
+            }
+            card.state = "failed".to_string();
+            card.progress_percent = None;
+            card.error = Some(INTERRUPTED_PICTURE.to_string());
+            card.updated_at_ms = now_ms;
+            self.upsert_image_card(&card)?;
+            changed += 1;
+        }
+        Ok(changed)
     }
 
     /// Records that the user approved this exact image version.
@@ -1939,17 +2016,33 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                     .map_err(StoreError::from);
                 let _ = reply.send(result);
             }
-            Request::UpsertImageCard { card, reply } => {
-                let result = conn
-                    .execute(
-                        "INSERT INTO image_cards (id, workspace_id, asset_id, version_id, state, \
-                         stage, progress_percent, prompt, error, created_at, updated_at) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
-                         ON CONFLICT(id) DO UPDATE SET asset_id = excluded.asset_id, \
-                         version_id = excluded.version_id, state = excluded.state, \
-                         stage = excluded.stage, progress_percent = excluded.progress_percent, \
-                         prompt = excluded.prompt, error = excluded.error, \
-                         updated_at = excluded.updated_at",
+            Request::UpsertImageCard {
+                card,
+                unless_newer,
+                reply,
+            } => {
+                // Card row and change-log entry commit together: a
+                // failed log write leaves the previous card in place.
+                let result = (|| -> rusqlite::Result<bool> {
+                    let tx = conn.transaction()?;
+                    let guard = if unless_newer {
+                        " WHERE image_cards.updated_at <= excluded.updated_at"
+                    } else {
+                        ""
+                    };
+                    let written = tx.execute(
+                        &format!(
+                            "INSERT INTO image_cards (id, workspace_id, asset_id, version_id, \
+                             state, stage, progress_percent, prompt, error, created_at, \
+                             updated_at) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                             ON CONFLICT(id) DO UPDATE SET asset_id = excluded.asset_id, \
+                             version_id = excluded.version_id, state = excluded.state, \
+                             stage = excluded.stage, \
+                             progress_percent = excluded.progress_percent, \
+                             prompt = excluded.prompt, error = excluded.error, \
+                             updated_at = excluded.updated_at{guard}"
+                        ),
                         params![
                             card.id,
                             card.workspace_id,
@@ -1963,12 +2056,15 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                             card.created_at_ms,
                             card.updated_at_ms,
                         ],
-                    )
-                    .and_then(|_| {
-                        log_change(&conn, "image_card", &card.id, "upsert", card.updated_at_ms)
-                    })
-                    .map(|_| ())
-                    .map_err(StoreError::from);
+                    )?;
+                    if written == 0 {
+                        return Ok(false);
+                    }
+                    log_change(&tx, "image_card", &card.id, "upsert", card.updated_at_ms)?;
+                    tx.commit()?;
+                    Ok(true)
+                })()
+                .map_err(StoreError::from);
                 let _ = reply.send(result);
             }
             Request::PersistImageVersion {
@@ -2615,6 +2711,153 @@ mod tests {
         let expected: Vec<String> = (0..24).map(|i| format!("message-{i}")).collect();
         let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
         assert_eq!(contents, expected_refs);
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_conditional_card_write_never_overwrites_a_newer_one() {
+        let root = temp_root("card-unless-newer");
+        let store = Store::open(root.clone()).expect("open store");
+        let workspace = store.create_workspace("Chat").expect("workspace");
+        let mut card = ImageCard {
+            id: "card-1".to_string(),
+            workspace_id: workspace.id.clone(),
+            asset_id: None,
+            version_id: None,
+            state: "creating".to_string(),
+            stage: "Creating reference image".to_string(),
+            progress_percent: None,
+            prompt: "a chest".to_string(),
+            error: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 3_000,
+        };
+        store.upsert_image_card(&card).expect("newer creating");
+        let mut stale = card.clone();
+        stale.state = "failed".to_string();
+        stale.updated_at_ms = 2_000;
+        assert!(!store.upsert_image_card_unless_newer(&stale).expect("skip"));
+        let stored = store.get_image_card("card-1").expect("read").expect("card");
+        assert_eq!(stored.state, "creating");
+        card.state = "failed".to_string();
+        card.updated_at_ms = 4_000;
+        assert!(store.upsert_image_card_unless_newer(&card).expect("write"));
+        let stored = store.get_image_card("card-1").expect("read").expect("card");
+        assert_eq!(stored.state, "failed");
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_one_copy_holds_the_instance_lock() {
+        let root = temp_root("instance-lock");
+        let store = Store::open(root.clone()).expect("open store");
+        let first = store
+            .claim_instance_lock()
+            .expect("lock")
+            .expect("first claim");
+        assert!(
+            store.claim_instance_lock().expect("lock").is_none(),
+            "second copy refused"
+        );
+        drop(first);
+        assert!(
+            store.claim_instance_lock().expect("lock").is_some(),
+            "free again once released"
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cards_left_creating_at_startup_are_marked_interrupted() {
+        let root = temp_root("card-interrupted");
+        let store = Store::open(root.clone()).expect("open store");
+        let workspace = store.create_workspace("Chat").expect("workspace");
+        let card = |id: &str, state: &str| ImageCard {
+            id: id.to_string(),
+            workspace_id: workspace.id.clone(),
+            asset_id: Some("asset-1".to_string()),
+            version_id: Some("version-1".to_string()),
+            state: state.to_string(),
+            stage: "Creating reference image".to_string(),
+            progress_percent: Some(40),
+            prompt: "a chest".to_string(),
+            error: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        store.upsert_image_card(&card("a", "creating")).expect("a");
+        store.upsert_image_card(&card("b", "ready")).expect("b");
+        // A card written after the cut-off (this run's own work) stays.
+        let late = ImageCard {
+            updated_at_ms: 9_000,
+            ..card("c", "creating")
+        };
+        store.upsert_image_card(&late).expect("c");
+        assert_eq!(
+            store
+                .fail_interrupted_image_cards(5_000, 5_000)
+                .expect("recover"),
+            1
+        );
+        let c = store.get_image_card("c").expect("read").expect("c");
+        assert_eq!(c.state, "creating");
+        let cards = store.list_image_cards(&workspace.id).expect("cards");
+        let a = cards.iter().find(|c| c.id == "a").expect("a");
+        assert_eq!(a.state, "failed");
+        assert_eq!(a.error.as_deref(), Some(INTERRUPTED_PICTURE));
+        assert_eq!(a.version_id.as_deref(), Some("version-1"));
+        assert_eq!(
+            cards.iter().find(|c| c.id == "b").expect("b").state,
+            "ready"
+        );
+        assert_eq!(
+            store
+                .fail_interrupted_image_cards(6_000, 6_000)
+                .expect("again"),
+            0
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_card_update_whose_log_entry_fails_keeps_the_previous_card() {
+        let root = temp_root("card-atomic");
+        let store = Store::open(root.clone()).expect("open store");
+        let workspace = store.create_workspace("Chat").expect("workspace");
+        let ready = ImageCard {
+            id: "card-1".to_string(),
+            workspace_id: workspace.id.clone(),
+            asset_id: Some("asset-1".to_string()),
+            version_id: Some("version-1".to_string()),
+            state: "ready".to_string(),
+            stage: "Done".to_string(),
+            progress_percent: None,
+            prompt: "a chest".to_string(),
+            error: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        store.upsert_image_card(&ready).expect("ready card");
+        // Make the next change-log write fail, as a full disk would.
+        let side = store.open_read_connection().expect("side connection");
+        side.execute_batch(
+            "CREATE TRIGGER fail_card_log BEFORE INSERT ON change_log \
+             WHEN NEW.entity = 'image_card' \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .expect("trigger");
+        let mut creating = ready.clone();
+        creating.state = "creating".to_string();
+        creating.updated_at_ms = 2_000;
+        assert!(store.upsert_image_card(&creating).is_err());
+        let cards = store.list_image_cards(&workspace.id).expect("cards");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].state, "ready");
+        drop(side);
         drop(store);
         let _ = fs::remove_dir_all(&root);
     }

@@ -227,6 +227,31 @@ describe("version selection", () => {
     expect(next.selectedAssetId).toBe("a1");
   });
 
+  it("a background assets refresh never reopens a collapsed podium", () => {
+    const collapsed: PodiumState = {
+      ...initialPodiumState,
+      open: false,
+      selectedVersionId: "v1",
+      selectedAssetId: "a1",
+    };
+    const kept = podiumReducer(collapsed, {
+      type: "assets_loaded",
+      versions: [v1, v2],
+      keepOpen: true,
+    });
+    expect(kept.open).toBe(false);
+    const fresh = podiumReducer(
+      { ...initialPodiumState, open: false },
+      { type: "assets_loaded", versions: [v1, v2], keepOpen: true },
+    );
+    expect(fresh.open).toBe(false);
+    expect(fresh.selectedVersionId).not.toBeNull();
+    // A workspace load still opens it.
+    expect(podiumReducer(collapsed, { type: "assets_loaded", versions: [v1, v2] }).open).toBe(
+      true,
+    );
+  });
+
   it("assets_loaded falls back when the selection went stale", () => {
     const state: PodiumState = {
       ...initialPodiumState,

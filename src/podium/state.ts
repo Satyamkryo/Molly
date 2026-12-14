@@ -56,7 +56,13 @@ export type PodiumAction =
       /** Explicit user selection may also open the panel. */
       open?: boolean;
     }
-  | { type: "assets_loaded"; versions: LoadedVersionRef[] }
+  | {
+      type: "assets_loaded";
+      versions: LoadedVersionRef[];
+      /** Background refresh: keep the podium open or collapsed as
+       *  the user left it (workspace loads and deliveries open it). */
+      keepOpen?: boolean;
+    }
   | { type: "job_started"; jobId: string }
   | { type: "progress"; jobId?: string }
   | {
@@ -128,7 +134,11 @@ export function podiumReducer(
       if (current) {
         // Keep the user's selection; just resync its asset. The
         // podium opens so a loaded workspace shows its asset.
-        return { ...state, selectedAssetId: current.assetId, open: true };
+        return {
+          ...state,
+          selectedAssetId: current.assetId,
+          open: action.keepOpen ? state.open : true,
+        };
       }
       // No (or stale) selection: fall back to the newest delivered
       // version when one exists, so a reopened workspace shows the
@@ -146,7 +156,7 @@ export function podiumReducer(
         ...state,
         selectedVersionId: latest.versionId,
         selectedAssetId: latest.assetId,
-        open: true,
+        open: action.keepOpen ? state.open : true,
       };
     }
     case "job_started":

@@ -7,6 +7,8 @@ export interface ChatStreamEvent {
   /** Milliseconds from request start to this token; null until the first token. */
   firstTokenMs: number | null;
   elapsedMs: number;
+  /** True on the one event that says the reply's words are finished. */
+  done?: boolean;
 }
 
 export interface ChatStreamResult {
@@ -63,9 +65,16 @@ export async function sendMessage(
   workspaceId: string,
   text: string,
   onToken: (token: string) => void,
+  onReplyDone?: () => void,
 ): Promise<TurnResult> {
   const channel = new Channel<ChatStreamEvent>();
   channel.onmessage = (event) => {
+    if (event.done) {
+      // The words are finished; the turn may still be updating the
+      // brief in the background. The composer unlocks now.
+      onReplyDone?.();
+      return;
+    }
     if (event.token) onToken(event.token);
   };
   return invoke<TurnResult>("send_message", {
@@ -73,6 +82,17 @@ export async function sendMessage(
     text,
     onToken: channel,
   });
+}
+
+/**
+ * A polished name for a new chat from its stored first message. The
+ * core reads that message itself (never text from here), redacts it,
+ * and asks the chat service only once Molly's reply to it was saved;
+ * otherwise, or when no model can suggest one, it returns the plain
+ * first-message title.
+ */
+export async function suggestChatTitle(workspaceId: string): Promise<string> {
+  return invoke<string>("suggest_chat_title", { workspaceId });
 }
 
 export async function stopReply(workspaceId: string): Promise<void> {

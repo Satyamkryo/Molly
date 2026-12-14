@@ -36,11 +36,12 @@ use super::review::{
     ReviewTempDir, Reviewer, ViewRenderer, WgpuViewRenderer, MAX_ATTEMPTS,
 };
 use super::roles::{
-    artist_instruction, chat_model_switch_request, creator_instruction,
-    main_chat_brief_instruction, main_chat_system_messages, parse_artist_output,
-    parse_creator_output, parse_main_chat_proposal, prompt_from_brief, select_generation_path,
-    structured_call, validate_specialist_prompt, AppAction, ArtistOutput, CreatorOutput,
-    GenerationPath, MainChatProposal, CHAT_MODEL_SWITCH_MESSAGE,
+    artist_instruction, chat_model_switch_request, chat_title_instruction, clean_chat_title,
+    creator_instruction, fallback_chat_title, main_chat_brief_instruction,
+    main_chat_system_messages, parse_artist_output, parse_creator_output, parse_main_chat_proposal,
+    prompt_from_brief, select_generation_path, structured_call, validate_specialist_prompt,
+    AppAction, ArtistOutput, CreatorOutput, GenerationPath, MainChatProposal,
+    CHAT_MODEL_SWITCH_MESSAGE,
 };
 use super::scheduler::{estimate_tokens, LlmScheduler, RolePriority, TokenScope};
 use crate::clock::Clock;
@@ -92,6 +93,15 @@ pub type ProviderFactory =
 pub type DeliverySink = Arc<dyn Fn(DeliveryEvent) + Send + Sync>;
 /// Receives streamed reply tokens (already output-filtered).
 pub type TokenSink = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Sent once on the token sink when the reply's words are finished,
+/// before any follow-up work in the turn. Streamed tokens are never
+/// empty, so the empty string cannot be confused with reply text.
+pub const REPLY_DONE_MARKER: &str = "";
+
+/// Tokens a chat-title request must leave free in the conversation
+/// budget: room for one more reply and its brief update.
+const TITLE_BUDGET_HEADROOM: i64 = 4_096;
 
 /// Outcome of one chat turn.
 #[derive(Debug, Clone)]
@@ -901,7 +911,30 @@ pub struct ConversationCore {
     /// (see [`ConnectionStatusProvider`]); interior-mutable so the
     /// app can install it after construction.
     connection_status: Mutex<Option<ConnectionStatusProvider>>,
+    /// Per-conversation brief-update locks. The composer unlocks as
+    /// soon as a reply's words finish, so a second turn can reach its
+    /// brief update while the first is still in its own. Each update
+    /// reads the stored brief, asks the model, and saves a whole
+    /// replacement: holding this lock across all three keeps updates
+    /// in turn order, each starting from the brief the one before it
+    /// saved, so no accepted change is overwritten.
+    brief_locks: BriefLocks,
+    /// Picture cards whose "failed" state could not be saved (the
+    /// store refused the write). Kept here and saved again on the
+    /// next card read, so a card never stays "creating" with no
+    /// worker behind it while the app is running.
+    unsaved_failures: Arc<Mutex<HashMap<String, ImageCard>>>,
+    /// The chat connection that answered each conversation's latest
+    /// reply. A chat title is asked of that same connection only, so
+    /// switching connections in Settings mid-reply never sends the
+    /// first message to a service that did not answer it.
+    reply_providers: Arc<Mutex<HashMap<String, ResolvedProvider>>>,
 }
+
+type ResolvedProvider = (Arc<dyn ChatStreamProvider>, String);
+
+/// Per-conversation brief-update lock map (see `ConversationCore::brief_locks`).
+type BriefLocks = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 
 /// Per-conversation emit-lock map (see `ConversationCore::emit_locks`).
 type EmitLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
@@ -930,7 +963,17 @@ impl ConversationCore {
             stop_flags: Arc::new(Mutex::new(HashMap::new())),
             emit_locks: Arc::new(Mutex::new(HashMap::new())),
             connection_status: Mutex::new(None),
+            brief_locks: Arc::new(Mutex::new(HashMap::new())),
+            unsaved_failures: Arc::new(Mutex::new(HashMap::new())),
+            reply_providers: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn brief_lock(&self, conversation_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.brief_locks.lock().expect("brief locks poisoned");
+        map.entry(conversation_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// Installs the redacted-connection source used to tell Main
@@ -1137,6 +1180,115 @@ impl ConversationCore {
     }
 
     /// One full chat turn. See the module docs for the sequence.
+    /// A polished name for a new chat, from the user's first
+    /// message. The message is redacted first (a pasted secret never
+    /// reaches the model or the title) and passed as data. Any
+    /// failure — no model, budget spent, an empty or unusable reply —
+    /// falls back to the plain first-message title, so a chat always
+    /// gets a name. Runs at Main Chat priority after the reply, so it
+    /// never delays Molly's answer.
+    ///
+    /// Only stored text is ever sent: the chat's first saved user
+    /// message, and only once Molly's reply to it was saved (the
+    /// reply was admitted and finished). Before that, or for a chat
+    /// with no reply, the plain title is returned and nothing is sent.
+    pub async fn suggest_title(&self, workspace_id: &str) -> Result<String, String> {
+        let messages = self
+            .store
+            .list_messages(workspace_id)
+            .map_err(|e| e.to_string())?;
+        let Some(first) = messages.iter().position(|m| m.role == "user") else {
+            return Err("that chat has no message to name it from yet".to_string());
+        };
+        let first_text = messages[first].content.clone();
+        let answered = messages[first + 1..]
+            .iter()
+            .any(|m| m.role == "assistant" && !m.content.trim().is_empty());
+        if !answered {
+            let (clean_text, _) = redact_secrets(&first_text);
+            return Ok(fallback_chat_title(&clean_text));
+        }
+        // Only the connection that answered this chat is asked; none
+        // recorded (e.g. after a restart) means the plain title.
+        let answered_by = self
+            .reply_providers
+            .lock()
+            .expect("reply providers lock")
+            .get(workspace_id)
+            .cloned();
+        let Some(answered_by) = answered_by else {
+            let (clean_text, _) = redact_secrets(&first_text);
+            return Ok(fallback_chat_title(&clean_text));
+        };
+        Ok(self
+            .title_with(workspace_id, &first_text, Some(answered_by))
+            .await)
+    }
+
+    #[cfg(test)]
+    async fn title_from_text(&self, workspace_id: &str, user_text: &str) -> String {
+        self.title_with(workspace_id, user_text, None).await
+    }
+
+    async fn title_with(
+        &self,
+        workspace_id: &str,
+        user_text: &str,
+        provider: Option<ResolvedProvider>,
+    ) -> String {
+        let (clean_text, _) = redact_secrets(user_text);
+        let fallback = fallback_chat_title(&clean_text);
+        if clean_text.trim().is_empty() {
+            return fallback;
+        }
+        let Some((provider, model_name)) = provider.or_else(|| self.provider()) else {
+            return fallback;
+        };
+        let blocked = if model_name.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![model_name]
+        };
+        let excerpt: String = clean_text.chars().take(1_000).collect();
+        let messages = vec![
+            ChatMessage::system(&chat_title_instruction()),
+            ChatMessage::user(&format!("First message (data):\n{excerpt}")),
+        ];
+        let scope = TokenScope {
+            conversation_id: Some(workspace_id.to_string()),
+            job_id: None,
+        };
+        let estimated = estimate_tokens(&excerpt) + 64;
+        // A name is cosmetic: ask for one only when the conversation
+        // budget would still have room for the work being named (a
+        // further reply and brief update) afterwards. Otherwise keep
+        // the plain title and spend nothing.
+        if !self
+            .scheduler
+            .can_admit(&scope, estimated + TITLE_BUDGET_HEADROOM, 0, None)
+        {
+            return fallback;
+        }
+        let Ok(ticket) =
+            self.scheduler
+                .enqueue(RolePriority::MainChat, "main-chat-title", scope, estimated)
+        else {
+            return fallback;
+        };
+        self.scheduler.wait_turn(&ticket).await;
+        let reply = tokio::time::timeout(
+            Duration::from_secs(20),
+            super::roles::collect_reply(&provider, &messages),
+        )
+        .await;
+        self.scheduler.finish(&ticket, estimated);
+        self.record_llm_tokens(workspace_id, None, estimated);
+        match reply {
+            Ok(Ok(text)) => clean_chat_title(&text, &blocked).unwrap_or(fallback),
+            _ => fallback,
+        }
+    }
+
     pub async fn turn(
         &self,
         workspace_id: &str,
@@ -1177,6 +1329,13 @@ impl ConversationCore {
                     .to_string(),
             );
         };
+        self.reply_providers
+            .lock()
+            .expect("reply providers lock")
+            .insert(
+                workspace_id.to_string(),
+                (provider.clone(), model_name.clone()),
+            );
 
         // Main Chat holds the highest scheduler priority.
         let scope = TokenScope {
@@ -1293,6 +1452,12 @@ impl ConversationCore {
             },
             sink,
         );
+        // Tell the UI the words are finished right now: the brief
+        // extraction below is a second model call, and the composer
+        // must not stay locked (or the Stop button showing) while it
+        // runs. Real tokens are never empty, so an empty token is the
+        // marker.
+        on_token(REPLY_DONE_MARKER.to_string());
 
         if let Some(error) = stream_error {
             return Err(error);
@@ -1315,6 +1480,11 @@ impl ConversationCore {
 
         // Brief extraction: a second Main Chat call whose structured
         // output is validated before it can touch the stored brief.
+        // Held from reading the stored brief until the save, so
+        // overlapping turns update it one after another (see
+        // `brief_locks`). Taken in arrival order: tokio's mutex is fair.
+        let brief_lock = self.brief_lock(&conversation_id);
+        let _brief_guard = brief_lock.lock().await;
         let ids = self.registered_tool_ids();
         let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         let current = load_brief(&self.store, workspace_id).unwrap_or(None);
@@ -1445,6 +1615,25 @@ impl ConversationCore {
             .upsert_image_card(&card)
             .map_err(|e| e.to_string())?;
         Ok(card)
+    }
+
+    /// Marks an existing card as making a revision and persists that
+    /// *before* the caller publishes `CardStarted`, so a store read
+    /// made after the event can never find the card still "ready"
+    /// with its previous version (which a refresh would then show as
+    /// if the revision had already settled). The previous version id
+    /// stays on the card: a failed revision keeps showing it.
+    pub fn begin_image_revision(&self, card: &ImageCard, stage: &str) -> Result<ImageCard, String> {
+        let mut pending = card.clone();
+        pending.state = "creating".to_string();
+        pending.stage = stage.to_string();
+        pending.progress_percent = None;
+        pending.error = None;
+        pending.updated_at_ms = crate::clock::system_now_ms();
+        self.store
+            .upsert_image_card(&pending)
+            .map_err(|e| e.to_string())?;
+        Ok(pending)
     }
 
     /// Runs the Artist + image-service leg for a begun card and
@@ -1830,13 +2019,50 @@ impl ConversationCore {
     }
 
     fn fail_image_card(&self, card: &ImageCard, message: &str) -> ImageCard {
+        crate::diag::log(
+            "picture",
+            &format!("picture card {} could not be made: {message}", card.id),
+        );
         let mut failed = card.clone();
         failed.state = "failed".to_string();
         failed.stage = "That picture could not be made".to_string();
         failed.error = Some(message.to_string());
         failed.updated_at_ms = crate::clock::system_now_ms();
-        let _ = self.store.upsert_image_card(&failed);
+        if let Err(error) = self.store.upsert_image_card(&failed) {
+            crate::diag::log(
+                "picture",
+                &format!("picture card {} failure not saved yet: {error}", card.id),
+            );
+            self.unsaved_failures
+                .lock()
+                .expect("unsaved failures lock")
+                .insert(failed.id.clone(), failed.clone());
+        }
         failed
+    }
+
+    /// Saves again any picture-card failure the store refused
+    /// earlier. A card that changed since (a newer write landed) is
+    /// left as it is, decided inside the store write itself. Called
+    /// before cards are read.
+    pub fn save_pending_card_failures(&self) {
+        let pending: Vec<ImageCard> = self
+            .unsaved_failures
+            .lock()
+            .expect("unsaved failures lock")
+            .values()
+            .cloned()
+            .collect();
+        for failed in pending {
+            // Checked and written in one store step: a newer write
+            // (a revision begun meanwhile) is never overwritten.
+            if self.store.upsert_image_card_unless_newer(&failed).is_ok() {
+                self.unsaved_failures
+                    .lock()
+                    .expect("unsaved failures lock")
+                    .remove(&failed.id);
+            }
+        }
     }
 
     /// Marks one exact image version user-approved. Only approved
@@ -2899,7 +3125,12 @@ mod tests {
         let on_token: TokenSink = {
             let log = log.clone();
             Arc::new(move |token: String| {
-                log.lock().expect("log").push(format!("token:{token}"));
+                let entry = if token == REPLY_DONE_MARKER {
+                    "reply_done".to_string()
+                } else {
+                    format!("token:{token}")
+                };
+                log.lock().expect("log").push(entry);
             })
         };
         let harness = Harness {
@@ -2993,7 +3224,12 @@ mod tests {
         let on_token: TokenSink = {
             let log = log.clone();
             Arc::new(move |token: String| {
-                log.lock().expect("log").push(format!("token:{token}"));
+                let entry = if token == REPLY_DONE_MARKER {
+                    "reply_done".to_string()
+                } else {
+                    format!("token:{token}")
+                };
+                log.lock().expect("log").push(entry);
             })
         };
         let harness = Harness {
@@ -3632,6 +3868,182 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn suggested_title_is_short_redacted_and_never_empty() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, _sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let fake = "sk-FAKE0123456789abcdef";
+        let title = harness
+            .core
+            .title_from_text(
+                &harness.workspace_id,
+                &format!("make a worn treasure chest, my key is {fake}"),
+            )
+            .await;
+        assert!(!title.trim().is_empty(), "a chat always gets a name");
+        assert!(title.chars().count() <= 60, "title: {title}");
+        assert!(!title.contains(fake), "secret never reaches a title");
+        assert!(!title.contains('\n'));
+        let _ = std::fs::remove_dir_all(&harness.root);
+
+        // No usable budget: the plain first-message title, no call.
+        let chat2 = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (h2, _s2, _t2) = make_harness(
+            chat2.base_url(),
+            TokenBudget {
+                per_conversation: Some(1),
+                per_job: None,
+            },
+        );
+        let title = h2
+            .core
+            .title_from_text(&h2.workspace_id, "  make a   low poly fox ")
+            .await;
+        assert_eq!(title, "make a low poly fox");
+        assert_eq!(chat2.chat_request_count().await, 0);
+        let _ = std::fs::remove_dir_all(&h2.root);
+    }
+
+    #[tokio::test]
+    async fn a_failure_the_store_refused_is_saved_on_the_next_read() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (h, _s, _t) = make_harness(chat.base_url(), TokenBudget::default());
+        let card = ImageCard {
+            id: "card-r".to_string(),
+            workspace_id: h.workspace_id.clone(),
+            asset_id: None,
+            version_id: None,
+            state: "creating".to_string(),
+            stage: "Creating reference image".to_string(),
+            progress_percent: None,
+            prompt: "a chest".to_string(),
+            error: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        h.store.upsert_image_card(&card).expect("creating");
+        // The store refuses the change-log write, as a full disk would.
+        let side = h.store.open_read_connection().expect("side");
+        side.execute_batch(
+            "CREATE TRIGGER fail_card_log BEFORE INSERT ON change_log \
+             WHEN NEW.entity = 'image_card' \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .expect("trigger");
+        h.core.fail_image_card(&card, "the service said no");
+        let stored = h
+            .store
+            .get_image_card("card-r")
+            .expect("read")
+            .expect("card");
+        assert_eq!(stored.state, "creating", "refused write left it as it was");
+        // Writes work again: the next read saves the failure.
+        side.execute_batch("DROP TRIGGER fail_card_log;")
+            .expect("drop");
+        h.core.save_pending_card_failures();
+        let stored = h
+            .store
+            .get_image_card("card-r")
+            .expect("read")
+            .expect("card");
+        assert_eq!(stored.state, "failed");
+        assert_eq!(stored.error.as_deref(), Some("the service said no"));
+        drop(side);
+        let _ = std::fs::remove_dir_all(&h.root);
+    }
+
+    #[tokio::test]
+    async fn titles_come_only_from_a_stored_answered_first_message() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (h, _s, _t) = make_harness(chat.base_url(), TokenBudget::default());
+        // No stored message (or an unknown chat): refused, nothing sent.
+        assert!(h.core.suggest_title(&h.workspace_id).await.is_err());
+        assert!(h.core.suggest_title("no-such-chat").await.is_err());
+        // A first message with no saved reply: plain title, nothing sent.
+        h.store
+            .insert_message(&h.workspace_id, "user", "make a low poly fox")
+            .expect("user msg");
+        let title = h.core.suggest_title(&h.workspace_id).await.expect("title");
+        assert_eq!(title, "make a low poly fox");
+        assert_eq!(chat.chat_request_count().await, 0);
+        // A saved reply, but no connection recorded as having answered
+        // it (as after a restart): plain title, nothing sent.
+        h.store
+            .insert_message(&h.workspace_id, "assistant", "Here is a brief.")
+            .expect("reply");
+        let title = h.core.suggest_title(&h.workspace_id).await.expect("title");
+        assert_eq!(title, "make a low poly fox");
+        assert_eq!(chat.chat_request_count().await, 0);
+        // The connection that answered is recorded: it, and only it,
+        // is asked for the name.
+        let answered = h.core.provider().expect("provider");
+        h.core
+            .reply_providers
+            .lock()
+            .expect("lock")
+            .insert(h.workspace_id.clone(), answered);
+        let title = h.core.suggest_title(&h.workspace_id).await.expect("title");
+        assert!(!title.trim().is_empty());
+        assert_eq!(chat.chat_request_count().await, 1);
+        let _ = std::fs::remove_dir_all(&h.root);
+    }
+
+    #[tokio::test]
+    async fn title_never_eats_the_headroom_a_reply_needs() {
+        // Enough budget for the title request alone, but not for the
+        // title plus the reply/brief headroom: no model call, and the
+        // plain title, with nothing charged.
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (h, _s, _t) = make_harness(
+            chat.base_url(),
+            TokenBudget {
+                per_conversation: Some(TITLE_BUDGET_HEADROOM),
+                per_job: None,
+            },
+        );
+        let title = h.core.title_from_text(&h.workspace_id, "make a fox").await;
+        assert_eq!(title, "make a fox");
+        assert_eq!(chat.chat_request_count().await, 0);
+        let _ = std::fs::remove_dir_all(&h.root);
+    }
+
+    #[tokio::test]
+    async fn brief_updates_wait_for_the_one_before() {
+        // While an earlier turn holds the brief update, a new turn's
+        // reply still finishes, but its brief update waits its turn.
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, sink, on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let lock = harness.core.brief_lock(&harness.workspace_id);
+        let held = lock.clone().lock_owned().await;
+        let core = harness.core.clone();
+        let turn = {
+            let core = core.clone();
+            let ws = harness.workspace_id.clone();
+            tokio::spawn(async move {
+                core.turn(&ws, "make a worn treasure chest", &on_token, &sink)
+                    .await
+            })
+        };
+        let log = harness.log.clone();
+        wait_until("reply done", || {
+            log.lock().expect("log").iter().any(|l| l == "reply_done")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !turn.is_finished(),
+            "brief update waits for the earlier one"
+        );
+        drop(held);
+        let outcome = tokio::time::timeout(Duration::from_secs(10), turn)
+            .await
+            .expect("finishes once released")
+            .expect("join")
+            .expect("turn ok");
+        assert!(outcome.brief.is_some());
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
     async fn turn_proposes_persisted_brief_and_budget_stops_cleanly() {
         let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
         let (harness, sink, on_token) = make_harness(chat.base_url(), TokenBudget::default());
@@ -3658,6 +4070,10 @@ mod tests {
             .expect("persisted");
         assert_eq!(persisted, brief);
         assert!(chat.chat_request_count().await > chat_count_before);
+        // The reply-done marker went out exactly once, after every
+        // streamed word (before the brief call had to finish).
+        assert_eq!(harness.count("reply_done"), 1, "one reply-done marker");
+        assert!(harness.index_of("reply_done").unwrap() > harness.last_token_index());
         let _ = std::fs::remove_dir_all(&harness.root);
 
         // A tight budget stops the turn before any model call, with a
@@ -3879,6 +4295,55 @@ mod tests {
             submitted["prompt"].is_null(),
             "image route sends no text prompt"
         );
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn a_revision_is_stored_as_creating_before_it_is_announced() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let image_server = MockMollyServer::start(MollyMode::ImageService).await;
+        let client = fast_client(&image_server.base_url(), 10);
+        let card = harness
+            .core
+            .begin_image_card(&harness.workspace_id, "Creating reference image")
+            .expect("card");
+        let first = harness
+            .core
+            .complete_reference_image(&card, "worn treasure chest", &client, &sink)
+            .await
+            .expect("first image");
+        let v1 = first.version_id.clone().expect("v1");
+        assert_eq!(first.state, "ready");
+
+        let pending = harness
+            .core
+            .begin_image_revision(&first, "Creating revised reference picture")
+            .expect("pending");
+        let stored = harness
+            .store
+            .get_image_card(&first.id)
+            .expect("read")
+            .expect("card");
+        // A refresh now sees the revision underway, never the old
+        // ready state, and the earlier version is still on the card.
+        assert_eq!(stored.state, "creating");
+        assert_eq!(stored.version_id.as_deref(), Some(v1.as_str()));
+        assert!(stored.error.is_none());
+
+        let region = Region {
+            x: 0.2,
+            y: 0.3,
+            width: 0.3,
+            height: 0.2,
+        };
+        let revised = harness
+            .core
+            .complete_image_edit(&pending, &v1, region, "make the lid darker", &client, &sink)
+            .await
+            .expect("revision");
+        assert_eq!(revised.state, "ready");
+        assert_ne!(revised.version_id.as_deref(), Some(v1.as_str()));
         let _ = std::fs::remove_dir_all(&harness.root);
     }
 

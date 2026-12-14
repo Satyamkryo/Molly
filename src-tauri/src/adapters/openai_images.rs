@@ -116,6 +116,91 @@ async fn wait_for_cancel(cancelled: &AtomicBool) {
     }
 }
 
+/// How long a failed reply's body may take to arrive for the log
+/// before the plain error is returned without it.
+const DIAGNOSTIC_READ_TIMEOUT: Duration = Duration::from_secs(3);
+/// How much of a failed reply's body is kept for the log.
+const DIAGNOSTIC_PREFIX_BYTES: usize = 16 * 1024;
+
+/// Reads only the start of a failed reply, for the log: stops at
+/// `limit` and keeps what it already has (a large or endless body
+/// still yields its opening words), gives up after `deadline`, and
+/// stops on cancellation. Never fails — an empty prefix just logs
+/// as an empty reply. When the capture stops before the end of the
+/// body (limit, deadline, read error or cancellation), see
+/// [`clean_cut_capture`]: known keys are masked whole first, then
+/// whatever may be the start of a cut-off key is removed.
+async fn read_error_prefix(
+    mut response: reqwest::Response,
+    limit: usize,
+    deadline: Duration,
+    cancelled: &AtomicBool,
+    secrets: &[String],
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut complete = false;
+    let read = async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(cancelled) => return,
+                chunk = response.chunk() => match chunk {
+                    Ok(Some(bytes)) => {
+                        let room = limit.saturating_sub(buf.len());
+                        buf.extend_from_slice(&bytes[..bytes.len().min(room)]);
+                        if buf.len() >= limit {
+                            return;
+                        }
+                    }
+                    Ok(None) => {
+                        complete = true;
+                        return;
+                    }
+                    Err(_) => return,
+                },
+            }
+        }
+    };
+    let _ = tokio::time::timeout(deadline, read).await;
+    if complete {
+        return buf;
+    }
+    clean_cut_capture(&buf, secrets).into_bytes()
+}
+
+/// Makes a capture that stopped part-way safe to log, in this order:
+/// 1. every known key that arrived whole is masked, so trimming can
+///    never turn it into an unrecognisable piece;
+/// 2. an ending that is the start of a known key is removed;
+/// 3. the last word is removed (anything up to the last space,
+///    quote or bracket), since it may be the start of a key Molly
+///    does not know.
+fn clean_cut_capture(bytes: &[u8], secrets: &[String]) -> String {
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let mut text = net::mask_secrets(&String::from_utf8_lossy(bytes), &refs);
+    for secret in secrets {
+        let longest = secret
+            .char_indices()
+            .map(|(i, c)| i + c.len_utf8())
+            .rev()
+            .find(|&end| text.ends_with(&secret[..end]));
+        if let Some(end) = longest {
+            text.truncate(text.len() - end);
+        }
+    }
+    let is_break = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | ':' | ';' | '{' | '}' | '[' | ']' | '(' | ')' | '<' | '>'
+            )
+    };
+    while text.chars().last().is_some_and(|c| !is_break(c)) {
+        text.pop();
+    }
+    text
+}
+
 /// Bounded body read: stops when `limit` is crossed instead of
 /// buffering an unbounded body first, so a malicious service
 /// cannot OOM the app. Cancellation stays active while reading.
@@ -222,6 +307,31 @@ impl OpenAiImageClient {
     /// (nothing reached the service); statuses never retry and
     /// never echo a body. Cancellation is honoured before, during
     /// and between attempts.
+    /// Values that must never reach the log: the configured key and
+    /// any credential carried in the address's query (`?key=…`),
+    /// both as written and decoded.
+    fn secret_values(&self) -> Vec<String> {
+        let mut values: Vec<String> = self.api_key.iter().cloned().collect();
+        values.extend(net::credential_query_values(&self.base_url));
+        values
+    }
+
+    /// [`Self::secret_values`] scrubbed from `text`.
+    fn scrub(&self, text: &str) -> String {
+        let secrets = self.secret_values();
+        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        crate::diag::scrub(text, &refs)
+    }
+
+    /// A reply excerpt for the log, with the configured key masked
+    /// by value *before* it is cut short (so a cut can never leave
+    /// a recognisable piece of it behind) and then scrubbed.
+    fn log_excerpt(&self, bytes: &[u8]) -> String {
+        let text = String::from_utf8_lossy(bytes);
+        let masked = self.scrub(&text);
+        crate::diag::body_excerpt(masked.as_bytes())
+    }
+
     pub async fn generate_image_bytes(
         &self,
         prompt: &str,
@@ -294,12 +404,34 @@ impl OpenAiImageClient {
                              when ready."
                             .to_string());
                     }
+                    crate::diag::log(
+                        "picture",
+                        &self.scrub(&format!("image request failed to send: {error}")),
+                    );
                     return Err(net::plain_transport_error(&error));
                 }
             };
             if !response.status().is_success() {
                 let status = response.status();
-                drop(response);
+                // The chat gets the plain sentence; the local log
+                // gets the service's own words so the cause can be
+                // found (bounded, redacted, never the address).
+                let prefix = read_error_prefix(
+                    response,
+                    DIAGNOSTIC_PREFIX_BYTES,
+                    DIAGNOSTIC_READ_TIMEOUT,
+                    cancelled,
+                    &self.secret_values(),
+                )
+                .await;
+                let detail = self.log_excerpt(&prefix);
+                crate::diag::log(
+                    "picture",
+                    &format!(
+                        "image service replied {status} (model: {}): {detail}",
+                        self.model.as_deref().unwrap_or("none chosen")
+                    ),
+                );
                 return Err(net::plain_status_error(status));
             }
             // Bounded JSON read (stops when the limit is crossed
@@ -313,13 +445,29 @@ impl OpenAiImageClient {
             }
             let value: serde_json::Value = match serde_json::from_slice(&body_bytes) {
                 Ok(value) => value,
-                Err(_) => return Err(READ_ERROR.to_string()),
+                Err(_) => {
+                    crate::diag::log(
+                        "picture",
+                        &format!(
+                            "image service reply was not JSON: {}",
+                            self.log_excerpt(&body_bytes)
+                        ),
+                    );
+                    return Err(READ_ERROR.to_string());
+                }
             };
             let first = value
                 .get("data")
                 .and_then(serde_json::Value::as_array)
                 .and_then(|items| items.first());
             let Some(first) = first else {
+                crate::diag::log(
+                    "picture",
+                    &format!(
+                        "image service reply had no picture in `data`: {}",
+                        self.log_excerpt(&body_bytes)
+                    ),
+                );
                 return Err(READ_ERROR.to_string());
             };
             if let Some(b64) = first.get("b64_json").and_then(serde_json::Value::as_str) {
@@ -397,6 +545,112 @@ mod tests {
             idle_timeout: Duration::from_millis(250),
             max_connect_retries: 2,
         }
+    }
+
+    /// A service that sends error headers, the start of a body far
+    /// larger than the diagnostic limit, then stalls.
+    async fn stalling_error_server(prefix: &str) -> String {
+        let prefix = prefix.to_string();
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut scratch = [0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut scratch).await;
+                let head = "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: 200000\r\n\r\n";
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(prefix.as_bytes()).await;
+                let _ = socket.flush().await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn error_prefix_is_kept_and_a_stalled_body_does_not_hold_the_error() {
+        let url = stalling_error_server("{\"error\":\"model not allowed for images\"").await;
+        let response = reqwest::Client::new().get(&url).send().await.expect("send");
+        let cancelled = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let prefix =
+            read_error_prefix(response, 16, Duration::from_millis(300), &cancelled, &[]).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "deadline honoured"
+        );
+        // Oversized declared length: the opening bytes are still kept,
+        // cut at the limit.
+        assert_eq!(prefix, b"{\"error\":\"model ".to_vec());
+
+        // A key cut by the limit is dropped, not logged in part.
+        let body = format!("{}lowercaseplainkeyvalue1", " ".repeat(40));
+        let url = stalling_error_server(&body).await;
+        let response = reqwest::Client::new().get(&url).send().await.expect("send");
+        let prefix =
+            read_error_prefix(response, 60, Duration::from_millis(300), &cancelled, &[]).await;
+        assert!(!String::from_utf8_lossy(&prefix).contains("lowercaseplain"));
+        assert_eq!(prefix, vec![b' '; 40]);
+
+        let url = stalling_error_server("{\"error\":\"x\"").await;
+        let response = reqwest::Client::new().get(&url).send().await.expect("send");
+        let started = std::time::Instant::now();
+        let prefix =
+            read_error_prefix(response, 1024, Duration::from_millis(300), &cancelled, &[]).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "stall cut short"
+        );
+        assert_eq!(prefix, b"{\"error\":\"x\"".to_vec());
+    }
+
+    #[test]
+    fn a_cut_capture_masks_whole_keys_before_trimming() {
+        let key = "lowercaseplainkeyvalue~1".to_string();
+        // Whole key, then the capture stalls: masked, never trimmed
+        // into a piece that masking could no longer match.
+        let out = clean_cut_capture(
+            br#"{"error":"bad key lowercaseplainkeyvalue~1"#,
+            std::slice::from_ref(&key),
+        );
+        assert!(!out.contains("lowercaseplain"), "{out}");
+        assert!(out.contains("bad key"), "{out}");
+        // Key cut at any point, including after the `~`: removed.
+        for cut in [5, 22, 23] {
+            let body = format!("{{\"error\":\"bad key {}", &key[..cut]);
+            let out = clean_cut_capture(body.as_bytes(), std::slice::from_ref(&key));
+            assert!(!out.contains(&key[..cut]), "{cut}: {out}");
+            assert!(out.contains("bad key"), "{out}");
+        }
+        // Unknown key cut short: the last word goes.
+        let out = clean_cut_capture(b"error: unknown sk~abc~de", &[]);
+        assert_eq!(out, "error: unknown ");
+    }
+
+    #[test]
+    fn log_excerpt_masks_the_configured_key_by_value() {
+        let client = OpenAiImageClient::new(
+            "http://127.0.0.1:9/v1",
+            Some("lowercaseplainkeyvalue1".to_string()),
+            None,
+        );
+        let excerpt = client.log_excerpt(br#"{"error":"bad key lowercaseplainkeyvalue1"}"#);
+        assert!(!excerpt.contains("lowercaseplainkeyvalue1"), "{excerpt}");
+        assert!(excerpt.contains("bad key"), "{excerpt}");
+
+        // Address-only credentials are masked too, as written and decoded.
+        let client = OpenAiImageClient::new(
+            "https://service.example/v1?key=lowercase%2Fplainkey&mode=fast",
+            None,
+            None,
+        );
+        let excerpt =
+            client.log_excerpt(br#"{"error":"lowercase/plainkey or lowercase%2Fplainkey"}"#);
+        assert!(!excerpt.contains("plainkey"), "{excerpt}");
+        assert!(excerpt.contains("error"), "{excerpt}");
     }
 
     #[tokio::test]

@@ -745,14 +745,12 @@ body.panel-resizing * {
 }
 
 .composer-stop {
-  min-height: 44px;
+  width: 44px;
   height: 44px;
-  padding: 0 var(--space-4);
+  padding: 0;
   border-radius: var(--radius-xl);
   background: var(--surface);
   color: var(--ink);
-  font-size: 13px;
-  font-weight: 600;
   flex: none;
 }
 
@@ -783,6 +781,12 @@ body.panel-resizing * {
   flex-direction: column;
   gap: var(--space-4);
   padding-bottom: var(--space-4);
+}
+
+/* Wrapper for the brief pinned last: takes no box of its own, so the
+   brief keeps its place in the column's layout. */
+.pinned-brief {
+  display: contents;
 }
 
 .message {
@@ -1143,6 +1147,59 @@ body.panel-resizing * {
   font-size: 13px;
   line-height: 19px;
   color: var(--ink-muted);
+}
+
+/* Molly's thinking row: three dots that rise in turn beside a label
+   that fades in each time it changes. */
+.thinking-row {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 23px;
+  color: var(--ink-muted);
+  font-size: 14px;
+}
+.thinking-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.thinking-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  animation: molly-think 1.2s ease-in-out infinite;
+}
+.thinking-dot:nth-child(2) {
+  animation-delay: 0.15s;
+}
+.thinking-dot:nth-child(3) {
+  animation-delay: 0.3s;
+}
+.thinking-label {
+  animation: molly-fade-in 360ms ease-out;
+}
+@keyframes molly-think {
+  0%,
+  80%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0) scale(0.85);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-4px) scale(1);
+  }
+}
+@keyframes molly-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
 }
 
 @keyframes molly-pulse {
@@ -1632,6 +1689,11 @@ body.panel-resizing * {
   position: absolute;
   inset: 0;
 }
+/* The 3D view takes keyboard focus; its ring sits inside the stage
+   so the panel edge cannot clip it. */
+.viewer-host:focus-visible {
+  outline-offset: -4px;
+}
 
 .podium-topbar {
   position: absolute;
@@ -1824,6 +1886,19 @@ body.panel-resizing * {
 }
 .podium-row .btn-primary {
   background: var(--accent);
+}
+.podium-views {
+  align-items: center;
+}
+.podium-hint {
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  color: var(--ink-muted);
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
 }
 .podium-export {
   min-height: 48px;
@@ -2176,11 +2251,10 @@ body.panel-resizing * {
     min-width: 300px;
     flex-basis: min(var(--podium-w, 560px), 340px);
   }
-  /* Split view only: the preset row would wrap into the gizmo's
-     corner there, while orbit and the gizmo remain. In full view
-     the podium has the whole width, so presets and Fit to model
-     stay visible at this width. */
-  .app-shell:not(.podium-full) .podium-views {
+  /* Split view only: the hint would wrap into the gizmo's corner
+     there, while orbit, pan and the gizmo remain. In full view the
+     podium has the whole width, so the hint stays visible. */
+  .app-shell:not(.podium-full) .podium-hint {
     display: none;
   }
 }

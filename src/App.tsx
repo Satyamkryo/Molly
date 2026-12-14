@@ -60,13 +60,16 @@ import {
   listJobs,
   listMessages,
   sendMessage,
+  suggestChatTitle,
   startReferenceImage,
   stopReply as stopReplyCmd,
   updateBrief,
 } from "./agents/chat";
 import {
   chatReducer,
+  hasWorkInFlight,
   initialChatState,
+  settledJobEvents,
   type Brief,
   type DeliveryEvent,
   type Region,
@@ -141,6 +144,15 @@ function seedToScreen(seed: SeedScreen | null): { screen: Screen; tab: SettingsT
   return { screen: "chat", tab: "models" };
 }
 
+/** App actions that move the user to another screen or chat. */
+const NAVIGATION_ACTIONS = new Set([
+  "open_settings",
+  "open_gallery",
+  "new_chat",
+  // Also opens Settings on the new connection.
+  "add_connection",
+]);
+
 export default function App() {
   const seed = useMemo(() => screenSeed(), []);
   const seedVp = useMemo(() => seedToScreen(seed), [seed]);
@@ -214,6 +226,10 @@ export default function App() {
   const draftsRef = useRef<DraftCache>(drafts);
   draftsRef.current = drafts;
   const homeSendInFlightRef = useRef(false);
+  // Identifies the newest turn: the composer unlocks as soon as a
+  // reply's words finish, so an older turn still finishing its brief
+  // update must never end a newer turn's streaming state.
+  const turnSeqRef = useRef(0);
   // Synchronous selection: async continuations capture the workspace
   // they belong to and compare against this ref before updating
   // the visible transcript/viewer (see applyDelivery/sendText).
@@ -323,15 +339,54 @@ export default function App() {
     }
   }, []);
 
-  const refreshAssetsRef = useRef<(id: string) => Promise<AssetBundle[]>>(async () => []);
-  const refreshAssets = useCallback(async (id: string) => {
-    const result = await invoke<AssetBundle[]>("list_assets", { workspaceId: id });
-    // A refresh that resolves after the user switched elsewhere
-    // must not overwrite the visible workspace's asset data.
-    if (workspaceIdRef.current !== id) return result;
+  const refreshAssetsRef = useRef<
+    (id: string, options?: { keepOpen?: boolean }) => Promise<AssetBundle[]>
+  >(async () => []);
+  // Every asset read is numbered. Only the newest read may replace
+  // the asset data: an older read that resolves late (for example a
+  // background poll begun before a delivery) would otherwise put
+  // back data from before the newest version existed. Reads are
+  // compared only within one workspace (a delivery in another chat
+  // never cancels this chat's read). A superseded read hands its
+  // caller the newest read's result; if that newer read fails, the
+  // older successful result is applied instead, provided nothing
+  // newer than it has been applied meanwhile.
+  const assetsSeqRef = useRef(0);
+  const assetsLatestRef = useRef(
+    new Map<string, { seq: number; promise: Promise<AssetBundle[]> }>(),
+  );
+  const assetsAppliedRef = useRef(new Map<string, number>());
+  const refreshAssets = useCallback((id: string, options?: { keepOpen?: boolean }) => {
+    const seq = ++assetsSeqRef.current;
+    const keepOpen = options?.keepOpen ?? false;
+    const apply = (result: AssetBundle[]) => {
+      // A refresh that resolves after the user switched elsewhere
+      // must not overwrite the visible workspace's asset data.
+      if (workspaceIdRef.current !== id) return;
+      if ((assetsAppliedRef.current.get(id) ?? 0) > seq) return;
+      assetsAppliedRef.current.set(id, seq);
+      applyAssets(result, keepOpen);
+    };
+    const promise = (async (): Promise<AssetBundle[]> => {
+      const result = await invoke<AssetBundle[]>("list_assets", { workspaceId: id });
+      const latest = assetsLatestRef.current.get(id);
+      if (latest && latest.seq !== seq) {
+        return latest.promise.catch(() => {
+          apply(result);
+          return result;
+        });
+      }
+      apply(result);
+      return result;
+    })();
+    assetsLatestRef.current.set(id, { seq, promise });
+    return promise;
+  }, []);
+  function applyAssets(result: AssetBundle[], keepOpen: boolean) {
     setBundles(result);
     dispatchPodium({
       type: "assets_loaded",
+      keepOpen,
       versions: result.flatMap((bundle) =>
         bundle.versions
           .filter((v) => v.kind === "glb")
@@ -344,8 +399,7 @@ export default function App() {
           })),
       ),
     });
-    return result;
-  }, []);
+  }
   refreshAssetsRef.current = refreshAssets;
 
   useEffect(() => {
@@ -393,6 +447,142 @@ export default function App() {
     };
   }, [applyDelivery]);
 
+  // --- Live store sync ------------------------------------------------
+  // Job events drive the chat, but the store is the truth. After a
+  // job event lands, and every few seconds while anything in this
+  // chat is still being made, the open chat re-reads its picture
+  // cards, models and jobs from the store, so new versions and
+  // finished models appear without leaving the chat and coming back.
+  const resyncBusyRef = useRef(false);
+  // A re-read asked for while Molly is replying waits for the reply
+  // to end: finished pictures, models and errors are held until then
+  // (the same boundary the delivery queue keeps), never revealed
+  // mid-reply by a poll.
+  const resyncPendingRef = useRef<string | null>(null);
+  const resyncWorkspace = useCallback(
+    async (ws: string) => {
+      if (!isTauri()) return;
+      if (chatStateRef.current.replyStreaming) {
+        resyncPendingRef.current = ws;
+        return;
+      }
+      if (resyncBusyRef.current) return;
+      resyncBusyRef.current = true;
+      // The workspace id alone does not identify this read: leaving
+      // and reselecting the same chat resets its event counters, so
+      // a snapshot from before that must be dropped too.
+      const navAtStart = navRequestRef.current;
+      const stale = () =>
+        workspaceIdRef.current !== ws || navRequestRef.current !== navAtStart;
+      const heldForReply = () => {
+        if (!chatStateRef.current.replyStreaming) return false;
+        resyncPendingRef.current = ws;
+        return true;
+      };
+      try {
+        // Background refresh: never reopens a collapsed podium.
+        await refreshAssetsRef.current(ws, { keepOpen: true }).catch(() => []);
+        if (stale()) return;
+        // Noted before the read: live card events after this point
+        // are newer than the snapshot (see `cardEventSeq`).
+        const readSeq = chatStateRef.current.eventSeq;
+        const cards = await listImageCards(ws);
+        const withVersions = await Promise.all(
+          cards.map(async (c) => ({
+            c,
+            versions: await listImageCardVersions(c.id).catch(() => [] as string[]),
+          })),
+        );
+        if (stale() || heldForReply()) return;
+        const shownVersion = new Map<string, string | null>();
+        for (const item of chatStateRef.current.items) {
+          if (item.type === "imageCard") shownVersion.set(item.card.cardId, item.card.versionId);
+        }
+        dispatch({
+          type: "cards_synced",
+          readSeq,
+          cards: withVersions.map(({ c, versions }) => ({
+            cardId: c.id,
+            versionId: c.versionId,
+            state: c.state === "ready" || c.state === "failed" ? c.state : "creating",
+            stage: c.stage,
+            percent: c.progressPercent,
+            versions,
+            approvedVersionId: c.approvedVersionId ?? null,
+            error: c.error ?? null,
+          })),
+        });
+        for (const { c } of withVersions) {
+          const versionId = c.versionId;
+          if (!versionId || shownVersion.get(c.id) === versionId) continue;
+          void getImageData(versionId)
+            .then((url) => {
+              if (stale()) return;
+              dispatch({ type: "image_data_loaded", cardId: c.id, versionId, imageDataUrl: url });
+            })
+            .catch(() => {});
+        }
+        const jobs = await listJobs(ws);
+        if (stale() || heldForReply()) return;
+        for (const event of settledJobEvents(chatStateRef.current, ws, jobs)) {
+          applyDelivery(event);
+        }
+      } catch {
+        // Best effort: the next event or tick tries again.
+      } finally {
+        resyncBusyRef.current = false;
+      }
+    },
+    [applyDelivery],
+  );
+  const resyncRef = useRef(resyncWorkspace);
+  resyncRef.current = resyncWorkspace;
+
+  // Run a re-read held back during a reply as soon as it ends.
+  const replyStreamingNow = chatState.replyStreaming;
+  useEffect(() => {
+    if (replyStreamingNow) return;
+    const pending = resyncPendingRef.current;
+    if (!pending) return;
+    resyncPendingRef.current = null;
+    if (workspaceIdRef.current === pending) void resyncRef.current(pending);
+  }, [replyStreamingNow]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    void listen<DeliveryEvent>("molly-delivery", (event) => {
+      const delivery = event.payload;
+      if (delivery.kind.kind === "progress") return;
+      if (workspaceIdRef.current !== delivery.conversationId) return;
+      // Settle shortly after the event so the store write it
+      // reports is visible; bursts collapse into one re-read.
+      if (timer) clearTimeout(timer);
+      const ws = delivery.conversationId;
+      timer = setTimeout(() => void resyncRef.current(ws), 400);
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      unlisten?.();
+    };
+  }, []);
+
+  const workInFlight = hasWorkInFlight(chatState);
+  useEffect(() => {
+    if (!workInFlight || !workspaceId) return;
+    const ws = workspaceId;
+    const tick = setInterval(() => void resyncRef.current(ws), 3000);
+    return () => clearInterval(tick);
+  }, [workInFlight, workspaceId]);
+
   const loadConversation = useCallback(
     async (id: string) => {
       const requestId = ++navRequestRef.current;
@@ -436,6 +626,7 @@ export default function App() {
               // picture stays approved (and usable) across reloads,
               // distinct from a newer unapproved revision.
               approvedVersionId: c.approvedVersionId ?? null,
+              error: c.error ?? null,
             })),
           });
           for (const card of cards) {
@@ -891,8 +1082,6 @@ export default function App() {
 
   const sendText = useCallback(
     async (wsId: string, text: string) => {
-      // The first exchange names the chat: the brief title Molly
-      // proposes from it, or a dedicated title suggestion call.
       const isFirstTurn = !chatStateRef.current.items.some(
         (item) => item.type === "user",
       );
@@ -903,11 +1092,62 @@ export default function App() {
         text,
       });
       const stillSelected = () => workspaceIdRef.current === wsId;
+      const turnId = ++turnSeqRef.current;
+      let replyClosed = false;
+      const endReply = () => {
+        if (replyClosed) return;
+        replyClosed = true;
+        if (stillSelected() && turnSeqRef.current === turnId) {
+          dispatch({ type: "reply_ended" });
+        }
+      };
+      // The first exchange names the chat: a polished title from the
+      // user's first message, asked for once the reply's words are
+      // out so it never delays Molly's answer. The core redacts the
+      // message first and falls back to the plain first-message
+      // title, so a pasted secret can never become a chat name.
+      // Only a reply that was admitted and finished (not stopped, not
+      // failed) asks the chat service for a title, once the turn has
+      // returned; otherwise the chat is named locally from the stored,
+      // already-redacted first message and nothing is sent.
+      let titleStarted = false;
+      const nameChat = (askService: boolean) => {
+        if (!isFirstTurn || titleStarted) return;
+        titleStarted = true;
+        void (async () => {
+          let title = "";
+          try {
+            if (!askService) throw new Error("named locally");
+            title = (await suggestChatTitle(wsId)).trim();
+          } catch {
+            try {
+              const messages = await listMessages(wsId);
+              const firstUser = messages.find((m) => m.role === "user");
+              if (firstUser) title = chatTitleFromUserText(firstUser.content);
+            } catch {
+              title = "";
+            }
+          }
+          try {
+            if (title) await renameWorkspace(wsId, title);
+          } finally {
+            await refreshWorkspaces();
+          }
+        })();
+      };
       try {
-        const dto = await sendMessage(wsId, text, (token) => {
-          if (!stillSelected()) return;
-          dispatch({ type: "token", text: token });
-        });
+        const dto = await sendMessage(
+          wsId,
+          text,
+          (token) => {
+            if (!stillSelected()) return;
+            dispatch({ type: "token", text: token });
+          },
+          endReply,
+        );
+        // A stopped reply is not a finished one: name the chat
+        // locally rather than ask the chat service.
+        nameChat(!dto.stopped);
         if (!stillSelected()) return;
         if (dto.brief) {
           dispatch({ type: "brief_proposed", brief: dto.brief });
@@ -938,29 +1178,21 @@ export default function App() {
           });
         }
         if (dto.appAction) {
-          void applyAppAction(dto.appAction);
-        }
-        if (isFirstTurn) {
-          // The chat is named from the user's own first message —
-          // never from a brief title or an LLM-suggested title, and
-          // never from the raw typed text: the title derives from
-          // the redacted text the backend saved in the transcript
-          // (the `text` here is pre-redaction and could carry a
-          // pasted secret into the persisted workspace title).
-          void (async () => {
-            let title = "";
-            try {
-              const messages = await listMessages(wsId);
-              const firstUser = messages.find((m) => m.role === "user");
-              if (firstUser) title = chatTitleFromUserText(firstUser.content);
-            } catch {
-              title = "";
-            }
-            if (title) await renameWorkspace(wsId, title);
-            await refreshWorkspaces();
-          })();
+          // The composer unlocks before this result arrives, so a
+          // newer message may already be underway: a late request
+          // to move elsewhere (new chat, Settings, Gallery) from an
+          // older turn must not pull the user away from it.
+          const navigates = NAVIGATION_ACTIONS.has(dto.appAction.action);
+          if (!navigates || turnSeqRef.current === turnId) {
+            void applyAppAction(dto.appAction);
+          } else if (dto.appAction.action === "add_connection") {
+            // The consented connection exists; show it in the lists
+            // without moving the user off their newer message.
+            void loadProfiles();
+          }
         }
       } catch (error) {
+        nameChat(false);
         if (!stillSelected()) return;
         const message = String(error);
         dispatch({
@@ -970,13 +1202,13 @@ export default function App() {
           settingsAction: message.includes("Connect a model"),
         });
       } finally {
-        if (stillSelected()) dispatch({ type: "reply_ended" });
+        endReply();
         // First send makes the chat listable; refresh counts even
         // if the user already switched away mid-turn.
         if (isFirstTurn) void refreshWorkspaces();
       }
     },
-    [clearDraft, renameWorkspace, refreshWorkspaces],
+    [clearDraft, renameWorkspace, refreshWorkspaces, loadProfiles],
   );
 
   const sendChat = useCallback(async () => {
@@ -1044,12 +1276,14 @@ export default function App() {
   const exportVersion = useCallback(
     async (version: AssetVersion, exactOriginal = false) => {
       if (busy) return;
+      const ws = workspaceIdRef.current;
       setBusy(true);
       try {
         const outcome = await invoke<ExportOutcome>("export_asset_version", {
           versionId: version.id,
           exactOriginal,
         });
+        if (workspaceIdRef.current !== ws) return;
         setExportOutcome({ fileName: outcome.fileName, path: outcome.record.path });
         dispatchPodium({ type: "set_open", open: true });
       } catch (error) {
@@ -1069,6 +1303,42 @@ export default function App() {
       setAnnounce(`That folder couldn't be opened: ${String(error)}`);
     }
   }, [exportOutcome]);
+
+  // Export a finished model straight from its chat card. Like the
+  // podium button, this runs only on the user's own click.
+  const exportFromChat = useCallback(
+    async (versionId: string) => {
+      const ws = workspaceIdRef.current;
+      if (!ws || busy) return;
+      setBusy(true);
+      try {
+        const outcome = await invoke<ExportOutcome>("export_asset_version", {
+          versionId,
+          exactOriginal: false,
+        });
+        // Feedback belongs to the chat it was asked from: a chat the
+        // user moved to meanwhile must not show it.
+        if (workspaceIdRef.current !== ws) return;
+        setExportOutcome({ fileName: outcome.fileName, path: outcome.record.path });
+        const folder = outcome.record.path.replace(/[\\/][^\\/]*$/, "");
+        dispatch({
+          type: "notice_added",
+          id: `export-${Date.now()}`,
+          text: `Exported ${outcome.fileName} to ${folder}.`,
+        });
+      } catch (error) {
+        if (workspaceIdRef.current !== ws) return;
+        dispatch({
+          type: "notice_added",
+          id: `export-err-${Date.now()}`,
+          text: `That export didn't work: ${String(error)}`,
+        });
+      } finally {
+        setBusy(false);
+      }
+    },
+    [busy],
+  );
 
   const saveBriefForm = useCallback(
     async (brief: Brief) => {
@@ -1685,7 +1955,10 @@ export default function App() {
                   onApproveImage={(versionId) => void approvePicture(versionId)}
                   onCancelJob={(jobId) => void cancelJob(jobId)}
                   onViewVersion={(versionId) => void viewVersionById(versionId)}
+                  onExportVersion={(versionId) => void exportFromChat(versionId)}
+                  exportPending={busy}
                   onOpenSettings={goSettings}
+                  thinking={chatState.replyStreaming && chatState.activeReplyId === null}
                 />
                 <div className="conversation-composer">{chatComposer}</div>
               </>

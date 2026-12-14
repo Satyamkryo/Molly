@@ -250,10 +250,9 @@ const CREDENTIAL_QUERY_KEYS: &[&str] = &[
     "sig",
 ];
 
-/// Decodes one raw query-parameter name (`%XX` escapes and `+`
-/// for space) and reports whether it names a credential.
-pub fn query_key_is_credential(raw_key: &str) -> bool {
-    let bytes = raw_key.as_bytes();
+/// Decodes `%XX` escapes and `+` (space) in one raw query part.
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
     let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -288,8 +287,40 @@ pub fn query_key_is_credential(raw_key: &str) -> bool {
             }
         }
     }
-    let name = String::from_utf8_lossy(&decoded).trim().to_lowercase();
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Decodes one raw query-parameter name (`%XX` escapes and `+`
+/// for space) and reports whether it names a credential.
+pub fn query_key_is_credential(raw_key: &str) -> bool {
+    let name = percent_decode(raw_key).trim().to_lowercase();
     CREDENTIAL_QUERY_KEYS.contains(&name.as_str())
+}
+
+/// The values of credential-named query parameters in `url`, both
+/// as written and decoded, so a service that echoes the key back
+/// (without the address around it) can still be masked by value.
+pub fn credential_query_values(url: &str) -> Vec<String> {
+    let Some((_, query)) = url.split_once('?') else {
+        return Vec::new();
+    };
+    let query = query.split('#').next().unwrap_or(query);
+    let mut values = Vec::new();
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if !query_key_is_credential(key) {
+            continue;
+        }
+        for candidate in [value.to_string(), percent_decode(value)] {
+            let candidate = candidate.trim().to_string();
+            if !candidate.is_empty() && !values.contains(&candidate) {
+                values.push(candidate);
+            }
+        }
+    }
+    values
 }
 
 /// True when the URL's query string carries a credential-named
@@ -346,6 +377,16 @@ pub fn join_url(base: &str, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_query_values_are_found_as_written_and_decoded() {
+        assert_eq!(
+            credential_query_values("https://h/v1?mode=fast&KEY=a%2Fb&token=t1"),
+            vec!["a%2Fb".to_string(), "a/b".to_string(), "t1".to_string()]
+        );
+        assert!(credential_query_values("https://h/v1?mode=fast").is_empty());
+        assert!(credential_query_values("https://h/v1").is_empty());
+    }
 
     #[test]
     fn masking_removes_known_secret_and_bearer_tokens() {
