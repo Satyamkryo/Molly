@@ -1,4 +1,4 @@
-import type { Brief, ChatItem } from "./reducer";
+import { orderForDisplay, type Brief, type ChatItem } from "./reducer";
 import BriefCard from "./BriefCard";
 import ImageCard from "./ImageCard";
 import ConnectionBanner from "../ui/ConnectionBanner";
@@ -14,6 +14,9 @@ interface Props {
   onApproveImage: (versionId: string) => void;
   onCancelJob: (jobId: string) => void;
   onViewVersion: (versionId: string) => void;
+  /** Exports a finished model; only ever called from a click. */
+  onExportVersion?: (versionId: string) => void;
+  exportPending?: boolean;
   onOpenSettings: () => void;
 }
 
@@ -37,6 +40,8 @@ export default function Conversation(props: Props) {
     onApproveImage,
     onCancelJob,
     onViewVersion,
+    onExportVersion,
+    exportPending = false,
     onOpenSettings,
   } = props;
 
@@ -133,13 +138,25 @@ export default function Conversation(props: Props) {
                     Cancel job
                   </button>
                 ) : item.versionId ? (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => onViewVersion(item.versionId as string)}
-                  >
-                    View model
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => onViewVersion(item.versionId as string)}
+                    >
+                      View model
+                    </button>
+                    {onExportVersion ? (
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={exportPending}
+                        onClick={() => onExportVersion(item.versionId as string)}
+                      >
+                        Export GLB
+                      </button>
+                    ) : null}
+                  </>
                 ) : null}
               </>
             )}
@@ -167,7 +184,7 @@ export default function Conversation(props: Props) {
 
   return (
     <div className="transcript" aria-label="Conversation">
-      <div className="transcript-column">{items.map(renderItem)}</div>
+      <div className="transcript-column">{orderForDisplay(items).map(renderItem)}</div>
     </div>
   );
 }

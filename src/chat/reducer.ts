@@ -127,6 +127,23 @@ export type ChatAction =
         percent: number | null;
         versions?: string[];
         approvedVersionId?: string | null;
+        error?: string | null;
+      }[];
+    }
+  | {
+      /** Store truth for the open chat's picture cards, merged in
+       * place: state, stage, versions and errors update; pixels are
+       * kept when the version is unchanged; unseen cards are added. */
+      type: "cards_synced";
+      cards: {
+        cardId: string;
+        versionId: string | null;
+        state: ImageCardData["state"];
+        stage: string;
+        percent: number | null;
+        versions: string[];
+        approvedVersionId: string | null;
+        error: string | null;
       }[];
     }
   | { type: "history_loaded"; messages: { id: string; role: string; content: string }[] }
@@ -524,7 +541,9 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
               : c.versionId
                 ? [c.versionId]
                 : [],
-          error: null,
+          // A failed card keeps its reason across reloads instead of
+          // falling back to a generic sentence.
+          error: c.state === "failed" ? (c.error ?? null) : null,
         };
         items = upsertCard(items, card, false);
       }
@@ -539,6 +558,34 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         items,
         approvedImageVersionId: restoredApproved ?? state.approvedImageVersionId,
       };
+    }
+    case "cards_synced": {
+      let items = state.items;
+      for (const c of action.cards) {
+        const current = existingCard(items, c.cardId);
+        // A card still creating here may have been started by an
+        // event the store has not caught up with yet: keep it.
+        if (current && current.state === "creating" && c.state === "creating") continue;
+        const versions =
+          c.versionId && !c.versions.includes(c.versionId)
+            ? [...c.versions, c.versionId]
+            : c.versions;
+        const card: ImageCardData = {
+          id: c.cardId,
+          cardId: c.cardId,
+          state: c.state,
+          stage: c.stage,
+          percent: c.percent ?? current?.percent ?? null,
+          versionId: c.versionId,
+          imageDataUrl:
+            current && current.versionId === c.versionId ? current.imageDataUrl : null,
+          approvedVersionId: c.approvedVersionId ?? current?.approvedVersionId ?? null,
+          versions: versions.length > 0 ? versions : (current?.versions ?? []),
+          error: c.state === "failed" ? c.error : null,
+        };
+        items = upsertCard(items, card, false);
+      }
+      return { ...state, items };
     }
     case "delivery":
       return applyDelivery(state, action.event, action.imageDataUrl);
@@ -589,4 +636,68 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
     default:
       return state;
   }
+}
+
+/** Display order for the transcript: everything in arrival order,
+ * with the brief card pinned last so its "Make it" button is always
+ * at the bottom of the chat instead of scrolling away where the
+ * brief first appeared. */
+export function orderForDisplay(items: ChatItem[]): ChatItem[] {
+  const briefs = items.filter((item) => item.type === "brief");
+  if (briefs.length === 0) return items;
+  return [...items.filter((item) => item.type !== "brief"), ...briefs];
+}
+
+/** Jobs and picture cards the store has settled while this chat
+ * still shows them running: the job events that would have settled
+ * them never arrived here, so the store result is applied instead. */
+export function settledJobEvents(
+  state: ChatState,
+  conversationId: string,
+  jobs: { id: string; status: string; resultVersionId: string | null }[],
+): DeliveryEvent[] {
+  const events: DeliveryEvent[] = [];
+  for (const job of jobs) {
+    if (state.finishedJobIds.includes(job.id)) continue;
+    const shown = state.items.some(
+      (item) => item.type === "job" && item.jobId === job.id && !item.done,
+    );
+    if (!shown) continue;
+    if (job.status === "succeeded") {
+      events.push({
+        conversationId,
+        jobId: job.id,
+        kind: {
+          kind: "completed",
+          versionId: job.resultVersionId ?? undefined,
+          opensPodium: false,
+        },
+      });
+    } else if (job.status === "failed" || job.status === "cancelled") {
+      events.push({
+        conversationId,
+        jobId: job.id,
+        kind: {
+          kind: "error",
+          // Stored job errors can be technical; the chat keeps to
+          // plain words (the live event, when it arrives, carries
+          // the specific plain message).
+          message:
+            job.status === "cancelled"
+              ? "That generation was cancelled, so nothing from it will appear later."
+              : "That model could not be made. Your brief is saved — you can try again.",
+        },
+      });
+    }
+  }
+  return events;
+}
+
+/** True while something in this chat is still being made. */
+export function hasWorkInFlight(state: ChatState): boolean {
+  return state.items.some(
+    (item) =>
+      (item.type === "job" && !item.done) ||
+      (item.type === "imageCard" && item.card.state === "creating"),
+  );
 }

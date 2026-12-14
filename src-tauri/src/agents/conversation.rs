@@ -1830,6 +1830,10 @@ impl ConversationCore {
     }
 
     fn fail_image_card(&self, card: &ImageCard, message: &str) -> ImageCard {
+        crate::diag::log(
+            "picture",
+            &format!("picture card {} could not be made: {message}", card.id),
+        );
         let mut failed = card.clone();
         failed.state = "failed".to_string();
         failed.stage = "That picture could not be made".to_string();

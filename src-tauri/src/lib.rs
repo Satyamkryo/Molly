@@ -19,6 +19,7 @@
 pub mod adapters;
 pub mod agents;
 pub mod clock;
+pub mod diag;
 pub mod inspector;
 pub mod jobs;
 pub mod models;
@@ -2405,6 +2406,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let store = Store::open_default().expect("could not open Molly's local store");
+            diag::init(store.root().join("logs"));
             // The static asset scope in tauri.conf.json covers the
             // default `$HOME/.molly/**` root; when MOLLY_HOME points
             // the store elsewhere, grant exactly that resolved

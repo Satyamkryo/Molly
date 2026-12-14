@@ -294,12 +294,26 @@ impl OpenAiImageClient {
                              when ready."
                             .to_string());
                     }
+                    crate::diag::log("picture", &format!("image request failed to send: {error}"));
                     return Err(net::plain_transport_error(&error));
                 }
             };
             if !response.status().is_success() {
                 let status = response.status();
-                drop(response);
+                // The chat gets the plain sentence; the local log
+                // gets the service's own words so the cause can be
+                // found (bounded, redacted, never the address).
+                let detail = read_limited_body(response, 16 * 1024, cancelled)
+                    .await
+                    .map(|bytes| crate::diag::body_excerpt(&bytes))
+                    .unwrap_or_else(|_| "(reply unreadable)".to_string());
+                crate::diag::log(
+                    "picture",
+                    &format!(
+                        "image service replied {status} (model: {}): {detail}",
+                        self.model.as_deref().unwrap_or("none chosen")
+                    ),
+                );
                 return Err(net::plain_status_error(status));
             }
             // Bounded JSON read (stops when the limit is crossed
@@ -313,13 +327,29 @@ impl OpenAiImageClient {
             }
             let value: serde_json::Value = match serde_json::from_slice(&body_bytes) {
                 Ok(value) => value,
-                Err(_) => return Err(READ_ERROR.to_string()),
+                Err(_) => {
+                    crate::diag::log(
+                        "picture",
+                        &format!(
+                            "image service reply was not JSON: {}",
+                            crate::diag::body_excerpt(&body_bytes)
+                        ),
+                    );
+                    return Err(READ_ERROR.to_string());
+                }
             };
             let first = value
                 .get("data")
                 .and_then(serde_json::Value::as_array)
                 .and_then(|items| items.first());
             let Some(first) = first else {
+                crate::diag::log(
+                    "picture",
+                    &format!(
+                        "image service reply had no picture in `data`: {}",
+                        crate::diag::body_excerpt(&body_bytes)
+                    ),
+                );
                 return Err(READ_ERROR.to_string());
             };
             if let Some(b64) = first.get("b64_json").and_then(serde_json::Value::as_str) {

@@ -34,7 +34,9 @@ export default function ImageCard({ card, onOpen, onApprove }: Props) {
               : "Reference picture in progress"
         }
       >
-        {card.state === "ready" && card.imageDataUrl ? (
+        {/* A failed revision keeps showing the earlier picture it
+            would have replaced; that version is still there. */}
+        {card.state !== "creating" && card.imageDataUrl ? (
           <img src={card.imageDataUrl} alt="Reference picture of your model" />
         ) : (
           <span
@@ -77,7 +79,7 @@ export default function ImageCard({ card, onOpen, onApprove }: Props) {
                   ? `${stageSentence} Comment on it, or approve this version for the 3D model.`
                   : stageSentence}
         </p>
-        {card.state === "ready" ? (
+        {card.state === "ready" || (card.state === "failed" && card.versionId) ? (
           <div className="reference-actions">
             <button type="button" className="btn" onClick={() => onOpen(card.cardId)}>
               Comment on image

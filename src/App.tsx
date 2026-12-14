@@ -66,7 +66,9 @@ import {
 } from "./agents/chat";
 import {
   chatReducer,
+  hasWorkInFlight,
   initialChatState,
+  settledJobEvents,
   type Brief,
   type DeliveryEvent,
   type Region,
@@ -393,6 +395,106 @@ export default function App() {
     };
   }, [applyDelivery]);
 
+  // --- Live store sync ------------------------------------------------
+  // Job events drive the chat, but the store is the truth. After a
+  // job event lands, and every few seconds while anything in this
+  // chat is still being made, the open chat re-reads its picture
+  // cards, models and jobs from the store, so new versions and
+  // finished models appear without leaving the chat and coming back.
+  const resyncBusyRef = useRef(false);
+  const resyncWorkspace = useCallback(
+    async (ws: string) => {
+      if (!isTauri() || resyncBusyRef.current) return;
+      resyncBusyRef.current = true;
+      try {
+        await refreshAssetsRef.current(ws).catch(() => []);
+        if (workspaceIdRef.current !== ws) return;
+        const cards = await listImageCards(ws);
+        const withVersions = await Promise.all(
+          cards.map(async (c) => ({
+            c,
+            versions: await listImageCardVersions(c.id).catch(() => [] as string[]),
+          })),
+        );
+        if (workspaceIdRef.current !== ws) return;
+        const shownVersion = new Map<string, string | null>();
+        for (const item of chatStateRef.current.items) {
+          if (item.type === "imageCard") shownVersion.set(item.card.cardId, item.card.versionId);
+        }
+        dispatch({
+          type: "cards_synced",
+          cards: withVersions.map(({ c, versions }) => ({
+            cardId: c.id,
+            versionId: c.versionId,
+            state: c.state === "ready" || c.state === "failed" ? c.state : "creating",
+            stage: c.stage,
+            percent: c.progressPercent,
+            versions,
+            approvedVersionId: c.approvedVersionId ?? null,
+            error: c.error ?? null,
+          })),
+        });
+        for (const { c } of withVersions) {
+          const versionId = c.versionId;
+          if (!versionId || shownVersion.get(c.id) === versionId) continue;
+          void getImageData(versionId)
+            .then((url) => {
+              if (workspaceIdRef.current !== ws) return;
+              dispatch({ type: "image_data_loaded", cardId: c.id, versionId, imageDataUrl: url });
+            })
+            .catch(() => {});
+        }
+        const jobs = await listJobs(ws);
+        if (workspaceIdRef.current !== ws) return;
+        for (const event of settledJobEvents(chatStateRef.current, ws, jobs)) {
+          applyDelivery(event);
+        }
+      } catch {
+        // Best effort: the next event or tick tries again.
+      } finally {
+        resyncBusyRef.current = false;
+      }
+    },
+    [applyDelivery],
+  );
+  const resyncRef = useRef(resyncWorkspace);
+  resyncRef.current = resyncWorkspace;
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    void listen<DeliveryEvent>("molly-delivery", (event) => {
+      const delivery = event.payload;
+      if (delivery.kind.kind === "progress") return;
+      if (workspaceIdRef.current !== delivery.conversationId) return;
+      // Settle shortly after the event so the store write it
+      // reports is visible; bursts collapse into one re-read.
+      if (timer) clearTimeout(timer);
+      const ws = delivery.conversationId;
+      timer = setTimeout(() => void resyncRef.current(ws), 400);
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      unlisten?.();
+    };
+  }, []);
+
+  const workInFlight = hasWorkInFlight(chatState);
+  useEffect(() => {
+    if (!workInFlight || !workspaceId) return;
+    const ws = workspaceId;
+    const tick = setInterval(() => void resyncRef.current(ws), 3000);
+    return () => clearInterval(tick);
+  }, [workInFlight, workspaceId]);
+
   const loadConversation = useCallback(
     async (id: string) => {
       const requestId = ++navRequestRef.current;
@@ -436,6 +538,7 @@ export default function App() {
               // picture stays approved (and usable) across reloads,
               // distinct from a newer unapproved revision.
               approvedVersionId: c.approvedVersionId ?? null,
+              error: c.error ?? null,
             })),
           });
           for (const card of cards) {
@@ -1070,6 +1173,40 @@ export default function App() {
     }
   }, [exportOutcome]);
 
+  // Export a finished model straight from its chat card. Like the
+  // podium button, this runs only on the user's own click.
+  const exportFromChat = useCallback(
+    async (versionId: string) => {
+      const ws = workspaceIdRef.current;
+      if (!ws || busy) return;
+      setBusy(true);
+      try {
+        const outcome = await invoke<ExportOutcome>("export_asset_version", {
+          versionId,
+          exactOriginal: false,
+        });
+        setExportOutcome({ fileName: outcome.fileName, path: outcome.record.path });
+        if (workspaceIdRef.current !== ws) return;
+        const folder = outcome.record.path.replace(/[\\/][^\\/]*$/, "");
+        dispatch({
+          type: "notice_added",
+          id: `export-${Date.now()}`,
+          text: `Exported ${outcome.fileName} to ${folder}.`,
+        });
+      } catch (error) {
+        if (workspaceIdRef.current !== ws) return;
+        dispatch({
+          type: "notice_added",
+          id: `export-err-${Date.now()}`,
+          text: `That export didn't work: ${String(error)}`,
+        });
+      } finally {
+        setBusy(false);
+      }
+    },
+    [busy],
+  );
+
   const saveBriefForm = useCallback(
     async (brief: Brief) => {
       const ws = workspaceIdRef.current;
@@ -1685,6 +1822,8 @@ export default function App() {
                   onApproveImage={(versionId) => void approvePicture(versionId)}
                   onCancelJob={(jobId) => void cancelJob(jobId)}
                   onViewVersion={(versionId) => void viewVersionById(versionId)}
+                  onExportVersion={(versionId) => void exportFromChat(versionId)}
+                  exportPending={busy}
                   onOpenSettings={goSettings}
                 />
                 <div className="conversation-composer">{chatComposer}</div>

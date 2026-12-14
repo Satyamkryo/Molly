@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   chatReducer,
+  hasWorkInFlight,
   initialChatState,
+  orderForDisplay,
+  settledJobEvents,
+  type Brief,
   type ChatState,
   type DeliveryEvent,
 } from "./reducer";
@@ -433,5 +437,109 @@ describe("chat reducer delivery invariants", () => {
     const cardItem = state.items.find((i) => i.type === "imageCard");
     expect(cardItem?.type === "imageCard" && cardItem.card.imageDataUrl).toContain("V2");
     expect(state.approvedImageVersionId).toBeNull();
+  });
+});
+
+const sampleBrief: Brief = {
+  title: "Chest",
+  intendedUse: "game prop",
+  mustHaves: [],
+  preferences: [],
+  style: "worn",
+  materials: [],
+  polygonTarget: null,
+};
+
+describe("test-night fixes", () => {
+  it("keeps the brief card last so Make it never scrolls away", () => {
+    let state = chatReducer(initialChatState, { type: "user_sent", id: "u1", text: "a chest" });
+    state = chatReducer(state, { type: "brief_proposed", brief: sampleBrief });
+    state = chatReducer(state, { type: "user_sent", id: "u2", text: "more" });
+    state = chatReducer(state, { type: "token", text: "Sure." });
+    state = chatReducer(state, { type: "delivery", event: cardStarted("card-1") });
+    const shown = orderForDisplay(state.items);
+    expect(shown[shown.length - 1]?.type).toBe("brief");
+    expect(shown.length).toBe(state.items.length);
+  });
+
+  it("syncs store versions into a card in place and keeps its pixels", () => {
+    let state = chatReducer(initialChatState, {
+      type: "delivery",
+      event: cardMoved("card-1", "v1"),
+    });
+    state = chatReducer(state, {
+      type: "image_data_loaded",
+      cardId: "card-1",
+      versionId: "v1",
+      imageDataUrl: "data:v1",
+    });
+    state = chatReducer(state, {
+      type: "cards_synced",
+      cards: [
+        {
+          cardId: "card-1",
+          versionId: "v1",
+          state: "ready",
+          stage: "Reference image ready",
+          percent: null,
+          versions: ["v1", "v0"],
+          approvedVersionId: null,
+          error: null,
+        },
+        {
+          cardId: "card-2",
+          versionId: "w1",
+          state: "ready",
+          stage: "Reference image ready",
+          percent: null,
+          versions: ["w1"],
+          approvedVersionId: null,
+          error: null,
+        },
+      ],
+    });
+    const cards = state.items.flatMap((i) => (i.type === "imageCard" ? [i.card] : []));
+    expect(cards.map((c) => c.cardId)).toEqual(["card-1", "card-2"]);
+    expect(cards[0]?.imageDataUrl).toBe("data:v1");
+    expect(cards[0]?.versions).toEqual(["v1", "v0"]);
+    expect(cards[1]?.imageDataUrl).toBeNull();
+  });
+
+  it("keeps a failed card's reason across a reload", () => {
+    const state = chatReducer(initialChatState, {
+      type: "cards_loaded",
+      cards: [
+        {
+          cardId: "card-1",
+          versionId: null,
+          state: "failed",
+          stage: "That picture could not be made",
+          percent: null,
+          error: "That service couldn't use the request (it replied 400 Bad Request).",
+        },
+      ],
+    });
+    const card = state.items[0];
+    expect(card?.type === "imageCard" && card.card.error).toContain("400");
+  });
+
+  it("settles a running job card from the store when its event never arrived", () => {
+    let state = chatReducer(initialChatState, {
+      type: "delivery",
+      event: { conversationId: "ws", jobId: "job-1", kind: { kind: "jobStarted", stage: "x" } },
+    });
+    expect(hasWorkInFlight(state)).toBe(true);
+    const events = settledJobEvents(state, "ws", [
+      { id: "job-1", status: "succeeded", resultVersionId: "m3" },
+      { id: "job-other", status: "failed", resultVersionId: null },
+    ]);
+    expect(events).toHaveLength(1);
+    for (const event of events) state = chatReducer(state, { type: "delivery", event });
+    const job = state.items[0];
+    expect(job?.type === "job" && job.done && job.versionId).toBe("m3");
+    expect(hasWorkInFlight(state)).toBe(false);
+    expect(settledJobEvents(state, "ws", [
+      { id: "job-1", status: "succeeded", resultVersionId: "m3" },
+    ])).toHaveLength(0);
   });
 });

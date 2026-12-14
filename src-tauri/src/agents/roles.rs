@@ -827,8 +827,25 @@ pub fn main_chat_system_messages(manifests: &[crate::tools::ToolManifest]) -> Ve
          words which model you will use from now on; when you add a \
          connection, say it still needs its key added in Settings.\n",
     );
+    prompt.push_str(MAIN_CHAT_BUTTONS_RULE);
     vec![ChatMessage::system(&prompt)]
 }
+
+/// What chat can and cannot start. Typing never starts a picture,
+/// a 3D model or an export: only the user's own button presses do.
+/// Without this Molly would promise work ("making it now") that a
+/// chat message can never begin.
+pub const MAIN_CHAT_BUTTONS_RULE: &str = "\nWhat starts work: chatting never starts a picture, \
+     a 3D model or an export by itself. You keep the brief up to date from the \
+     conversation, and the user starts the work with buttons: \"Make it\" on the \
+     brief card makes the 3D model, \"Create a reference picture first\" on the \
+     brief card makes a picture, \"Comment on image\" on a picture asks for a \
+     revised version of that exact picture, and \"Export GLB\" on a finished \
+     model saves the file. Never say that you are making, drawing, generating, \
+     revising or exporting something, or that it is already underway, because of \
+     a chat message. When the user asks for one of these, say the brief is ready \
+     (or what it still needs) and tell them which button to press. Only describe \
+     work as running or finished when a card in the chat shows it.\n";
 
 #[cfg(test)]
 mod tests {
@@ -1300,5 +1317,19 @@ mod tests {
             GenerationPath::TextTo3d
         );
         let _ = provider;
+    }
+
+    #[test]
+    fn main_chat_prompt_says_only_buttons_start_work() {
+        let messages = main_chat_system_messages(&[]);
+        let prompt = &messages[0].content;
+        for needle in [
+            "\"Make it\"",
+            "\"Create a reference picture first\"",
+            "\"Export GLB\"",
+            "Never say that you are making",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle}");
+        }
     }
 }
