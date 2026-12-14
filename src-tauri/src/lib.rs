@@ -2388,6 +2388,14 @@ pub fn run() {
                     recovered.len()
                 );
             }
+            // A picture card still "creating" at launch lost its
+            // worker when the app closed: mark it failed so it does
+            // not show a placeholder forever.
+            match store.fail_interrupted_image_cards(clock::system_now_ms()) {
+                Ok(0) => {}
+                Ok(count) => eprintln!("picture recovery: {count} interrupted picture card(s)"),
+                Err(error) => eprintln!("picture recovery failed: {error}"),
+            }
             // Crash recovery for review images: sweep any temporary
             // six-view pictures left by an interrupted run. Real
             // asset blobs live elsewhere and are untouched.

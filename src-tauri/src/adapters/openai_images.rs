@@ -126,7 +126,10 @@ const DIAGNOSTIC_PREFIX_BYTES: usize = 16 * 1024;
 /// `limit` and keeps what it already has (a large or endless body
 /// still yields its opening words), gives up after `deadline`, and
 /// stops on cancellation. Never fails — an empty prefix just logs
-/// as an empty reply.
+/// as an empty reply. When the capture stops before the end of the
+/// body (limit, deadline, read error or cancellation), the trailing
+/// run of token characters is dropped: it may be the first part of
+/// a key that whole-value masking could no longer recognise.
 async fn read_error_prefix(
     mut response: reqwest::Response,
     limit: usize,
@@ -134,6 +137,7 @@ async fn read_error_prefix(
     cancelled: &AtomicBool,
 ) -> Vec<u8> {
     let mut buf = Vec::new();
+    let mut complete = false;
     let read = async {
         loop {
             tokio::select! {
@@ -147,13 +151,31 @@ async fn read_error_prefix(
                             return;
                         }
                     }
-                    _ => return,
+                    Ok(None) => {
+                        complete = true;
+                        return;
+                    }
+                    Err(_) => return,
                 },
             }
         }
     };
     let _ = tokio::time::timeout(deadline, read).await;
+    if !complete {
+        drop_trailing_fragment(&mut buf);
+    }
     buf
+}
+
+/// Removes the run of token-like bytes at the end of a cut-short
+/// capture (letters, digits and the characters keys are made of).
+fn drop_trailing_fragment(buf: &mut Vec<u8>) {
+    let is_token = |b: u8| {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=' | b'%')
+    };
+    while buf.last().is_some_and(|&b| is_token(b)) {
+        buf.pop();
+    }
 }
 
 /// Bounded body read: stops when `limit` is crossed instead of
@@ -262,9 +284,20 @@ impl OpenAiImageClient {
     /// (nothing reached the service); statuses never retry and
     /// never echo a body. Cancellation is honoured before, during
     /// and between attempts.
-    /// Values that must never reach the log: the configured key.
-    fn secret_values(&self) -> Vec<&str> {
-        self.api_key.as_deref().into_iter().collect()
+    /// Values that must never reach the log: the configured key and
+    /// any credential carried in the address's query (`?key=…`),
+    /// both as written and decoded.
+    fn secret_values(&self) -> Vec<String> {
+        let mut values: Vec<String> = self.api_key.iter().cloned().collect();
+        values.extend(net::credential_query_values(&self.base_url));
+        values
+    }
+
+    /// [`Self::secret_values`] scrubbed from `text`.
+    fn scrub(&self, text: &str) -> String {
+        let secrets = self.secret_values();
+        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        crate::diag::scrub(text, &refs)
     }
 
     /// A reply excerpt for the log, with the configured key masked
@@ -272,7 +305,7 @@ impl OpenAiImageClient {
     /// a recognisable piece of it behind) and then scrubbed.
     fn log_excerpt(&self, bytes: &[u8]) -> String {
         let text = String::from_utf8_lossy(bytes);
-        let masked = crate::diag::scrub(&text, &self.secret_values());
+        let masked = self.scrub(&text);
         crate::diag::body_excerpt(masked.as_bytes())
     }
 
@@ -350,10 +383,7 @@ impl OpenAiImageClient {
                     }
                     crate::diag::log(
                         "picture",
-                        &crate::diag::scrub(
-                            &format!("image request failed to send: {error}"),
-                            &self.secret_values(),
-                        ),
+                        &self.scrub(&format!("image request failed to send: {error}")),
                     );
                     return Err(net::plain_transport_error(&error));
                 }
@@ -495,7 +525,8 @@ mod tests {
 
     /// A service that sends error headers, the start of a body far
     /// larger than the diagnostic limit, then stalls.
-    async fn stalling_error_server(prefix: &'static str) -> String {
+    async fn stalling_error_server(prefix: &str) -> String {
+        let prefix = prefix.to_string();
         use tokio::io::AsyncWriteExt as _;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -530,6 +561,14 @@ mod tests {
         // cut at the limit.
         assert_eq!(prefix, b"{\"error\":\"model ".to_vec());
 
+        // A key cut by the limit is dropped, not logged in part.
+        let body = format!("{}lowercaseplainkeyvalue1", " ".repeat(40));
+        let url = stalling_error_server(&body).await;
+        let response = reqwest::Client::new().get(&url).send().await.expect("send");
+        let prefix = read_error_prefix(response, 60, Duration::from_millis(300), &cancelled).await;
+        assert!(!String::from_utf8_lossy(&prefix).contains("lowercaseplain"));
+        assert_eq!(prefix, vec![b' '; 40]);
+
         let url = stalling_error_server("{\"error\":\"x\"").await;
         let response = reqwest::Client::new().get(&url).send().await.expect("send");
         let started = std::time::Instant::now();
@@ -552,6 +591,17 @@ mod tests {
         let excerpt = client.log_excerpt(br#"{"error":"bad key lowercaseplainkeyvalue1"}"#);
         assert!(!excerpt.contains("lowercaseplainkeyvalue1"), "{excerpt}");
         assert!(excerpt.contains("bad key"), "{excerpt}");
+
+        // Address-only credentials are masked too, as written and decoded.
+        let client = OpenAiImageClient::new(
+            "https://service.example/v1?key=lowercase%2Fplainkey&mode=fast",
+            None,
+            None,
+        );
+        let excerpt =
+            client.log_excerpt(br#"{"error":"lowercase/plainkey or lowercase%2Fplainkey"}"#);
+        assert!(!excerpt.contains("plainkey"), "{excerpt}");
+        assert!(excerpt.contains("error"), "{excerpt}");
     }
 
     #[tokio::test]

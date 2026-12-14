@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { followScrollTarget, isNearBottom, THINKING_LABELS } from "./Conversation";
+import { followScrollTarget, isFollowing, isNearBottom, THINKING_LABELS } from "./Conversation";
 
 describe("transcript auto-scroll", () => {
   it("follows new content only while the reader is at the latest message", () => {
@@ -37,6 +37,21 @@ describe("follow target with a pinned brief", () => {
     const target = followScrollTarget(3000, 600, 1500);
     expect(target).toBeLessThan(1500);
     expect(target + 600).toBeGreaterThan(1500);
+  });
+
+  it("stops following when the reader scrolls into a tall brief", () => {
+    // Height 3000, window 600, reply ends at 1500: target 1110.
+    const target = followScrollTarget(3000, 600, 1500);
+    expect(isFollowing(3000, target, 600, target)).toBe(true);
+    expect(isFollowing(3000, target + 40, 600, target)).toBe(true);
+    // Down into the brief, or at its end: the reader took over.
+    expect(isFollowing(3000, 1800, 600, target)).toBe(false);
+    expect(isFollowing(3000, 2400, 600, target)).toBe(false);
+    // Up into earlier messages: also left alone.
+    expect(isFollowing(3000, 400, 600, target)).toBe(false);
+    // No tall brief: near the bottom is following, as before.
+    expect(isFollowing(3000, 2350, 600, 2400)).toBe(true);
+    expect(isFollowing(3000, 1000, 600, 2400)).toBe(false);
   });
 
   it("never goes below zero", () => {

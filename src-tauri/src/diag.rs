@@ -79,22 +79,30 @@ pub fn scrub(text: &str, secrets: &[&str]) -> String {
 }
 
 /// Replaces `http://…` and `https://…` up to the next space, quote
-/// or bracket with "(address)".
+/// or bracket with "(address)". One forward pass: the text is
+/// lowercased once (ASCII lowercasing keeps byte offsets) and the
+/// search moves on from where the last address ended.
 fn strip_urls(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let next = [lower.find("http://"), lower.find("https://")]
-            .into_iter()
-            .flatten()
-            .min();
-        let Some(start) = next else {
-            out.push_str(rest);
-            return out;
+    let mut pos = 0;
+    while pos < text.len() {
+        let Some(found) = lower[pos..].find("http") else {
+            break;
         };
-        out.push_str(&rest[..start]);
-        let tail = &rest[start..];
+        let start = pos + found;
+        let after = &lower[start + 4..];
+        let scheme_len = if after.starts_with("://") {
+            7
+        } else if after.starts_with("s://") {
+            8
+        } else {
+            out.push_str(&text[pos..start + 4]);
+            pos = start + 4;
+            continue;
+        };
+        out.push_str(&text[pos..start]);
+        let tail = &text[start + scheme_len..];
         let end = tail
             .char_indices()
             .find(|(_, c)| {
@@ -103,8 +111,12 @@ fn strip_urls(text: &str) -> String {
             .map(|(i, _)| i)
             .unwrap_or(tail.len());
         out.push_str("(address)");
-        rest = &tail[end..];
+        pos = start + scheme_len + end;
     }
+    if pos < text.len() {
+        out.push_str(&text[pos..]);
+    }
+    out
 }
 
 /// Runs the shared redactor over each run of token characters on its
@@ -186,6 +198,20 @@ mod tests {
         let odd_key = "plainlowercasekeyvalue";
         let scrubbed = scrub(&format!("{{\"detail\":\"{odd_key}\"}}"), &[odd_key]);
         assert!(!scrubbed.contains(odd_key), "{scrubbed}");
+    }
+
+    #[test]
+    fn many_addresses_are_stripped_in_one_pass() {
+        assert_eq!(
+            strip_urls("see HTTPS://A.test/x and http://b.test, httpd stays"),
+            "see (address) and (address) httpd stays"
+        );
+        assert_eq!(strip_urls("ends with http"), "ends with http");
+        let body = "\"http://a \"".repeat(200_000);
+        let started = std::time::Instant::now();
+        let out = strip_urls(&body);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(out.matches("(address)").count(), 200_000);
     }
 
     #[test]

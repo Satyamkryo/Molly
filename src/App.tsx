@@ -145,7 +145,13 @@ function seedToScreen(seed: SeedScreen | null): { screen: Screen; tab: SettingsT
 }
 
 /** App actions that move the user to another screen or chat. */
-const NAVIGATION_ACTIONS = new Set(["open_settings", "open_gallery", "new_chat"]);
+const NAVIGATION_ACTIONS = new Set([
+  "open_settings",
+  "open_gallery",
+  "new_chat",
+  // Also opens Settings on the new connection.
+  "add_connection",
+]);
 
 export default function App() {
   const seed = useMemo(() => screenSeed(), []);
@@ -336,15 +342,40 @@ export default function App() {
   const refreshAssetsRef = useRef<
     (id: string, options?: { keepOpen?: boolean }) => Promise<AssetBundle[]>
   >(async () => []);
-  const refreshAssets = useCallback(async (id: string, options?: { keepOpen?: boolean }) => {
-    const result = await invoke<AssetBundle[]>("list_assets", { workspaceId: id });
-    // A refresh that resolves after the user switched elsewhere
-    // must not overwrite the visible workspace's asset data.
-    if (workspaceIdRef.current !== id) return result;
+  // Every asset read is numbered. Only the newest read may replace
+  // the asset data: an older read that resolves late (for example a
+  // background poll begun before a delivery) would otherwise put
+  // back data from before the newest version existed. A superseded
+  // read hands its caller the newest read's result instead, when
+  // that read is for the same workspace.
+  const assetsSeqRef = useRef(0);
+  const assetsLatestRef = useRef<{
+    seq: number;
+    id: string;
+    promise: Promise<AssetBundle[]>;
+  } | null>(null);
+  const refreshAssets = useCallback((id: string, options?: { keepOpen?: boolean }) => {
+    const seq = ++assetsSeqRef.current;
+    const promise = (async (): Promise<AssetBundle[]> => {
+      const result = await invoke<AssetBundle[]>("list_assets", { workspaceId: id });
+      const latest = assetsLatestRef.current;
+      if (latest && latest.seq !== seq) {
+        return latest.id === id ? latest.promise.catch(() => result) : result;
+      }
+      // A refresh that resolves after the user switched elsewhere
+      // must not overwrite the visible workspace's asset data.
+      if (workspaceIdRef.current !== id) return result;
+      applyAssets(result, options?.keepOpen ?? false);
+      return result;
+    })();
+    assetsLatestRef.current = { seq, id, promise };
+    return promise;
+  }, []);
+  function applyAssets(result: AssetBundle[], keepOpen: boolean) {
     setBundles(result);
     dispatchPodium({
       type: "assets_loaded",
-      keepOpen: options?.keepOpen ?? false,
+      keepOpen,
       versions: result.flatMap((bundle) =>
         bundle.versions
           .filter((v) => v.kind === "glb")
@@ -357,8 +388,7 @@ export default function App() {
           })),
       ),
     });
-    return result;
-  }, []);
+  }
   refreshAssetsRef.current = refreshAssets;
 
   useEffect(() => {
@@ -427,6 +457,12 @@ export default function App() {
       }
       if (resyncBusyRef.current) return;
       resyncBusyRef.current = true;
+      // The workspace id alone does not identify this read: leaving
+      // and reselecting the same chat resets its event counters, so
+      // a snapshot from before that must be dropped too.
+      const navAtStart = navRequestRef.current;
+      const stale = () =>
+        workspaceIdRef.current !== ws || navRequestRef.current !== navAtStart;
       const heldForReply = () => {
         if (!chatStateRef.current.replyStreaming) return false;
         resyncPendingRef.current = ws;
@@ -435,7 +471,7 @@ export default function App() {
       try {
         // Background refresh: never reopens a collapsed podium.
         await refreshAssetsRef.current(ws, { keepOpen: true }).catch(() => []);
-        if (workspaceIdRef.current !== ws) return;
+        if (stale()) return;
         // Noted before the read: live card events after this point
         // are newer than the snapshot (see `cardEventSeq`).
         const readSeq = chatStateRef.current.eventSeq;
@@ -446,7 +482,7 @@ export default function App() {
             versions: await listImageCardVersions(c.id).catch(() => [] as string[]),
           })),
         );
-        if (workspaceIdRef.current !== ws || heldForReply()) return;
+        if (stale() || heldForReply()) return;
         const shownVersion = new Map<string, string | null>();
         for (const item of chatStateRef.current.items) {
           if (item.type === "imageCard") shownVersion.set(item.card.cardId, item.card.versionId);
@@ -470,13 +506,13 @@ export default function App() {
           if (!versionId || shownVersion.get(c.id) === versionId) continue;
           void getImageData(versionId)
             .then((url) => {
-              if (workspaceIdRef.current !== ws) return;
+              if (stale()) return;
               dispatch({ type: "image_data_loaded", cardId: c.id, versionId, imageDataUrl: url });
             })
             .catch(() => {});
         }
         const jobs = await listJobs(ws);
-        if (workspaceIdRef.current !== ws || heldForReply()) return;
+        if (stale() || heldForReply()) return;
         for (const event of settledJobEvents(chatStateRef.current, ws, jobs)) {
           applyDelivery(event);
         }
@@ -1059,13 +1095,18 @@ export default function App() {
       // out so it never delays Molly's answer. The core redacts the
       // message first and falls back to the plain first-message
       // title, so a pasted secret can never become a chat name.
+      // Only a reply that was admitted and answered asks the chat
+      // service for a title; when the reply never ran (refused,
+      // over budget, failed), the chat is named locally from the
+      // stored, already-redacted first message and nothing is sent.
       let titleStarted = false;
-      const nameChat = () => {
+      const nameChat = (askService: boolean) => {
         if (!isFirstTurn || titleStarted) return;
         titleStarted = true;
         void (async () => {
           let title = "";
           try {
+            if (!askService) throw new Error("named locally");
             title = (await suggestChatTitle(wsId, text)).trim();
           } catch {
             try {
@@ -1093,9 +1134,10 @@ export default function App() {
           },
           () => {
             endReply();
-            nameChat();
+            nameChat(true);
           },
         );
+        nameChat(true);
         if (!stillSelected()) return;
         if (dto.brief) {
           dispatch({ type: "brief_proposed", brief: dto.brief });
@@ -1133,9 +1175,14 @@ export default function App() {
           const navigates = NAVIGATION_ACTIONS.has(dto.appAction.action);
           if (!navigates || turnSeqRef.current === turnId) {
             void applyAppAction(dto.appAction);
+          } else if (dto.appAction.action === "add_connection") {
+            // The consented connection exists; show it in the lists
+            // without moving the user off their newer message.
+            void loadProfiles();
           }
         }
       } catch (error) {
+        nameChat(false);
         if (!stillSelected()) return;
         const message = String(error);
         dispatch({
@@ -1146,13 +1193,12 @@ export default function App() {
         });
       } finally {
         endReply();
-        nameChat();
         // First send makes the chat listable; refresh counts even
         // if the user already switched away mid-turn.
         if (isFirstTurn) void refreshWorkspaces();
       }
     },
-    [clearDraft, renameWorkspace, refreshWorkspaces],
+    [clearDraft, renameWorkspace, refreshWorkspaces, loadProfiles],
   );
 
   const sendChat = useCallback(async () => {
@@ -1220,12 +1266,14 @@ export default function App() {
   const exportVersion = useCallback(
     async (version: AssetVersion, exactOriginal = false) => {
       if (busy) return;
+      const ws = workspaceIdRef.current;
       setBusy(true);
       try {
         const outcome = await invoke<ExportOutcome>("export_asset_version", {
           versionId: version.id,
           exactOriginal,
         });
+        if (workspaceIdRef.current !== ws) return;
         setExportOutcome({ fileName: outcome.fileName, path: outcome.record.path });
         dispatchPodium({ type: "set_open", open: true });
       } catch (error) {
@@ -1258,8 +1306,10 @@ export default function App() {
           versionId,
           exactOriginal: false,
         });
-        setExportOutcome({ fileName: outcome.fileName, path: outcome.record.path });
+        // Feedback belongs to the chat it was asked from: a chat the
+        // user moved to meanwhile must not show it.
         if (workspaceIdRef.current !== ws) return;
+        setExportOutcome({ fileName: outcome.fileName, path: outcome.record.path });
         const folder = outcome.record.path.replace(/[\\/][^\\/]*$/, "");
         dispatch({
           type: "notice_added",

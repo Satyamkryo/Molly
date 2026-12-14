@@ -59,6 +59,25 @@ export function followScrollTarget(
   return Math.min(bottom, keepReplyInView);
 }
 
+/**
+ * Whether the reader is still following after a scroll. With no tall
+ * brief the follow point is the bottom, and anywhere near it counts.
+ * With one, the follow point sits above the bottom, and only being
+ * near it counts — in either direction — so scrolling up to earlier
+ * messages *or down into the brief* stops the view from jumping back.
+ */
+export function isFollowing(
+  scrollHeight: number,
+  scrollTop: number,
+  clientHeight: number,
+  target: number,
+  threshold = STICK_THRESHOLD,
+): boolean {
+  const bottom = Math.max(0, scrollHeight - clientHeight);
+  if (target >= bottom) return isNearBottom(scrollHeight, scrollTop, clientHeight, threshold);
+  return Math.abs(scrollTop - target) <= threshold;
+}
+
 /** Molly's "thinking" row: a breathing mark and a softly cycling label. */
 function ThinkingIndicator() {
   const [index, setIndex] = useState(0);
@@ -142,11 +161,12 @@ export default function Conversation(props: Props) {
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    // Still following when at (or past) the follow point, or at the
-    // very end; scrolled up to read earlier messages otherwise.
-    stickRef.current =
-      isNearBottom(el.scrollHeight, el.scrollTop, el.clientHeight) ||
-      el.scrollTop >= targetRef.current - STICK_THRESHOLD;
+    stickRef.current = isFollowing(
+      el.scrollHeight,
+      el.scrollTop,
+      el.clientHeight,
+      targetRef.current,
+    );
   };
 
   const renderItem = (item: ChatItem) => {
