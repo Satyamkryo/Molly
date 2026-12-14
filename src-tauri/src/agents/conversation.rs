@@ -924,7 +924,14 @@ pub struct ConversationCore {
     /// next card read, so a card never stays "creating" with no
     /// worker behind it while the app is running.
     unsaved_failures: Arc<Mutex<HashMap<String, ImageCard>>>,
+    /// The chat connection that answered each conversation's latest
+    /// reply. A chat title is asked of that same connection only, so
+    /// switching connections in Settings mid-reply never sends the
+    /// first message to a service that did not answer it.
+    reply_providers: Arc<Mutex<HashMap<String, ResolvedProvider>>>,
 }
+
+type ResolvedProvider = (Arc<dyn ChatStreamProvider>, String);
 
 /// Per-conversation brief-update lock map (see `ConversationCore::brief_locks`).
 type BriefLocks = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
@@ -958,6 +965,7 @@ impl ConversationCore {
             connection_status: Mutex::new(None),
             brief_locks: Arc::new(Mutex::new(HashMap::new())),
             unsaved_failures: Arc::new(Mutex::new(HashMap::new())),
+            reply_providers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1200,16 +1208,40 @@ impl ConversationCore {
             let (clean_text, _) = redact_secrets(&first_text);
             return Ok(fallback_chat_title(&clean_text));
         }
-        Ok(self.title_from_text(workspace_id, &first_text).await)
+        // Only the connection that answered this chat is asked; none
+        // recorded (e.g. after a restart) means the plain title.
+        let answered_by = self
+            .reply_providers
+            .lock()
+            .expect("reply providers lock")
+            .get(workspace_id)
+            .cloned();
+        let Some(answered_by) = answered_by else {
+            let (clean_text, _) = redact_secrets(&first_text);
+            return Ok(fallback_chat_title(&clean_text));
+        };
+        Ok(self
+            .title_with(workspace_id, &first_text, Some(answered_by))
+            .await)
     }
 
+    #[cfg(test)]
     async fn title_from_text(&self, workspace_id: &str, user_text: &str) -> String {
+        self.title_with(workspace_id, user_text, None).await
+    }
+
+    async fn title_with(
+        &self,
+        workspace_id: &str,
+        user_text: &str,
+        provider: Option<ResolvedProvider>,
+    ) -> String {
         let (clean_text, _) = redact_secrets(user_text);
         let fallback = fallback_chat_title(&clean_text);
         if clean_text.trim().is_empty() {
             return fallback;
         }
-        let Some((provider, model_name)) = self.provider() else {
+        let Some((provider, model_name)) = provider.or_else(|| self.provider()) else {
             return fallback;
         };
         let blocked = if model_name.trim().is_empty() {
@@ -1297,6 +1329,13 @@ impl ConversationCore {
                     .to_string(),
             );
         };
+        self.reply_providers
+            .lock()
+            .expect("reply providers lock")
+            .insert(
+                workspace_id.to_string(),
+                (provider.clone(), model_name.clone()),
+            );
 
         // Main Chat holds the highest scheduler priority.
         let scope = TokenScope {
@@ -2004,7 +2043,8 @@ impl ConversationCore {
 
     /// Saves again any picture-card failure the store refused
     /// earlier. A card that changed since (a newer write landed) is
-    /// left as it is. Called before cards are read.
+    /// left as it is, decided inside the store write itself. Called
+    /// before cards are read.
     pub fn save_pending_card_failures(&self) {
         let pending: Vec<ImageCard> = self
             .unsaved_failures
@@ -2014,11 +2054,9 @@ impl ConversationCore {
             .cloned()
             .collect();
         for failed in pending {
-            let newer = matches!(
-                self.store.get_image_card(&failed.id),
-                Ok(Some(stored)) if stored.updated_at_ms > failed.updated_at_ms
-            );
-            if newer || self.store.upsert_image_card(&failed).is_ok() {
+            // Checked and written in one store step: a newer write
+            // (a revision begun meanwhile) is never overwritten.
+            if self.store.upsert_image_card_unless_newer(&failed).is_ok() {
                 self.unsaved_failures
                     .lock()
                     .expect("unsaved failures lock")
@@ -3927,10 +3965,22 @@ mod tests {
         let title = h.core.suggest_title(&h.workspace_id).await.expect("title");
         assert_eq!(title, "make a low poly fox");
         assert_eq!(chat.chat_request_count().await, 0);
-        // Once Molly's reply is saved, the stored message is named.
+        // A saved reply, but no connection recorded as having answered
+        // it (as after a restart): plain title, nothing sent.
         h.store
             .insert_message(&h.workspace_id, "assistant", "Here is a brief.")
             .expect("reply");
+        let title = h.core.suggest_title(&h.workspace_id).await.expect("title");
+        assert_eq!(title, "make a low poly fox");
+        assert_eq!(chat.chat_request_count().await, 0);
+        // The connection that answered is recorded: it, and only it,
+        // is asked for the name.
+        let answered = h.core.provider().expect("provider");
+        h.core
+            .reply_providers
+            .lock()
+            .expect("lock")
+            .insert(h.workspace_id.clone(), answered);
         let title = h.core.suggest_title(&h.workspace_id).await.expect("title");
         assert!(!title.trim().is_empty());
         assert_eq!(chat.chat_request_count().await, 1);

@@ -43,6 +43,16 @@ use std::time::Instant;
 /// `Store::claim_instance_lock`).
 static INSTANCE_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 
+/// Marks picture cards left "creating" before `before_ms` as
+/// interrupted (see `Store::fail_interrupted_image_cards`).
+fn recover_interrupted_pictures(store: &Store, before_ms: i64) {
+    match store.fail_interrupted_image_cards(before_ms, clock::system_now_ms()) {
+        Ok(0) => {}
+        Ok(count) => eprintln!("picture recovery: {count} interrupted picture card(s)"),
+        Err(error) => eprintln!("picture recovery failed: {error}"),
+    }
+}
+
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::Manager;
@@ -2358,6 +2368,18 @@ fn get_llm_token_budget(state: tauri::State<'_, AppState>) -> Option<i64> {
 
 pub fn run() {
     tauri::Builder::default()
+        // One copy of Molly at a time: opening it again brings the
+        // running window forward instead of starting a second copy
+        // that would share (and race on) the same local store. Must
+        // be the first plugin registered.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            use tauri::Manager as _;
+            if let Some(window) = app.webview_windows().values().next() {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let store = Store::open_default().expect("could not open Molly's local store");
@@ -2396,18 +2418,37 @@ pub fn run() {
             // worker when the app closed: mark it failed so it does
             // not show a placeholder forever. Only when this copy is
             // the only one running: another copy's pictures are live.
+            let started_ms = clock::system_now_ms();
             match store.claim_instance_lock() {
-                Some(lock) => {
+                Ok(Some(lock)) => {
                     let _ = INSTANCE_LOCK.set(lock);
-                    match store.fail_interrupted_image_cards(clock::system_now_ms()) {
-                        Ok(0) => {}
-                        Ok(count) => {
-                            eprintln!("picture recovery: {count} interrupted picture card(s)")
-                        }
-                        Err(error) => eprintln!("picture recovery failed: {error}"),
-                    }
+                    recover_interrupted_pictures(&store, started_ms);
                 }
-                None => eprintln!("picture recovery skipped: another copy of Molly is running"),
+                Ok(None) => {
+                    // Another copy holds the folder (only possible past
+                    // the single-instance check, e.g. a different build
+                    // sharing it). Its pictures are live: wait for it
+                    // to close, then recover only what was left before
+                    // this copy started, never this copy's own work.
+                    eprintln!("picture recovery waits: another copy of Molly is running");
+                    let store = store.clone();
+                    std::thread::spawn(move || loop {
+                        std::thread::sleep(std::time::Duration::from_secs(30));
+                        match store.claim_instance_lock() {
+                            Ok(Some(lock)) => {
+                                let _ = INSTANCE_LOCK.set(lock);
+                                recover_interrupted_pictures(&store, started_ms);
+                                return;
+                            }
+                            Ok(None) => continue,
+                            Err(error) => {
+                                eprintln!("picture recovery skipped: {error}");
+                                return;
+                            }
+                        }
+                    });
+                }
+                Err(error) => eprintln!("picture recovery skipped: {error}"),
             }
             // Crash recovery for review images: sweep any temporary
             // six-view pictures left by an interrupted run. Real
