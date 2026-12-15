@@ -2024,6 +2024,9 @@ export default function App() {
       className={[
         "app-shell",
         podiumFull ? "podium-full" : "",
+        // The podium is beside the chat: the sidebar's width cap
+        // keeps room for it only then (see .podium-visible).
+        screen === "chat" && podiumOpen && !podiumFull ? "podium-visible" : "",
       ]
         .filter(Boolean)
         .join(" ")}

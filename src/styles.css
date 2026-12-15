@@ -212,8 +212,13 @@ button:disabled {
   width: 52px;
 }
 /* A wide saved sidebar gives way on mid-size windows, so the chat
-   (420px) and the podium (320px) still fit beside it. */
+   (420px) still fits beside it, plus the podium (320px) when the
+   podium is showing. With the podium closed the sidebar can reach
+   its full 480px wherever the chat still fits. */
 .sidebar:not(.sidebar-collapsed) {
+  max-width: max(220px, calc(100vw - 440px));
+}
+.app-shell.podium-visible .sidebar:not(.sidebar-collapsed) {
   max-width: max(220px, calc(100vw - 780px));
 }
 
