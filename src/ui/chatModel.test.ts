@@ -3,6 +3,7 @@ import {
   chatTitleFromUserText,
   hasConnectedChatModel,
   selectChatProfile,
+  startupChatId,
   type ChatProfileLike,
 } from "./chatModel";
 
@@ -61,5 +62,22 @@ describe("home banner rule: only a connected chat model dismisses it", () => {
 
   it("whitespace-only model ids do not count as connected", () => {
     expect(hasConnectedChatModel([chat("p1", "   ")], null)).toBe(false);
+  });
+});
+
+describe("startup chat", () => {
+  const chats = [
+    { id: "empty", messageCount: 0 },
+    { id: "started", messageCount: 3 },
+  ];
+
+  it("always starts on the home screen", () => {
+    expect(startupChatId(chats, null)).toBeNull();
+    expect(startupChatId([], null)).toBeNull();
+  });
+
+  it("opens the first started chat only for a dev screenshot seed", () => {
+    expect(startupChatId(chats, "conversation")).toBe("started");
+    expect(startupChatId([{ id: "empty", messageCount: 0 }], "podium")).toBeNull();
   });
 });

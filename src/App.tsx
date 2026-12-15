@@ -14,6 +14,7 @@ import Appearance from "./settings/Appearance";
 import Podium from "./podium/Podium";
 import Sidebar, { type SidebarScreen } from "./ui/Sidebar";
 import ResizeHandle, {
+  limitToChatRoom,
   loadPanelWidths,
   savePanelWidths,
   PODIUM_WIDTH_DEFAULT,
@@ -31,7 +32,7 @@ import Gallery, {
   type GalleryImageItem,
   type GalleryItem,
 } from "./ui/Gallery";
-import { chatTitleFromUserText, selectChatProfile } from "./ui/chatModel";
+import { chatTitleFromUserText, selectChatProfile, startupChatId } from "./ui/chatModel";
 import Conversation from "./chat/Conversation";
 import ImageModal from "./chat/ImageModal";
 import { PanelIcon, CubeIcon } from "./ui/icons";
@@ -694,7 +695,7 @@ export default function App() {
   }, [pendingCardVersionId, chatState.items]);
 
   // First load: workspaces. No workspace is created up front —
-  // with no started chat the app opens on the home surface, and a
+  // the app always opens on the home surface, and a
   // chat only comes into being (and appears in the sidebar) when
   // its first message is sent.
   useEffect(() => {
@@ -719,7 +720,10 @@ export default function App() {
         const list = await invoke<Workspace[]>("list_workspaces");
         if (!startupCurrent(null)) return;
         setWorkspaces(list);
-        const first = list.find((w) => (w.messageCount ?? 0) > 0) ?? null;
+        // The app always opens on the home screen; chats stay in
+        // the sidebar. Only a dev screenshot seed opens a chat.
+        const firstId = startupChatId(list, seed);
+        const first = firstId ? (list.find((w) => w.id === firstId) ?? null) : null;
         if (!first) {
           setAtHome(true);
           // Restore the home surface's cached draft from the
@@ -1975,7 +1979,12 @@ export default function App() {
                 max={PODIUM_WIDTH_MAX}
                 defaultWidth={PODIUM_WIDTH_DEFAULT}
                 direction={-1}
-                onChange={(podium) => setPanelWidths((prev) => ({ ...prev, podium }))}
+                onChange={(podium) =>
+                  setPanelWidths((prev) => ({
+                    ...prev,
+                    podium: limitWithinChat(".podium", podium, prev.podium, PODIUM_WIDTH_MIN),
+                  }))
+                }
               />
             ) : null}
           <Podium
@@ -2015,6 +2024,9 @@ export default function App() {
       className={[
         "app-shell",
         podiumFull ? "podium-full" : "",
+        // The podium is beside the chat: the sidebar's width cap
+        // keeps room for it only then (see .podium-visible).
+        screen === "chat" && podiumOpen && !podiumFull ? "podium-visible" : "",
       ]
         .filter(Boolean)
         .join(" ")}
@@ -2034,7 +2046,12 @@ export default function App() {
           max={SIDEBAR_WIDTH_MAX}
           defaultWidth={SIDEBAR_WIDTH_DEFAULT}
           direction={1}
-          onChange={(sidebar) => setPanelWidths((prev) => ({ ...prev, sidebar }))}
+          onChange={(sidebar) =>
+            setPanelWidths((prev) => ({
+              ...prev,
+              sidebar: limitWithinChat(".sidebar", sidebar, prev.sidebar, SIDEBAR_WIDTH_MIN),
+            }))
+          }
         />
       ) : null}
       {content}
@@ -2070,6 +2087,24 @@ export default function App() {
       </span>
     </div>
   );
+}
+
+/** Keep a dragged panel from squeezing the chat panel below its
+ *  minimum, measured from the rendered layout. With no chat panel
+ *  on screen (settings, gallery) the request passes through. */
+function limitWithinChat(
+  panelSelector: string,
+  requested: number,
+  stored: number,
+  min: number,
+): number {
+  const chat = document.querySelector<HTMLElement>(".main-panel");
+  const panel = document.querySelector<HTMLElement>(panelSelector);
+  if (!chat || !panel) return requested;
+  // The stored width can be larger than what is shown when the
+  // window is small; growth is measured from the rendered width.
+  const current = Math.min(stored, panel.getBoundingClientRect().width);
+  return limitToChatRoom(requested, current, chat.getBoundingClientRect().width, min);
 }
 
 function convertFileSrcSafe(path: string): string {
