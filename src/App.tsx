@@ -12,7 +12,9 @@ import { listen } from "@tauri-apps/api/event";
 import ModelsSettings from "./settings/ModelsSettings";
 import Appearance from "./settings/Appearance";
 import Podium from "./podium/Podium";
-import Sidebar, { type SidebarScreen } from "./ui/Sidebar";
+import Sidebar, { orderChatsNewestFirst, type SidebarScreen } from "./ui/Sidebar";
+import Toast from "./ui/Toast";
+import { createTokenBatcher } from "./chat/streamBuffer";
 import ResizeHandle, {
   limitToChatRoom,
   loadPanelWidths,
@@ -34,6 +36,7 @@ import Gallery, {
 } from "./ui/Gallery";
 import { chatTitleFromUserText, selectChatProfile, startupChatId } from "./ui/chatModel";
 import Conversation from "./chat/Conversation";
+import QuestionCard from "./chat/QuestionCard";
 import ImageModal from "./chat/ImageModal";
 import { PanelIcon, CubeIcon } from "./ui/icons";
 import {
@@ -51,24 +54,30 @@ import {
 } from "./podium/types";
 import {
   approveImage as approveImageCmd,
+  cancelReferenceImage,
   commentOnImage,
   confirmGeneration,
-  getBrief,
   getImageData,
   importReferenceImage,
-  listImageCardVersions,
   listImageCards,
-  listJobs,
   listMessages,
   sendMessage,
   suggestChatTitle,
   startReferenceImage,
   stopReply as stopReplyCmd,
   updateBrief,
+  workspaceSnapshot,
+  type BriefUpdateEvent,
 } from "./agents/chat";
 import {
+  INTERRUPTED_JOB_MESSAGE,
   chatReducer,
   hasWorkInFlight,
+  imageCardState,
+  lastJobFellThrough,
+  liveReplyNeedsRestoring,
+  pictureInProgress,
+  pictureWasCancelled,
   initialChatState,
   settledJobEvents,
   type Brief,
@@ -83,6 +92,14 @@ import {
   withDraft,
   type DraftCache,
 } from "./chat/drafts";
+import {
+  briefArrived,
+  isOlderTurn,
+  offscreenActionPlan,
+  turnAwaitingBrief,
+  type PendingTurns,
+} from "./chat/briefUpdates";
+import { answersMessage } from "./chat/questionAnswers";
 import { applyTheme, loadTheme, themeIds, type ThemeId } from "./design-system/tokens";
 import { screenSeed, themeSeed, type SeedScreen } from "./dev/screenSeed";
 
@@ -91,9 +108,11 @@ interface Workspace {
   title: string;
   createdAtMs: number;
   updatedAtMs: number;
-  /** Persisted messages; 0 means the chat never started and it
-   *  stays out of the sidebar list. */
+  /** Persisted messages; 0 means the chat never started. */
   messageCount: number;
+  /** Reference-image cards in this chat: a chat that only holds an
+   *  imported picture still counts as started and stays listed. */
+  imageCardCount: number;
 }
 
 interface ExportOutcome {
@@ -110,6 +129,9 @@ interface ProfileSummary {
   adapter: string;
   hasKey: boolean;
   activeChat?: boolean;
+  activeImage?: boolean;
+  activeModel?: boolean;
+  optionsJson?: string;
 }
 
 interface GalleryView {
@@ -158,16 +180,61 @@ export default function App() {
   const seed = useMemo(() => screenSeed(), []);
   const seedVp = useMemo(() => seedToScreen(seed), [seed]);
   const [screen, setScreen] = useState<Screen>(seedVp.screen);
+  // Settings stays mounted (hidden) once visited, so unsaved typing
+  // in its fields survives a trip to a chat, the Gallery or Home and
+  // back — nothing you typed is silently lost.
+  const [settingsVisited, setSettingsVisited] = useState(seedVp.screen === "settings");
+  const openSettingsScreen = useCallback(() => {
+    setSettingsVisited(true);
+    setScreen("settings");
+  }, []);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>(seedVp.tab);
   const [settingsFocus, setSettingsFocus] = useState<SettingsFocus | null>(null);
+  // Bumped when Molly adds or switches a connection in chat, so the
+  // Settings screen kept open in the background reads them again.
+  const [connectionsNonce, setConnectionsNonce] = useState(0);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [bundles, setBundles] = useState<AssetBundle[]>([]);
   const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
+  // False until the first profile read finishes: the connect card
+  // must not flash while the saved connections are still loading.
+  const [profilesLoaded, setProfilesLoaded] = useState(false);
   const [selectedChat] = useState<{ profileId: string; modelId: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  // True while an existing chat's history is being read: the
+  // transcript is empty then, but it is a load, not a new chat, so
+  // the "What would you like to make?" hero must not flash up.
+  const [conversationLoading, setConversationLoading] = useState(false);
+  // Chats whose brief update is still running in the background
+  // after the reply's words finished (a second model call), each with
+  // the turn it belongs to: another chat, or an older turn in the
+  // same chat, never ends the wrong working row.
+  const [pendingTurns, setPendingTurns] = useState<PendingTurns>({});
+  // Per chat: the newest turn whose background update arrived.
+  const lastBriefTurnRef = useRef(new Map<string, number>());
+  const [imagePending, setImagePending] = useState(false);
+  const imagePendingRef = useRef(false);
   const [announce, setAnnounce] = useState("");
+  // Every status sentence bumps the nonce, so the same sentence a
+  // second time still shows the toast instead of being swallowed as
+  // an unchanged state value.
+  const [announceNonce, setAnnounceNonce] = useState(0);
+  const announceNow = useCallback((text: string) => {
+    setAnnounce(text);
+    setAnnounceNonce((n) => n + 1);
+  }, []);
+  const [toast, setToast] = useState<string | null>(null);
+  // Status sentences (model ready, export failed, chat would not
+  // open) are visible for a few seconds as well as announced; they
+  // used to be screen-reader-only, so a failed click looked dead.
+  useEffect(() => {
+    if (!announce) return;
+    setToast(announce);
+    const timer = setTimeout(() => setToast(null), 7000);
+    return () => clearTimeout(timer);
+  }, [announce, announceNonce]);
   const [triangles, setTriangles] = useState<number | null>(null);
   const [fps, setFps] = useState<number | null>(null);
   const [showHud, setShowHud] = useState(
@@ -212,6 +279,9 @@ export default function App() {
   const [galleryLoading, setGalleryLoading] = useState(false);
   const [composerFocusNonce, setComposerFocusNonce] = useState(0);
   const [galleryDraft, setGalleryDraft] = useState("");
+  const galleryDraftRef = useRef(galleryDraft);
+  galleryDraftRef.current = galleryDraft;
+  const importInFlightRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const workspaceIdRef = useRef<string | null>(null);
   // Monotonic navigation counter: every conversation load (and
@@ -231,6 +301,38 @@ export default function App() {
   // reply's words finish, so an older turn still finishing its brief
   // update must never end a newer turn's streaming state.
   const turnSeqRef = useRef(0);
+  // Per chat: the newest turn started there. A reply ending in one
+  // chat never closes the streaming state of another chat.
+  const turnSeqByWorkspaceRef = useRef(new Map<string, number>());
+  // Per chat: the reply currently streaming (or just finished) in
+  // it, kept even while another screen or chat is open. Returning
+  // mid-reply shows the words so far and later tokens keep appending
+  // to the same bubble — leaving Settings mid-reply never cuts the
+  // reply short.
+  const liveRepliesRef = useRef(
+    new Map<string, { turnId: number; text: string; streaming: boolean }>(),
+  );
+  // The chat whose transcript is on screen right now. Null while one
+  // is being read from the store: until then its live reply is only
+  // buffered, then shown whole, so no word is lost or shown twice.
+  const shownChatRef = useRef<string | null>(null);
+  // Background brief/question updates that arrived while their chat
+  // was off screen (questions are not stored), applied on return.
+  // Their app action was already dealt with when they arrived.
+  const pendingBriefRef = useRef(new Map<string, BriefUpdateEvent>());
+  // Assigned once the handler below is defined; lets a chat opened
+  // later apply a waiting update without an ordering cycle.
+  const applyBriefUpdateRef = useRef<(update: BriefUpdateEvent, actionDone?: boolean) => void>(
+    () => {},
+  );
+  // Per chat, the core's turn number of the newest answered turn
+  // (from TurnResult.turn). A background brief proposal carrying an
+  // older turn number must not pull the user away from it.
+  const latestTurnRef = useRef(new Map<string, number>());
+  // First-message titles shown in the sidebar while the polished
+  // title is still being asked for; a workspace refresh keeps them
+  // until the real rename lands.
+  const provisionalTitlesRef = useRef(new Map<string, string>());
   // Synchronous selection: async continuations capture the workspace
   // they belong to and compare against this ref before updating
   // the visible transcript/viewer (see applyDelivery/sendText).
@@ -263,14 +365,25 @@ export default function App() {
         return undefined;
       }
     };
-    // This card's own profiles only: a picture-card profile is
-    // never silently used for 3D models. Legacy no-role profiles
-    // still count (they answer for both until split by role).
+    // The connection the backend resolver would pick (the saved
+    // active 3D choice, marked by list_profiles), else this card's
+    // own profiles: a picture-card profile is never silently used
+    // for 3D models. Legacy no-role profiles still count.
+    const active = gen.find((p) => p.activeModel === true);
+    if (active) return active.id;
     const own =
       gen.find((p) => roleOf(p) === "model" || roleOf(p) === "both") ??
       gen.find((p) => roleOf(p) === undefined || roleOf(p) === null);
     return own?.id ?? null;
   }, [profiles]);
+  // Whether the active 3D connection makes models from pictures: a
+  // workflow-adapter service is text only, so an approved reference
+  // picture is a guide there, not the model's source.
+  const referencePictureUsed = useMemo(() => {
+    const gen = profiles.filter((p) => p.kind === "generation");
+    const active = gen.find((p) => p.activeModel === true) ?? gen.find((p) => p.id === generation3dProfileId);
+    return active ? active.adapter !== "workflow" : true;
+  }, [profiles, generation3dProfileId]);
   function p_options(p: ProfileSummary): string {
     return (p as ProfileSummary & { optionsJson?: string }).optionsJson ?? "{}";
   }
@@ -281,6 +394,8 @@ export default function App() {
       setProfiles(list);
     } catch {
       setProfiles([]);
+    } finally {
+      setProfilesLoaded(true);
     }
   }, []);
 
@@ -427,7 +542,7 @@ export default function App() {
               .flatMap((b) => b.versions)
               .find((v) => v.id === versionId);
             if (version) {
-              setAnnounce(
+              announceNow(
                 `Your model is ready — Version ${version.versionNumber}.`,
               );
             }
@@ -481,20 +596,22 @@ export default function App() {
         return true;
       };
       try {
-        // Background refresh: never reopens a collapsed podium.
-        await refreshAssetsRef.current(ws, { keepOpen: true }).catch(() => []);
-        if (stale()) return;
         // Noted before the read: live card events after this point
         // are newer than the snapshot (see `cardEventSeq`).
         const readSeq = chatStateRef.current.eventSeq;
-        const cards = await listImageCards(ws);
-        const withVersions = await Promise.all(
-          cards.map(async (c) => ({
-            c,
-            versions: await listImageCardVersions(c.id).catch(() => [] as string[]),
-          })),
-        );
+        // One call reads assets, cards with their versions, jobs,
+        // messages and brief in a single consistent store pass.
+        const snapshot = await workspaceSnapshot(ws);
         if (stale() || heldForReply()) return;
+        // Background refresh: never reopens a collapsed podium. The
+        // numbered guard keeps a late snapshot from overwriting a
+        // newer asset read (same rule as `refreshAssets`).
+        const assetsSeq = ++assetsSeqRef.current;
+        assetsLatestRef.current.set(ws, { seq: assetsSeq, promise: Promise.resolve(snapshot.assets) });
+        if ((assetsAppliedRef.current.get(ws) ?? 0) <= assetsSeq) {
+          assetsAppliedRef.current.set(ws, assetsSeq);
+          applyAssets(snapshot.assets, true);
+        }
         const shownVersion = new Map<string, string | null>();
         for (const item of chatStateRef.current.items) {
           if (item.type === "imageCard") shownVersion.set(item.card.cardId, item.card.versionId);
@@ -502,18 +619,18 @@ export default function App() {
         dispatch({
           type: "cards_synced",
           readSeq,
-          cards: withVersions.map(({ c, versions }) => ({
+          cards: snapshot.imageCards.map((c) => ({
             cardId: c.id,
             versionId: c.versionId,
-            state: c.state === "ready" || c.state === "failed" ? c.state : "creating",
+            state: imageCardState(c.state),
             stage: c.stage,
             percent: c.progressPercent,
-            versions,
+            versions: snapshot.cardVersions[c.id] ?? [],
             approvedVersionId: c.approvedVersionId ?? null,
             error: c.error ?? null,
           })),
         });
-        for (const { c } of withVersions) {
+        for (const c of snapshot.imageCards) {
           const versionId = c.versionId;
           if (!versionId || shownVersion.get(c.id) === versionId) continue;
           void getImageData(versionId)
@@ -523,9 +640,7 @@ export default function App() {
             })
             .catch(() => {});
         }
-        const jobs = await listJobs(ws);
-        if (stale() || heldForReply()) return;
-        for (const event of settledJobEvents(chatStateRef.current, ws, jobs)) {
+        for (const event of settledJobEvents(chatStateRef.current, ws, snapshot.jobs)) {
           applyDelivery(event);
         }
       } catch {
@@ -577,6 +692,7 @@ export default function App() {
   }, []);
 
   const workInFlight = hasWorkInFlight(chatState);
+  const jobRunning = chatState.items.some((item) => item.type === "job" && !item.done);
   useEffect(() => {
     if (!workInFlight || !workspaceId) return;
     const ws = workspaceId;
@@ -589,45 +705,47 @@ export default function App() {
       const requestId = ++navRequestRef.current;
       const isCurrent = () =>
         navRequestRef.current === requestId && workspaceIdRef.current === id;
+      setConversationLoading(true);
+      shownChatRef.current = null;
       dispatch({ type: "reset" });
       dispatchPodium({ type: "reset_running" });
       setBriefConfirmed(false);
       setSelectedCardId(null);
       try {
-        const messages = await listMessages(id);
+        // One consistent read of the whole chat (messages, brief,
+        // picture cards with their versions, jobs) instead of a
+        // chain of separate round trips.
+        const snapshot = await workspaceSnapshot(id);
         if (!isCurrent()) return;
-        if (messages.length > 0) dispatch({ type: "history_loaded", messages });
-        const brief = await getBrief(id);
-        if (!isCurrent()) return;
-        if (brief) dispatch({ type: "brief_proposed", brief });
-        const cards = await listImageCards(id);
-        if (!isCurrent()) return;
+        if (snapshot.messages.length > 0) {
+          dispatch({
+            type: "history_loaded",
+            messages: snapshot.messages.map((m) => ({
+              id: m.id,
+              role: m.role,
+              content: m.content,
+              createdAtMs: m.createdAtMs,
+            })),
+          });
+        }
+        if (snapshot.brief) dispatch({ type: "brief_proposed", brief: snapshot.brief });
+        const cards = snapshot.imageCards;
         if (cards.length > 0) {
-          const versionsByCard = await Promise.all(
-            cards.map(async (c) => {
-              try {
-                return [c.id, await listImageCardVersions(c.id)] as const;
-              } catch {
-                return [c.id, [] as string[]] as const;
-              }
-            }),
-          );
-          if (!isCurrent()) return;
-          const versionsMap = new Map(versionsByCard);
           dispatch({
             type: "cards_loaded",
             cards: cards.map((c) => ({
               cardId: c.id,
               versionId: c.versionId,
-              state: c.state === "ready" || c.state === "failed" ? c.state : "creating",
+              state: imageCardState(c.state),
               stage: c.stage,
               percent: c.progressPercent,
-              versions: versionsMap.get(c.id) ?? [],
+              versions: snapshot.cardVersions[c.id] ?? [],
               // Restore the saved approval: an earlier approved
               // picture stays approved (and usable) across reloads,
               // distinct from a newer unapproved revision.
               approvedVersionId: c.approvedVersionId ?? null,
               error: c.error ?? null,
+              createdAtMs: c.createdAtMs,
             })),
           });
           for (const card of cards) {
@@ -650,32 +768,100 @@ export default function App() {
             }
           }
         }
-        // Still-running jobs from the store become job cards again.
-        // Only jobs holding an active worker (running) are restored
-        // as running cards. Jobs waiting in `needs_recovery` keep
-        // their marker and are never resubmitted automatically, and
-        // recovered-but-unsubmitted pending jobs have no worker that
-        // will ever claim them, so neither may be restored as
-        // running (no `jobStarted` for them) until explicitly
-        // resolved or restarted by the user.
-        if (!isCurrent()) return;
-        try {
-          const jobs = await listJobs(id);
-          if (!isCurrent()) return;
-          for (const job of jobs) {
-            if (job.toolId !== "generate") continue;
-            if (job.status !== "running") continue;
+        // Every generation job from the store becomes its card again,
+        // not only the running ones: finished models keep their View
+        // and Export buttons, failures keep their reason, cancellations
+        // stay neutral, and jobs interrupted by closing the app say so
+        // (nothing resumes them automatically; Make it can be pressed
+        // again). Only a running job holds an active worker; jobs in
+        // `needs_recovery` or recovered-but-unsubmitted `pending` jobs
+        // have no worker that will ever claim them, so they are never
+        // restored as running.
+        if (snapshot.jobs.some((job) => job.toolId === "generate")) {
+          // A generation was already confirmed in this chat: show the
+          // Confirmed badge on the restored brief again.
+          setBriefConfirmed(true);
+        }
+        for (const job of snapshot.jobs) {
+          if (job.toolId !== "generate") continue;
+          const base = { conversationId: id, jobId: job.id };
+          if (job.status === "running") {
             applyDelivery({
-              conversationId: id,
-              jobId: job.id,
+              ...base,
               kind: { kind: "jobStarted", stage: "3D generation running in background" },
             });
+            continue;
           }
-        } catch {
-          // Job reconstruction is best-effort on load.
+          if (job.status === "succeeded") {
+            applyDelivery({ ...base, kind: { kind: "jobStarted", stage: "Your model is ready" } });
+            applyDelivery({
+              ...base,
+              kind: {
+                kind: "completed",
+                versionId: job.resultVersionId ?? undefined,
+                opensPodium: false,
+                message: "Your model is ready",
+              },
+            });
+          } else if (job.status === "cancelled") {
+            applyDelivery({ ...base, kind: { kind: "jobStarted", stage: "Generation cancelled" } });
+            applyDelivery({
+              ...base,
+              kind: {
+                kind: "error",
+                message: "That generation was cancelled, so nothing from it will appear later.",
+              },
+            });
+          } else if (job.status === "failed") {
+            applyDelivery({
+              ...base,
+              kind: { kind: "jobStarted", stage: "That model could not be made" },
+            });
+            applyDelivery({ ...base, kind: { kind: "error", message: plainJobError(job.lastError) } });
+          } else if (job.status === "needs_recovery" || job.status === "pending") {
+            applyDelivery({
+              ...base,
+              kind: { kind: "jobStarted", stage: "Generation interrupted" },
+            });
+            applyDelivery({
+              ...base,
+              kind: { kind: "error", message: INTERRUPTED_JOB_MESSAGE },
+            });
+          }
+        }
+        dispatch({
+          type: "jobs_placed",
+          createdAt: Object.fromEntries(snapshot.jobs.map((job) => [job.id, job.createdAtMs])),
+        });
+        // A reply that was streaming while this chat was away: show
+        // every word so far, unless the store already has it. From
+        // here on (nothing can run in between) new words are added to
+        // that same bubble.
+        const live = liveRepliesRef.current.get(id);
+        if (live) {
+          if (liveReplyNeedsRestoring(live, snapshot.messages)) {
+            dispatch({ type: "live_reply_restored", text: live.text });
+            if (!live.streaming) dispatch({ type: "reply_ended" });
+          }
+          if (!live.streaming) liveRepliesRef.current.delete(id);
+        }
+        shownChatRef.current = id;
+        // Questions and action notices that arrived while this chat
+        // was off screen (the store keeps neither) apply now.
+        const waiting = pendingBriefRef.current.get(id);
+        if (waiting) {
+          pendingBriefRef.current.delete(id);
+          applyBriefUpdateRef.current(waiting, true);
         }
       } catch {
         // Browser-only preview: the opening screen stays empty.
+      } finally {
+        // Only the newest load may clear the flag: a superseded
+        // load leaves it to the load that replaced it.
+        if (navRequestRef.current === requestId) {
+          setConversationLoading(false);
+          shownChatRef.current = id;
+        }
       }
     },
     [applyDelivery],
@@ -738,7 +924,7 @@ export default function App() {
           return;
         }
         applyWorkspaceId(first.id);
-        await refreshAssets(first.id);
+        await refreshAssets(first.id, { keepOpen: true });
         await loadConversation(first.id);
         // Restore that workspace's cached draft (the load above
         // reset the conversation, draft included).
@@ -828,14 +1014,13 @@ export default function App() {
         const started = performance.now();
         let firstTokenMs: number | null = null;
         try {
-          const dto = await sendMessage(ws, "Measure ping: say hello.", (token) => {
+          await sendMessage(ws, "Measure ping: say hello.", (token) => {
             if (firstTokenMs === null) {
               firstTokenMs = performance.now() - started;
               void breadcrumb("chat_first_token_ms", firstTokenMs);
             }
             dispatch({ type: "token", text: token });
           });
-          if (dto.brief) dispatch({ type: "brief_proposed", brief: dto.brief });
         } catch {
           // No chat model connected: the chat breadcrumbs simply
           // never arrive and the measurement script reports that.
@@ -942,12 +1127,14 @@ export default function App() {
     // Going home is a navigation too: any in-flight conversation
     // load is stale from here on.
     navRequestRef.current += 1;
+    shownChatRef.current = null;
     setScreen("chat");
     setAtHome(true);
     setPodiumFull(false);
     setExportOutcome(null);
     setSelectedCardId(null);
     setBriefConfirmed(false);
+    setConversationLoading(false);
     setBundles([]);
     dispatch({ type: "reset" });
     dispatchPodium({ type: "reset_running" });
@@ -965,11 +1152,15 @@ export default function App() {
       setScreen("chat");
       setBusy(true);
       try {
-        await refreshAssets(id);
+        // Keep the podium open or collapsed as the user left it: a
+        // visit never reopens a collapsed podium.
+        await refreshAssets(id, { keepOpen: true });
         await loadConversation(id);
         if (workspaceIdRef.current === id) restoreDraft(id);
+        // Ready for the next message without a click into the field.
+        setComposerFocusNonce((n) => n + 1);
       } catch (error) {
-        setAnnounce(`Could not load that workspace: ${String(error)}`);
+        announceNow(`Could not load that workspace: ${String(error)}`);
       } finally {
         setBusy(false);
       }
@@ -984,12 +1175,36 @@ export default function App() {
         setWorkspaces((prev) => [...prev, created]);
         return created;
       } catch (error) {
-        setAnnounce(`Could not create that workspace: ${String(error)}`);
+        announceNow(`Could not create that workspace: ${String(error)}`);
         return null;
       }
     },
     [],
   );
+
+  // A chat that was just created is empty by construction: no
+  // messages, brief, cards, jobs or assets exist yet, so reading
+  // them back would only delay the first visible message. Reset the
+  // surfaces synchronously instead of the refreshAssets +
+  // loadConversation round trips an existing chat needs.
+  const openFreshWorkspace = useCallback((id: string) => {
+    // Invalidate any in-flight load of the previous surface.
+    navRequestRef.current += 1;
+    setConversationLoading(false);
+    setAtHome(false);
+    atHomeRef.current = false;
+    applyWorkspaceId(id);
+    shownChatRef.current = id;
+    setScreen("chat");
+    setPodiumFull(false);
+    setExportOutcome(null);
+    setSelectedCardId(null);
+    setBriefConfirmed(false);
+    setBundles([]);
+    dispatchPodium({ type: "reset_running" });
+    dispatchPodium({ type: "assets_loaded", keepOpen: false, versions: [] });
+    dispatch({ type: "reset" });
+  }, []);
 
   // New chat is just the home surface: nothing is created (or
   // listed) until the first message is actually sent.
@@ -1004,18 +1219,58 @@ export default function App() {
           workspaceId: id,
           title,
         });
+        provisionalTitlesRef.current.delete(id);
         setWorkspaces((prev) => prev.map((w) => (w.id === id ? renamed : w)));
       } catch (error) {
-        setAnnounce(`That chat name couldn't be saved: ${String(error)}`);
+        announceNow(`That chat name couldn't be saved: ${String(error)}`);
       }
     },
     [],
   );
 
+  // Deletes one chat and everything in it (the backend cancels any
+  // running job first and removes its messages, brief, cards, assets,
+  // versions and unused blobs). Deleting the open chat returns home.
+  const deleteWorkspace = useCallback(
+    async (id: string) => {
+      try {
+        await invoke<boolean>("delete_workspace", { workspaceId: id });
+        provisionalTitlesRef.current.delete(id);
+        latestTurnRef.current.delete(id);
+        lastBriefTurnRef.current.delete(id);
+        turnSeqByWorkspaceRef.current.delete(id);
+        liveRepliesRef.current.delete(id);
+        pendingBriefRef.current.delete(id);
+        setPendingTurns((prev) => briefArrived(prev, id, Number.MAX_SAFE_INTEGER));
+        if (workspaceIdRef.current === id) {
+          // Leave the deleted chat first (this resets the visible
+          // state), then drop its cached draft for good.
+          goHome();
+          clearDraft(id);
+          setPendingCardVersionId(null);
+        } else {
+          clearDraft(id);
+        }
+        setWorkspaces((prev) => prev.filter((w) => w.id !== id));
+      } catch (error) {
+        announceNow(`That chat couldn't be deleted: ${String(error)}`);
+      }
+    },
+    [clearDraft, goHome],
+  );
+
   const refreshWorkspaces = useCallback(async () => {
     try {
       const list = await invoke<Workspace[]>("list_workspaces");
-      setWorkspaces(list);
+      // A freshly named chat shows its first-message title in the
+      // sidebar until the polished title is saved; the store still
+      // says "New chat" for a moment, so keep the local name.
+      setWorkspaces(
+        list.map((w) => {
+          const provisional = provisionalTitlesRef.current.get(w.id);
+          return provisional && w.title === "New chat" ? { ...w, title: provisional } : w;
+        }),
+      );
     } catch {
       // Best effort: counts/titles refresh on the next load.
     }
@@ -1034,7 +1289,7 @@ export default function App() {
   }) {
     switch (action.action) {
       case "open_settings":
-        setScreen("settings");
+        openSettingsScreen();
         setSettingsTab("models");
         break;
       case "open_gallery":
@@ -1053,9 +1308,10 @@ export default function App() {
         break;
       case "switch_image_model":
       case "switch_3d_model":
+        setConnectionsNonce((n) => n + 1);
         await loadProfiles();
         if (action.value) {
-          setAnnounce(
+          announceNow(
             action.action === "switch_image_model"
               ? `I'll use ${action.value} for pictures from now on.`
               : `I'll use ${action.value} for 3D models from now on.`,
@@ -1067,8 +1323,9 @@ export default function App() {
           action.profileId &&
           (action.value === "chat" || action.value === "image" || action.value === "model")
         ) {
-          setScreen("settings");
+          openSettingsScreen();
           setSettingsTab("models");
+          setConnectionsNonce((n) => n + 1);
           setSettingsFocus({
             slot: action.value,
             profileId: action.profileId,
@@ -1077,12 +1334,141 @@ export default function App() {
           await loadProfiles();
         }
         break;
+      case "create_reference_image": {
+        // Molly starts the reference picture the user asked for; the
+        // core already checked the user's own request in this chat.
+        const ws = workspaceIdRef.current;
+        if (ws) void startReferenceFromChatRef.current(ws);
+        break;
+      }
       default:
         // report_status: Molly already answered from the redacted
         // connection view in her reply; nothing to execute.
         break;
     }
   }
+
+  // The background proposal for each turn (validated brief update and
+  // any consented app action) arrives on its own event after the
+  // reply's words are already on screen. The open chat applies it at
+  // once; another chat's brief is read from the store next time it
+  // opens, and the parts the store does not keep (questions, action
+  // notices) wait in `pendingBriefRef` until that chat is opened.
+  const applyAppActionRef = useRef(applyAppAction);
+  applyAppActionRef.current = applyAppAction;
+  const startReferenceFromChatRef = useRef<(wsId: string) => Promise<void>>(async () => {});
+  const applyBriefUpdate = useCallback(
+    (update: BriefUpdateEvent, actionDone = false) => {
+      // The user has already moved on to a newer message.
+      const older = isOlderTurn(
+        update.turn,
+        latestTurnRef.current.get(update.workspaceId) ?? 0,
+        liveRepliesRef.current.get(update.workspaceId)?.streaming ?? false,
+      );
+      if (update.brief) {
+        dispatch({ type: "brief_proposed", brief: update.brief });
+        setBriefConfirmed(false);
+      } else if (update.briefRejected && chatStateRef.current.brief) {
+        dispatch({
+          type: "notice_added",
+          id: `brief-${Date.now()}`,
+          text: "I kept your earlier brief — the new one didn't come through clearly. Tell me again what you'd like, and I'll refresh it.",
+        });
+      }
+      // The question card for Molly's questions (or clear the old one
+      // when this turn asked nothing). Questions from a message the
+      // user already moved on from never come back.
+      if (!older) {
+        dispatch({
+          type: "choices_proposed",
+          questions: (update.choices ?? []).map((choice) => ({
+            question: choice.question ?? null,
+            options: choice.options,
+            recommended: choice.recommended ?? null,
+          })),
+        });
+      }
+      if (update.appActionNotice) {
+        dispatch({
+          type: "notice_added",
+          id: `app-action-${Date.now()}`,
+          text: update.appActionNotice,
+          settingsAction: true,
+          title:
+            update.appAction?.action === "add_connection" ? "Connection added" : undefined,
+        });
+      }
+      if (update.appAction && !actionDone) {
+        // A proposal from an older turn must not pull the user away
+        // from a newer message (still streaming or already answered).
+        const navigates = NAVIGATION_ACTIONS.has(update.appAction.action);
+        if (!navigates || !older) {
+          void applyAppActionRef.current(update.appAction);
+        } else if (update.appAction.action === "add_connection") {
+          // The consented connection exists; show it in the lists
+          // without moving the user off their newer message.
+          setConnectionsNonce((n) => n + 1);
+          void loadProfiles();
+        }
+      }
+    },
+    [loadProfiles],
+  );
+  applyBriefUpdateRef.current = applyBriefUpdate;
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listen<BriefUpdateEvent>("molly-brief", (event) => {
+      const update = event.payload;
+      // The background work for that chat is done, whichever chat is
+      // on screen now: never leave its working row stuck on return.
+      lastBriefTurnRef.current.set(
+        update.workspaceId,
+        Math.max(update.turn, lastBriefTurnRef.current.get(update.workspaceId) ?? 0),
+      );
+      setPendingTurns((prev) => briefArrived(prev, update.workspaceId, update.turn));
+      if (
+        shownChatRef.current !== update.workspaceId ||
+        workspaceIdRef.current !== update.workspaceId
+      ) {
+        // Not on screen (or still being read): the brief, questions
+        // and notice wait for the chat; its action is dealt with now,
+        // once.
+        const kept = pendingBriefRef.current.get(update.workspaceId);
+        if (!kept || kept.turn <= update.turn) {
+          pendingBriefRef.current.set(update.workspaceId, update);
+        }
+        const action = update.appAction;
+        if (!action) return;
+        switch (offscreenActionPlan(action.action)) {
+          case "start_picture":
+            void startReferenceFromChatRef.current(update.workspaceId);
+            break;
+          case "reload_connections":
+            setConnectionsNonce((n) => n + 1);
+            void loadProfiles();
+            break;
+          case "run":
+            void applyAppActionRef.current(action);
+            break;
+          case "skip":
+            break;
+        }
+        return;
+      }
+      applyBriefUpdateRef.current(update);
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   const sendText = useCallback(
     async (wsId: string, text: string) => {
@@ -1095,14 +1481,35 @@ export default function App() {
         id: `u-${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
         text,
       });
-      const stillSelected = () => workspaceIdRef.current === wsId;
+      const stillSelected = () =>
+        workspaceIdRef.current === wsId && shownChatRef.current === wsId;
       const turnId = ++turnSeqRef.current;
+      turnSeqByWorkspaceRef.current.set(wsId, turnId);
+      // The live reply for this chat is buffered even while another
+      // screen or chat is open, so returning mid-reply shows every
+      // word so far and later tokens keep appending to it.
+      liveRepliesRef.current.set(wsId, { turnId, text: "", streaming: true });
+      // Streamed deltas are batched into one update per few frames:
+      // the words are identical, but the screen no longer re-renders
+      // (transcript, sidebar and viewer included) once per token.
+      const batcher = createTokenBatcher((chunk) => {
+        const live = liveRepliesRef.current.get(wsId);
+        if (live && live.turnId === turnId) live.text += chunk;
+        if (stillSelected()) dispatch({ type: "token", text: chunk });
+      });
       let replyClosed = false;
       const endReply = () => {
         if (replyClosed) return;
         replyClosed = true;
-        if (stillSelected() && turnSeqRef.current === turnId) {
+        // Nothing may land after reply_ended: it would open a new
+        // assistant bubble with the last words of this one.
+        batcher.flush();
+        const live = liveRepliesRef.current.get(wsId);
+        if (live && live.turnId === turnId) live.streaming = false;
+        if (stillSelected() && turnSeqByWorkspaceRef.current.get(wsId) === turnId) {
           dispatch({ type: "reply_ended" });
+          // Shown here in full: the store holds it now, nothing to keep.
+          liveRepliesRef.current.delete(wsId);
         }
       };
       // The first exchange names the chat: a polished title from the
@@ -1118,6 +1525,16 @@ export default function App() {
       const nameChat = (askService: boolean) => {
         if (!isFirstTurn || titleStarted) return;
         titleStarted = true;
+        // The sidebar shows a first-message name at once; the
+        // polished title from the chat service replaces it when it
+        // lands (a moment later, after the reply's words).
+        const provisional = chatTitleFromUserText(text);
+        if (provisional) {
+          provisionalTitlesRef.current.set(wsId, provisional);
+          setWorkspaces((prev) =>
+            prev.map((w) => (w.id === wsId ? { ...w, title: provisional } : w)),
+          );
+        }
         void (async () => {
           let title = "";
           try {
@@ -1144,55 +1561,36 @@ export default function App() {
           wsId,
           text,
           (token) => {
-            if (!stillSelected()) return;
-            dispatch({ type: "token", text: token });
+            // Buffer every token, even for a chat that is off screen.
+            batcher.add(token);
           },
-          endReply,
+          () => {
+            // The words are done: unlock the composer right away.
+            endReply();
+          },
         );
+        latestTurnRef.current.set(wsId, dto.turn);
+        // Only turns that will get a background brief/prompt proposal
+        // show the working indicator (Thinking / Curating / ...).
+        // Small talk ("hi", "thanks", "what can you do?") is answered
+        // straight, so nothing else appears after the reply.
+        // The row belongs to that chat, on screen or not, until the
+        // update for this turn (or a newer one) arrives.
+        if (dto.proposalPending && !dto.stopped) {
+          const arrived = lastBriefTurnRef.current.get(wsId) ?? 0;
+          setPendingTurns((prev) => turnAwaitingBrief(prev, wsId, dto.turn, arrived));
+        }
         // A stopped reply is not a finished one: name the chat
         // locally rather than ask the chat service.
         nameChat(!dto.stopped);
-        if (!stillSelected()) return;
-        if (dto.brief) {
-          dispatch({ type: "brief_proposed", brief: dto.brief });
-          setBriefConfirmed(false);
-        } else if (dto.briefRejected && chatStateRef.current.brief) {
-          dispatch({
-            type: "notice_added",
-            id: `brief-${Date.now()}`,
-            text: "I kept your earlier brief — the new one didn't come through clearly. Tell me again what you'd like, and I'll refresh it.",
-          });
-        }
-        if (dto.secretRemoved) {
-          dispatch({
-            type: "notice_added",
-            id: `secret-${Date.now()}`,
-            text: "I removed a secret from that message before saving it. Enter keys in Settings → Models instead — please don't paste them here.",
-            settingsAction: true,
-          });
-        }
-        if (dto.appActionNotice) {
-          dispatch({
-            type: "notice_added",
-            id: `app-action-${Date.now()}`,
-            text: dto.appActionNotice,
-            settingsAction: true,
-            title:
-              dto.appAction?.action === "add_connection" ? "Connection added" : undefined,
-          });
-        }
-        if (dto.appAction) {
-          // The composer unlocks before this result arrives, so a
-          // newer message may already be underway: a late request
-          // to move elsewhere (new chat, Settings, Gallery) from an
-          // older turn must not pull the user away from it.
-          const navigates = NAVIGATION_ACTIONS.has(dto.appAction.action);
-          if (!navigates || turnSeqRef.current === turnId) {
-            void applyAppAction(dto.appAction);
-          } else if (dto.appAction.action === "add_connection") {
-            // The consented connection exists; show it in the lists
-            // without moving the user off their newer message.
-            void loadProfiles();
+        if (stillSelected()) {
+          if (dto.secretRemoved) {
+            dispatch({
+              type: "notice_added",
+              id: `secret-${Date.now()}`,
+              text: "I removed a secret from that message before saving it. Enter keys in Settings → Models instead — please don't paste them here.",
+              settingsAction: true,
+            });
           }
         }
       } catch (error) {
@@ -1212,7 +1610,7 @@ export default function App() {
         if (isFirstTurn) void refreshWorkspaces();
       }
     },
-    [clearDraft, renameWorkspace, refreshWorkspaces, loadProfiles],
+    [clearDraft, renameWorkspace, refreshWorkspaces],
   );
 
   const sendChat = useCallback(async () => {
@@ -1230,12 +1628,11 @@ export default function App() {
         const created = await createWorkspace("New chat");
         if (!created) return;
         clearDraft(HOME_DRAFT_KEY);
-        setAtHome(false);
-        atHomeRef.current = false;
-        applyWorkspaceId(created.id);
-        setScreen("chat");
-        await refreshAssets(created.id);
-        await loadConversation(created.id);
+        openFreshWorkspace(created.id);
+        // The composer remounts as the home surface becomes a
+        // conversation: put the caret back so the next message can
+        // be typed without clicking.
+        setComposerFocusNonce((n) => n + 1);
         await sendText(created.id, text);
       } finally {
         homeSendInFlightRef.current = false;
@@ -1245,7 +1642,7 @@ export default function App() {
     const ws = workspaceIdRef.current;
     if (!ws) return;
     await sendText(ws, text);
-  }, [createWorkspace, clearDraft, refreshAssets, loadConversation, sendText]);
+  }, [createWorkspace, clearDraft, openFreshWorkspace, sendText]);
 
   const startNewChatWithText = useCallback(
     async (text: string) => {
@@ -1257,11 +1654,8 @@ export default function App() {
         const created = await createWorkspace("New chat");
         if (!created) return;
         setGalleryDraft("");
-        setAtHome(false);
-        applyWorkspaceId(created.id);
-        setScreen("chat");
-        await refreshAssets(created.id);
-        await loadConversation(created.id);
+        openFreshWorkspace(created.id);
+        setComposerFocusNonce((n) => n + 1);
         await sendText(created.id, trimmed);
       } finally {
         setBusy(false);
@@ -1270,8 +1664,7 @@ export default function App() {
     [
       busy,
       createWorkspace,
-      refreshAssets,
-      loadConversation,
+      openFreshWorkspace,
       sendText,
       stashCurrentDraft,
     ],
@@ -1291,7 +1684,7 @@ export default function App() {
         setExportOutcome({ fileName: outcome.fileName, path: outcome.record.path });
         dispatchPodium({ type: "set_open", open: true });
       } catch (error) {
-        setAnnounce(`That export didn't work: ${String(error)}`);
+        announceNow(`That export didn't work: ${String(error)}`);
       } finally {
         setBusy(false);
       }
@@ -1304,7 +1697,7 @@ export default function App() {
     try {
       await invoke("show_in_folder", { path: exportOutcome.path });
     } catch (error) {
-      setAnnounce(`That folder couldn't be opened: ${String(error)}`);
+      announceNow(`That folder couldn't be opened: ${String(error)}`);
     }
   }, [exportOutcome]);
 
@@ -1406,7 +1799,7 @@ export default function App() {
           type: "notice_added",
           id: `confirm-err-${Date.now()}`,
           text: String(error),
-          settingsAction: true,
+          settingsAction: looksLikeConnectionError(String(error)),
         });
         }
       } finally {
@@ -1421,30 +1814,93 @@ export default function App() {
     async (brief: Brief) => {
       const ws = workspaceIdRef.current;
       if (!ws) return;
+      // One request at a time: a second click while the first is
+      // still being set up would start (and bill) a second picture.
+      if (imagePendingRef.current || confirmPendingRef.current) return;
+      imagePendingRef.current = true;
+      setImagePending(true);
       try {
-        await saveBriefForm(brief);
-      } catch {
-        // Notice already shown by saveBriefForm; do not start.
-        return;
-      }
-      try {
-        const card = await startReferenceImage(ws);
-        applyDelivery({
-          conversationId: ws,
-          cardId: card.id,
-          kind: { kind: "cardStarted", stage: card.stage },
-        });
-      } catch (error) {
-        dispatch({
-          type: "notice_added",
-          id: `img-err-${Date.now()}`,
-          text: String(error),
-          settingsAction: true,
-        });
+        try {
+          await saveBriefForm(brief);
+        } catch {
+          // Notice already shown by saveBriefForm; do not start.
+          return;
+        }
+        try {
+          const card = await startReferenceImage(ws);
+          applyDelivery({
+            conversationId: ws,
+            cardId: card.id,
+            kind: { kind: "cardStarted", stage: card.stage },
+          });
+        } catch (error) {
+          dispatch({
+            type: "notice_added",
+            id: `img-err-${Date.now()}`,
+            text: String(error),
+            settingsAction: looksLikeConnectionError(String(error)),
+          });
+        }
+      } finally {
+        imagePendingRef.current = false;
+        setImagePending(false);
       }
     },
     [applyDelivery, saveBriefForm],
   );
+
+  // Molly starting the reference picture the user asked for in chat:
+  // the brief was already saved by the core before this event, so the
+  // same picture command the brief card button uses runs here. Any
+  // failure (no picture service connected, service unreachable) is
+  // shown as a notice with the Settings action.
+  const startReferenceFromChat = useCallback(
+    async (wsId: string) => {
+      // The picture starts in its own chat whether or not that chat
+      // is on screen right now (the card is delivered to it and is
+      // there on return); a failure is shown there, and as a toast
+      // when the chat is off screen.
+      if (imagePendingRef.current || confirmPendingRef.current) return;
+      // Never stack a second picture on one already being made. (A
+      // chat still being read has nothing on screen to go by.)
+      if (shownChatRef.current === wsId) {
+        if (pictureInProgress(chatStateRef.current.items)) return;
+      } else {
+        try {
+          const cards = await listImageCards(wsId);
+          if (cards.some((card) => card.state === "creating")) return;
+        } catch {
+          // Best effort: let the core decide.
+        }
+      }
+      imagePendingRef.current = true;
+      setImagePending(true);
+      try {
+        const card = await startReferenceImage(wsId);
+        applyDelivery({
+          conversationId: wsId,
+          cardId: card.id,
+          kind: { kind: "cardStarted", stage: card.stage },
+        });
+      } catch (error) {
+        if (workspaceIdRef.current === wsId) {
+          dispatch({
+            type: "notice_added",
+            id: `img-err-${Date.now()}`,
+            text: String(error),
+            settingsAction: looksLikeConnectionError(String(error)),
+          });
+        } else {
+          announceNow(String(error));
+        }
+      } finally {
+        imagePendingRef.current = false;
+        setImagePending(false);
+      }
+    },
+    [applyDelivery, announceNow],
+  );
+  startReferenceFromChatRef.current = startReferenceFromChat;
 
   const sendImageComment = useCallback(
     async (cardId: string, versionId: string, region: Region, comment: string) => {
@@ -1462,7 +1918,7 @@ export default function App() {
           type: "notice_added",
           id: `img-err-${Date.now()}`,
           text: String(error),
-          settingsAction: true,
+          settingsAction: looksLikeConnectionError(String(error)),
         });
       }
     },
@@ -1491,6 +1947,30 @@ export default function App() {
     }
   }, []);
 
+  const cancelPicture = useCallback(
+    async (cardId: string) => {
+      const ws = workspaceIdRef.current;
+      if (!ws) return;
+      const shown = chatStateRef.current.items.find(
+        (item) => item.type === "imageCard" && item.card.cardId === cardId,
+      );
+      const shownVersion = shown?.type === "imageCard" ? shown.card.versionId : null;
+      try {
+        const settled = await cancelReferenceImage(ws, cardId);
+        if (workspaceIdRef.current !== ws) return;
+        if (pictureWasCancelled(settled, shownVersion)) {
+          dispatch({ type: "image_cancelled", card: settled });
+        } else {
+          announceNow("That picture had already finished.");
+        }
+      } catch (error) {
+        if (workspaceIdRef.current !== ws) return;
+        announceNow(`That picture couldn't be cancelled just now: ${String(error)}`);
+      }
+    },
+    [announceNow],
+  );
+
   const cancelJob = useCallback(async (jobId: string) => {
     const ws = workspaceIdRef.current;
     try {
@@ -1502,10 +1982,12 @@ export default function App() {
       // Dropped if the user switched workspace meanwhile, like the
       // other card updates above.
       if (workspaceIdRef.current !== ws) return;
-      const message =
-        typeof outcome?.message === "string" && outcome.message
-          ? outcome.message
-          : "That generation was cancelled, so nothing from it will appear later.";
+      void outcome;
+      // A cancellation is the user's own choice: settle the card
+      // neutrally ("Generation cancelled"), never as a red failure.
+      // The worker's own terminal event, if it still arrives, is
+      // ignored because the job is already finished here.
+      const message = "That generation was cancelled, so nothing from it will appear later.";
       dispatch({
         type: "delivery",
         event: { conversationId: ws ?? "", jobId, kind: { kind: "error", message } },
@@ -1513,7 +1995,7 @@ export default function App() {
       dispatchPodium({ type: "failed", jobId });
     } catch (error) {
       if (workspaceIdRef.current !== ws) return;
-      setAnnounce(`That job couldn't be cancelled just now: ${String(error)}`);
+      announceNow(`That job couldn't be cancelled just now: ${String(error)}`);
     }
   }, []);
 
@@ -1553,41 +2035,90 @@ export default function App() {
   const screenRef = useRef<Screen>("chat");
   screenRef.current = screen;
 
+  // An attached or dropped picture needs a chat to land in. In an
+  // open chat it joins that chat; from home or the gallery it starts
+  // a brand-new chat, like a first send does: the chat is created
+  // only once there is a picture to put in it, so cancelling the
+  // picker never leaves an empty chat behind. What the user already
+  // typed on the starting surface carries over with the picture.
+  const ensureImportWorkspace = useCallback(async (): Promise<string | null> => {
+    const startFresh =
+      screenRef.current === "gallery" || atHomeRef.current || !workspaceIdRef.current;
+    if (!startFresh) return workspaceIdRef.current;
+    if (importInFlightRef.current) return null;
+    importInFlightRef.current = true;
+    try {
+      const created = await createWorkspace("New chat");
+      if (!created) {
+        dispatch({
+          type: "notice_added",
+          id: `attach-err-${Date.now()}`,
+          text: "That picture couldn't be attached because the chat couldn't be created.",
+          settingsAction: false,
+        });
+        return null;
+      }
+      const fromHome = atHomeRef.current;
+      const carried = fromHome ? chatStateRef.current.draft : galleryDraftRef.current;
+      if (carried.trim().length > 0) {
+        const next = withDraft(draftsRef.current, created.id, carried);
+        draftsRef.current = next;
+        setDrafts(next);
+      }
+      if (fromHome) clearDraft(HOME_DRAFT_KEY);
+      setGalleryDraft("");
+      openFreshWorkspace(created.id);
+      // Fresh chat: nothing to read back, so the dropped picture can
+      // be imported (and its card shown) right away.
+      restoreDraft(created.id);
+      return created.id;
+    } finally {
+      importInFlightRef.current = false;
+    }
+  }, [createWorkspace, clearDraft, openFreshWorkspace, restoreDraft]);
+
+  // An import problem (too large, not a readable picture) is about
+  // the file, not the connection: shown as a plain notice (never the
+  // "needs a connection" banner), moved to the chat that owns the
+  // card, and toasted so it is visible even from the Gallery.
+  const showImportError = useCallback(
+    (text: string) => {
+      dispatch({
+        type: "notice_added",
+        id: `attach-err-${Date.now()}`,
+        text,
+        settingsAction: looksLikeConnectionError(text),
+      });
+      announceNow(text);
+      if (screenRef.current !== "chat") setScreen("chat");
+    },
+    [announceNow],
+  );
+
   const importByPath = useCallback(
     async (path: string) => {
-      const ws = workspaceIdRef.current;
+      const ws = await ensureImportWorkspace();
       if (!ws) return;
       try {
         const card = await importReferenceImage(ws, { path });
         if (card.versionId) onImportedCard(ws, card.id, card.versionId);
       } catch (error) {
-        dispatch({
-          type: "notice_added",
-          id: `attach-err-${Date.now()}`,
-          text: String(error),
-          settingsAction: true,
-        });
-        if (screenRef.current !== "chat") setScreen("chat");
+        showImportError(String(error));
       }
     },
-    [onImportedCard],
+    [ensureImportWorkspace, onImportedCard, showImportError],
   );
 
   const importByFile = useCallback(
     async (file: File) => {
-      const ws = workspaceIdRef.current;
-      if (!ws) return;
       // Refuse oversized files before reading/encoding them whole
       // (the core enforces the same 25 MB bound again).
       if (file.size > 25 * 1024 * 1024) {
-        dispatch({
-          type: "notice_added",
-          id: `attach-err-${Date.now()}`,
-          text: "That picture is too large. Choose one under 25 MB.",
-          settingsAction: true,
-        });
+        showImportError("That picture is too large. Choose one under 25 MB.");
         return;
       }
+      const ws = await ensureImportWorkspace();
+      if (!ws) return;
       try {
         const buffer = new Uint8Array(await file.arrayBuffer());
         let binary = "";
@@ -1601,23 +2132,13 @@ export default function App() {
         });
         if (card.versionId) onImportedCard(ws, card.id, card.versionId);
       } catch (error) {
-        dispatch({
-          type: "notice_added",
-          id: `attach-err-${Date.now()}`,
-          text: String(error),
-          settingsAction: true,
-        });
-        if (screenRef.current !== "chat") setScreen("chat");
+        showImportError(String(error));
       }
     },
-    [onImportedCard],
+    [ensureImportWorkspace, onImportedCard, showImportError],
   );
 
   const pickReferenceImage = useCallback(async () => {
-    if (!workspaceIdRef.current) {
-      setAnnounce("Open a chat first, then attach a picture there.");
-      return;
-    }
     if (isTauri()) {
       try {
         const { open } = await import("@tauri-apps/plugin-dialog");
@@ -1665,7 +2186,7 @@ export default function App() {
       setScreen("chat");
       setPodiumFull(false);
       try {
-        const fresh = await refreshAssets(item.workspaceId);
+        const fresh = await refreshAssets(item.workspaceId, { keepOpen: true });
         await loadConversation(item.workspaceId);
         if (workspaceIdRef.current === item.workspaceId) restoreDraft(item.workspaceId);
         const version = fresh
@@ -1673,7 +2194,7 @@ export default function App() {
           .find((v) => v.id === item.versionId);
         if (version) viewVersion(version);
       } catch (error) {
-        setAnnounce(`That model couldn't be opened: ${String(error)}`);
+        announceNow(`That model couldn't be opened: ${String(error)}`);
       }
     },
     [refreshAssets, loadConversation, viewVersion, stashCurrentDraft, restoreDraft],
@@ -1687,11 +2208,11 @@ export default function App() {
       setScreen("chat");
       setPendingCardVersionId(item.versionId);
       try {
-        await refreshAssets(item.workspaceId);
+        await refreshAssets(item.workspaceId, { keepOpen: true });
         await loadConversation(item.workspaceId);
         if (workspaceIdRef.current === item.workspaceId) restoreDraft(item.workspaceId);
       } catch (error) {
-        setAnnounce(`That picture couldn't be opened: ${String(error)}`);
+        announceNow(`That picture couldn't be opened: ${String(error)}`);
       }
     },
     [refreshAssets, loadConversation, stashCurrentDraft, restoreDraft],
@@ -1714,7 +2235,7 @@ export default function App() {
   }, [goHome]);
   const goGallery = useCallback(() => setScreen("gallery"), []);
   const goSettings = useCallback(() => {
-    setScreen("settings");
+    openSettingsScreen();
     setSettingsTab("models");
   }, []);
 
@@ -1755,17 +2276,150 @@ export default function App() {
         })()
       : null;
 
+  // While a question card is showing, the composer is where your own
+  // typed answer goes: the card is docked right above the composer,
+  // attached to it, not in the scrolling transcript. The card's step
+  // state lives here so the composer's Send and the card's Next
+  // advance the same questions.
+  const choicesItem = chatState.items.find((item) => item.type === "choices");
+  const pendingQuestions =
+    choicesItem && choicesItem.type === "choices" ? choicesItem.questions : null;
+  const awaitingQuestionAnswer = pendingQuestions !== null;
+  const [questionIndex, setQuestionIndex] = useState(0);
+  const [questionSelected, setQuestionSelected] = useState<number | null>(null);
+  const [questionAnswers, setQuestionAnswers] = useState<(string | null)[]>([]);
+  // Which option (if any) was picked on each step, so going Back
+  // shows the earlier pick again.
+  const [questionPicks, setQuestionPicks] = useState<(number | null)[]>([]);
+  // A new question set starts from its first step.
+  useEffect(() => {
+    setQuestionIndex(0);
+    setQuestionSelected(null);
+    setQuestionAnswers([]);
+    setQuestionPicks([]);
+  }, [pendingQuestions]);
+  // The card docks onto the composer: put the caret there as soon as
+  // it appears so a typed answer can be given right away.
+  const hadQuestionCardRef = useRef(false);
+  useEffect(() => {
+    if (awaitingQuestionAnswer && !hadQuestionCardRef.current) {
+      setComposerFocusNonce((n) => n + 1);
+    }
+    hadQuestionCardRef.current = awaitingQuestionAnswer;
+  }, [awaitingQuestionAnswer]);
+
+  const clearComposerDraft = useCallback(() => {
+    clearDraft(draftKeyFor(atHomeRef.current, workspaceIdRef.current));
+    dispatch({ type: "draft_changed", text: "" });
+  }, [clearDraft]);
+
+  // Picking an option replaces any typed answer in the composer.
+  const selectQuestionOption = (optionIndex: number) => {
+    setQuestionSelected(optionIndex);
+    if (chatStateRef.current.draft.trim().length > 0) clearComposerDraft();
+  };
+
+  // Sends the answers collected so far, each with its question so
+  // Molly knows which answer is which ("What size? → Large"). With no
+  // answers at all the card is simply dismissed.
+  const sendQuestionAnswers = (answers: (string | null)[]) => {
+    if (!pendingQuestions) return;
+    const message = answersMessage(pendingQuestions, answers);
+    if (!message) {
+      dispatch({ type: "choices_cleared" });
+      return;
+    }
+    const ws = workspaceIdRef.current;
+    if (!ws || chatStateRef.current.replyStreaming) return;
+    void sendText(ws, message);
+  };
+
+  // Next on the card and Send/Enter in the composer do the same thing:
+  // take this step's answer (typed text first, else the picked option),
+  // move to the next question, and only after the last step send all
+  // the answers as one message.
+  const submitQuestionAnswer = () => {
+    if (!pendingQuestions) return;
+    const current = pendingQuestions[questionIndex];
+    if (!current) return;
+    const typed = chatStateRef.current.draft.trim();
+    const chosen =
+      typed.length > 0
+        ? typed
+        : questionSelected !== null
+          ? current.options[questionSelected]
+          : null;
+    if (chosen === null) return;
+    if (typed.length > 0) clearComposerDraft();
+    const answers = [...questionAnswers];
+    answers[questionIndex] = chosen;
+    const picks = [...questionPicks];
+    picks[questionIndex] = typed.length > 0 ? null : questionSelected;
+    if (questionIndex >= pendingQuestions.length - 1) {
+      sendQuestionAnswers(answers);
+      return;
+    }
+    setQuestionAnswers(answers);
+    setQuestionPicks(picks);
+    setQuestionIndex(questionIndex + 1);
+    setQuestionSelected(picks[questionIndex + 1] ?? null);
+  };
+
+  // Skip leaves this question unanswered and moves on (on the last
+  // step it sends whatever was answered; nothing answered dismisses
+  // the card).
+  const skipQuestion = () => {
+    if (!pendingQuestions) return;
+    const answers = [...questionAnswers];
+    answers[questionIndex] = null;
+    const picks = [...questionPicks];
+    picks[questionIndex] = null;
+    if (questionIndex >= pendingQuestions.length - 1) {
+      sendQuestionAnswers(answers);
+      return;
+    }
+    setQuestionAnswers(answers);
+    setQuestionPicks(picks);
+    setQuestionIndex(questionIndex + 1);
+    setQuestionSelected(picks[questionIndex + 1] ?? null);
+  };
+
+  const backQuestion = () => {
+    if (questionIndex === 0) return;
+    const previous = questionIndex - 1;
+    setQuestionIndex(previous);
+    setQuestionSelected(questionPicks[previous] ?? null);
+  };
+
+  // While Molly is writing her reply the composer shows Stop (not
+  // Send); Stop halts the reply. Background work after the reply's
+  // words (the brief update) never locks the composer: you can keep
+  // typing and sending while Molly finishes thinking in the
+  // background, and the working row stays visible until it is done.
+  const composerBusy = chatState.replyStreaming;
+  const stopComposerWork = () => {
+    const ws = workspaceIdRef.current;
+    if (!ws) return;
+    if (chatStateRef.current.replyStreaming) {
+      void stopReplyCmd(ws).catch(() => {});
+    }
+  };
   const chatComposer = (
     <Composer
       value={chatState.draft}
       onChange={onDraftChange}
-      onSend={() => void sendChat()}
-      streaming={chatState.replyStreaming}
-      onStop={() => {
-        const ws = workspaceIdRef.current;
-        if (ws) void stopReplyCmd(ws).catch(() => {});
+      onSend={() => {
+        if (awaitingQuestionAnswer) submitQuestionAnswer();
+        else void sendChat();
       }}
-      placeholder="Describe an asset, or drop a reference image"
+      streaming={composerBusy}
+      onStop={stopComposerWork}
+      allowSendWithoutText={awaitingQuestionAnswer && questionSelected !== null}
+      placeholder={
+        awaitingQuestionAnswer
+          ? "Type your own answer, or pick an option above"
+          : "Describe an asset, or drop a reference image"
+      }
       ariaLabel="Message Molly"
       onAttach={() => void pickReferenceImage()}
       onDropFile={(file) => void importByFile(file)}
@@ -1800,15 +2454,14 @@ export default function App() {
         <p className="connect-card-title">Molly needs a chat model before she can talk</p>
         <p className="connect-card-body">
           Connect a vision-capable chat model in Settings → Models and she'll be right here.
-          Picture and 3D services are only needed when you want to make something. Anything
-          you type is kept while you set up.
+          Picture and 3D services are only needed when you want to make something.
         </p>
       </div>
       <button
         type="button"
         className="btn btn-primary connect-card-btn"
         onClick={() => {
-          setScreen("settings");
+          openSettingsScreen();
           setSettingsTab("models");
         }}
       >
@@ -1817,11 +2470,49 @@ export default function App() {
     </div>
   );
 
-  // Only chats that have started (at least one message) are
-  // listed; the currently open one always shows while it goes.
-  const visibleWorkspaces = workspaces.filter(
-    (w) => (w.messageCount ?? 1) > 0 || w.id === workspaceId,
+  // Only chats that have started (at least one message or an
+  // imported reference picture) are listed; the currently open one
+  // always shows while it goes. Memoized (with the memoized sidebar)
+  // so streaming a reply does not rebuild the list every update.
+  const visibleWorkspaces = useMemo(
+    () =>
+      // Newest activity first: a new chat appears at the top of the
+      // list, not at the bottom.
+      orderChatsNewestFirst(
+        workspaces.filter(
+          (w) =>
+            (w.messageCount ?? 1) > 0 ||
+            (w.imageCardCount ?? 0) > 0 ||
+            w.id === workspaceId,
+        ),
+      ),
+    [workspaces, workspaceId],
   );
+
+  // Stable handlers: Sidebar and Podium are memoized, so a streamed
+  // token no longer re-renders the chat list or the 3D canvas.
+  const toggleSidebar = useCallback(() => setSidebarCollapsed((v) => !v), []);
+  const togglePodiumFull = useCallback(() => setPodiumFull((v) => !v), []);
+  const dismissExportOutcome = useCallback(() => setExportOutcome(null), []);
+  const onNewChatClick = useCallback(() => void newChat(), [newChat]);
+  const onSelectChat = useCallback(
+    (id: string) => void selectWorkspace(id),
+    [selectWorkspace],
+  );
+  const onRenameChat = useCallback(
+    (id: string, title: string) => void renameWorkspace(id, title),
+    [renameWorkspace],
+  );
+  const onDeleteChat = useCallback(
+    (id: string) => void deleteWorkspace(id),
+    [deleteWorkspace],
+  );
+  const exportSelected = useCallback(() => {
+    if (selectedVersion) void exportVersion(selectedVersion);
+  }, [selectedVersion, exportVersion]);
+  const exportOriginal = useCallback(() => {
+    if (selectedVersion) void exportVersion(selectedVersion, true);
+  }, [selectedVersion, exportVersion]);
 
   const sidebar = (
     <Sidebar
@@ -1829,64 +2520,71 @@ export default function App() {
       workspaces={visibleWorkspaces}
       currentId={atHome ? null : workspaceId}
       collapsed={sidebarCollapsed}
-      onToggleCollapsed={() => setSidebarCollapsed((v) => !v)}
+      onToggleCollapsed={toggleSidebar}
       onHome={goChat}
       onGallery={goGallery}
       onSettings={goSettings}
-      onNewChat={() => void newChat()}
-      onSelect={(id) => void selectWorkspace(id)}
-      onRename={(id, title) => void renameWorkspace(id, title)}
+      onNewChat={onNewChatClick}
+      onSelect={onSelectChat}
+      onRename={onRenameChat}
+      onDelete={onDeleteChat}
       currentStatus={screen === "chat" ? currentStatus : null}
       currentStatusTone={generationRunning ? "running" : selectedVersion ? "success" : "muted"}
     />
   );
 
-  let content: React.ReactNode;
-  if (screen === "gallery") {
-    content = (
-      <main className="main-panel" aria-label="Gallery">
-        <Gallery
-          items={galleryItems}
-          loading={galleryLoading}
-          imageUrlFor={getImageData}
-          onOpenImage={(item) => void openGalleryImage(item)}
-          onOpenAsset={(item) => void openGalleryAsset(item)}
-          composer={
-            <Composer
-              value={galleryDraft}
-              onChange={setGalleryDraft}
-              onSend={() => void startNewChatWithText(galleryDraft)}
-              placeholder="Describe something new"
-              ariaLabel="Describe something new"
-              onAttach={() => void pickReferenceImage()}
-              onDropFile={(file) => void importByFile(file)}
-              onDropPath={(path) => void importByPath(path)}
-            />
-          }
-        />
-      </main>
-    );
-  } else if (screen === "settings") {
-    content = (
-      <main className="main-panel" aria-label="Settings">
-        {settingsTab === "models" ? (
-          <ModelsSettings
-            onOpenAppearance={() => setSettingsTab("appearance")}
-            onChanged={() => void loadProfiles()}
-            focusRequest={settingsFocus}
-          />
-        ) : (
-          <Appearance
-            theme={theme}
-            onPick={pickTheme}
-            onOpenModels={() => setSettingsTab("models")}
-          />
-        )}
-      </main>
-    );
-  } else {
-    content = (
+  // One stable fragment for every screen: the three slots below keep
+  // their positions, so React never unmounts the hidden Settings
+  // panel (or its unsaved typing) when switching to the Gallery or a
+  // chat and back.
+  const content: React.ReactNode = (
       <>
+        {screen === "gallery" ? (
+          <main className="main-panel" aria-label="Gallery">
+            <Gallery
+              items={galleryItems}
+              loading={galleryLoading}
+              imageUrlFor={getImageData}
+              onOpenImage={(item) => void openGalleryImage(item)}
+              onOpenAsset={(item) => void openGalleryAsset(item)}
+              composer={
+                <Composer
+                  value={galleryDraft}
+                  onChange={setGalleryDraft}
+                  onSend={() => void startNewChatWithText(galleryDraft)}
+                  placeholder="Describe something new"
+                  ariaLabel="Describe something new"
+                  onAttach={() => void pickReferenceImage()}
+                  onDropFile={(file) => void importByFile(file)}
+                  onDropPath={(path) => void importByPath(path)}
+                />
+              }
+            />
+          </main>
+        ) : null}
+        {/* Settings stays mounted (hidden) after the first visit, so
+            unsaved typing survives a trip to a chat or the Gallery. */}
+        {settingsVisited ? (
+          <main className="main-panel" aria-label="Settings" hidden={screen !== "settings"}>
+            <div className="settings-tab" hidden={settingsTab !== "models"}>
+              <ModelsSettings
+                onOpenAppearance={() => setSettingsTab("appearance")}
+                onChanged={() => void loadProfiles()}
+                focusRequest={settingsFocus}
+                reloadNonce={connectionsNonce}
+              />
+            </div>
+            {settingsTab === "models" ? null : (
+              <Appearance
+                theme={theme}
+                onPick={pickTheme}
+                onOpenModels={() => setSettingsTab("models")}
+              />
+            )}
+          </main>
+        ) : null}
+        {screen === "chat" ? (
+        <>
         {!podiumFull ? (
           <main className="main-panel" aria-label="Your workspace">
             <div className="main-head">
@@ -1908,6 +2606,19 @@ export default function App() {
               </button>
             </div>
             {!loaded ? (
+              <div className="opening">
+                <p className="screen-muted">Loading your workspace…</p>
+              </div>
+            ) : !atHome && conversationLoading ? (
+              // An existing chat is being read: its transcript is
+              // empty for the moment, but showing the new-chat hero
+              // here would flash and then jump to the history.
+              <div className="opening">
+                <p className="screen-muted">Opening your chat…</p>
+              </div>
+            ) : isEmpty && !profilesLoaded ? (
+              // Connections are still loading: showing the connect
+              // card now would flash and vanish a moment later.
               <div className="opening">
                 <p className="screen-muted">Loading your workspace…</p>
               </div>
@@ -1950,8 +2661,21 @@ export default function App() {
               <>
                 <Conversation
                   items={chatState.items}
-                  briefConfirmed={briefConfirmed}
+                  briefConfirmed={briefConfirmed && !lastJobFellThrough(chatState.items)}
                   confirmPending={confirmPending}
+                  referencePending={imagePending}
+                  briefPending={workspaceId !== null && pendingTurns[workspaceId] !== undefined}
+                  jobRunning={jobRunning}
+                  referencePictureUsed={referencePictureUsed}
+                  onRetryJob={() => {
+                    const brief = chatStateRef.current.brief;
+                    if (brief) void confirmMake(brief);
+                  }}
+                  onCancelImage={cancelPicture}
+                  onRetryImage={() => {
+                    const ws = workspaceIdRef.current;
+                    if (ws) void startReferenceFromChat(ws);
+                  }}
                   onSaveBrief={(brief) => saveBriefForm(brief)}
                   onConfirmBrief={(brief) => void confirmMake(brief)}
                   onReferenceBrief={(brief) => void createReference(brief)}
@@ -1964,7 +2688,29 @@ export default function App() {
                   onOpenSettings={goSettings}
                   thinking={chatState.replyStreaming && chatState.activeReplyId === null}
                 />
-                <div className="conversation-composer">{chatComposer}</div>
+                <div
+                  className={
+                    pendingQuestions
+                      ? "conversation-composer dock-open"
+                      : "conversation-composer"
+                  }
+                >
+                  <div className="composer-dock">
+                    {pendingQuestions ? (
+                      <QuestionCard
+                        questions={pendingQuestions}
+                        index={questionIndex}
+                        selected={questionSelected}
+                        onSelect={selectQuestionOption}
+                        typedAnswer={chatState.draft}
+                        onNext={submitQuestionAnswer}
+                        onBack={backQuestion}
+                        onSkip={skipQuestion}
+                      />
+                    ) : null}
+                    {chatComposer}
+                  </div>
+                </div>
               </>
             )}
           </main>
@@ -2000,24 +2746,21 @@ export default function App() {
             full={podiumFull}
             showHud={showHud}
             exportOutcome={exportOutcome}
-            onSelectVersion={(version) => viewVersion(version)}
-            onToggleFull={() => setPodiumFull((v) => !v)}
-            onExportSelected={() => {
-              if (selectedVersion) void exportVersion(selectedVersion);
-            }}
-            onExportOriginal={() => {
-              if (selectedVersion) void exportVersion(selectedVersion, true);
-            }}
-            onShowInFolder={() => void showExportInFolder()}
-            onDismissExport={() => setExportOutcome(null)}
+            onSelectVersion={viewVersion}
+            onToggleFull={togglePodiumFull}
+            onExportSelected={exportSelected}
+            onExportOriginal={exportOriginal}
+            onShowInFolder={showExportInFolder}
+            onDismissExport={dismissExportOutcome}
             onTriangles={handleTriangles}
             onFps={handleFps}
           />
           </>
         ) : null}
+        </>
+        ) : null}
       </>
-    );
-  }
+  );
 
   return (
     <div
@@ -2079,8 +2822,10 @@ export default function App() {
           event.target.value = "";
         }}
       />
+      {/* The toast carries `announce` (and is the live region for
+          it); the visually hidden region keeps the asset summary. */}
+      <Toast text={toast} />
       <span className="sr-only" role="status" aria-live="polite">
-        {announce}
         {selectedVersion && screen === "chat"
           ? ` Version ${selectedVersion.versionNumber}, ${selectedVersion.traits.triangleCount.toLocaleString()} triangles, ${traitSummary(selectedVersion.traits)}.`
           : ""}
@@ -2098,13 +2843,35 @@ function limitWithinChat(
   stored: number,
   min: number,
 ): number {
-  const chat = document.querySelector<HTMLElement>(".main-panel");
+  // Settings stays in the page while hidden: measure the panel shown.
+  const chat = document.querySelector<HTMLElement>(".main-panel:not([hidden])");
   const panel = document.querySelector<HTMLElement>(panelSelector);
   if (!chat || !panel) return requested;
   // The stored width can be larger than what is shown when the
   // window is small; growth is measured from the rendered width.
   const current = Math.min(stored, panel.getBoundingClientRect().width);
   return limitToChatRoom(requested, current, chat.getBoundingClientRect().width, min);
+}
+
+/** Whether an error sentence is about a missing or unreachable
+ *  connection (only those offer the Settings action). */
+function looksLikeConnectionError(text: string): boolean {
+  return /\bconnect(ed)?\b|service address|no model|settings → models|unreachable/i.test(text);
+}
+
+/** A stored job error shown to the user only when it reads as a
+ *  plain sentence; technical text falls back to the standard line. */
+function plainJobError(lastError: string | null): string {
+  const text = (lastError ?? "").trim();
+  if (
+    text.length > 0 &&
+    text.length <= 240 &&
+    /^[A-Z]/.test(text) &&
+    !/\bpanic|panicked|Err\(|unwrap|SQLITE|os error|timeout|timed out\b/i.test(text)
+  ) {
+    return text;
+  }
+  return "That model could not be made. Your brief is saved — you can try again.";
 }
 
 function convertFileSrcSafe(path: string): string {

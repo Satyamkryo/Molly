@@ -16,6 +16,10 @@ export interface ProfileDto {
   optionsJson: string;
   hasKey: boolean;
   activeChat?: boolean;
+  /** The connection the app would use for reference pictures. */
+  activeImage?: boolean;
+  /** The connection the app would use for 3D models. */
+  activeModel?: boolean;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -97,19 +101,46 @@ export function defaultSlotIds(profiles: ProfileDto[]): SlotIds {
   // Same legacy distinction as profileBelongsToSlot: no-role
   // workflow profiles default to the 3D card; other no-role
   // profiles keep the picture-card fallback.
+  // The connection the backend resolver actually uses (the saved
+  // active choice, marked by list_profiles) is shown first, so the
+  // card reflects which connection Molly will use.
   const image =
+    generation.find((p) => p.activeImage && profileBelongsToSlot(p, "image")) ??
     generation.find((p) => roleOf(p) === "image") ??
     generation.find((p) => roleOf(p) === null && p.adapter !== "workflow") ??
     generation.find((p) => roleOf(p) === "both");
   const model =
+    generation.find((p) => p.activeModel && profileBelongsToSlot(p, "model")) ??
     generation.find((p) => roleOf(p) === "model") ??
     generation.find((p) => roleOf(p) === "both") ??
     generation.find((p) => roleOf(p) === null && p.adapter === "workflow");
   return {
-    chat: candidatesForSlot(profiles, "chat")[0]?.id ?? "",
+    chat:
+      candidatesForSlot(profiles, "chat").find((p) => p.activeChat)?.id ??
+      candidatesForSlot(profiles, "chat")[0]?.id ??
+      "",
     image: image?.id ?? "",
     model: model?.id ?? "",
   };
+}
+
+/** Which connection each card shows after the list was read again. A
+ *  card stays on the one being looked at, unless that connection is
+ *  gone or the active one was switched meanwhile (for example by
+ *  Molly, in chat): then it shows the one Molly now uses. */
+export function nextSlotIds(
+  shown: SlotIds,
+  before: ProfileDto[],
+  after: ProfileDto[],
+): SlotIds {
+  const wasActive = defaultSlotIds(before);
+  const active = defaultSlotIds(after);
+  const pick = (slot: Slot): string => {
+    const stillThere = after.some((p) => p.id === shown[slot] && profileBelongsToSlot(p, slot));
+    const switched = wasActive[slot] !== "" && wasActive[slot] !== active[slot];
+    return stillThere && !switched ? shown[slot] : active[slot];
+  };
+  return { chat: pick("chat"), image: pick("image"), model: pick("model") };
 }
 
 /** The profile id a card form saves against ("" = create new). */

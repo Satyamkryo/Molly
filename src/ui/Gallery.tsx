@@ -57,6 +57,9 @@ export function buildGalleryItems(
   for (const bundle of assets) {
     for (const version of bundle.versions) {
       if (version.kind !== "glb") continue;
+      // Only delivered models: rejected attempts and candidates of
+      // runs that never delivered them stay hidden.
+      if (version.delivered === false) continue;
       items.push({
         key: `3d:${version.id}`,
         kind: "3d",

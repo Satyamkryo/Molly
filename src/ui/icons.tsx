@@ -122,6 +122,16 @@ export function PencilIcon({ size = 16 }: IconProps) {
   return base(size, <path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" />);
 }
 
+export function TrashIcon({ size = 16 }: IconProps) {
+  return base(
+    size,
+    <>
+      <path d="M4 7h16M9 7V5h6v2M18 7l-1 13H7L6 7" />
+      <path d="M10 11v5M14 11v5" />
+    </>,
+  );
+}
+
 export function MonitorIcon({ size = 16 }: IconProps) {
   return base(
     size,

@@ -12,6 +12,7 @@ import {
   fetchedCatalogStatus,
   generationCatalogMessage,
   hydrateCardState,
+  nextSlotIds,
   profileBelongsToSlot,
   profileIdForForm,
   resolvePickerValue,
@@ -284,5 +285,62 @@ describe("Bug 3: picker contents after Test connection", () => {
     expect(catalogKeyFor(null, "chat")).toBe("new:chat");
     expect(catalogKeyFor("", "image")).toBe("new:image");
     expect(catalogKeyFor("profile-9", "chat")).toBe("profile-9");
+  });
+});
+
+describe("active generation connection", () => {
+  it("shows the connection the resolver uses, marked active, first", () => {
+    const list: ProfileDto[] = [
+      profile({
+        id: "img-old",
+        kind: "generation",
+        adapter: "protocol",
+        optionsJson: '{"role":"image"}',
+        createdAtMs: 1,
+      }),
+      profile({
+        id: "img-new",
+        kind: "generation",
+        adapter: "protocol",
+        optionsJson: '{"role":"image"}',
+        activeImage: true,
+        createdAtMs: 2,
+      }),
+      profile({
+        id: "model-old",
+        kind: "generation",
+        adapter: "protocol",
+        optionsJson: '{"role":"model"}',
+        createdAtMs: 1,
+      }),
+      profile({
+        id: "model-new",
+        kind: "generation",
+        adapter: "workflow",
+        optionsJson: '{"role":"model"}',
+        activeModel: true,
+        createdAtMs: 2,
+      }),
+    ];
+    const slots = defaultSlotIds(list);
+    expect(slots.image).toBe("img-new");
+    expect(slots.model).toBe("model-new");
+  });
+});
+
+describe("Settings kept open while a connection changes in chat", () => {
+  const p = (id: string, over: object = {}) => ({
+    id, label: id, kind: "generation", baseUrl: "http://x", modelId: null, adapter: "protocol",
+    hasKey: false, optionsJson: JSON.stringify({ role: "image" }), createdAtMs: 1, updatedAtMs: 1, ...over,
+  });
+  const none = { chat: "", image: "", model: "" };
+  it("follows a switch made in chat", () => {
+    const before = [p("a", { activeImage: true }), p("b")];
+    const after = [p("a"), p("b", { activeImage: true })];
+    expect(nextSlotIds({ ...none, image: "a" }, before, after).image).toBe("b");
+  });
+  it("keeps the connection being looked at when nothing was switched", () => {
+    const list = [p("a", { activeImage: true }), p("b")];
+    expect(nextSlotIds({ ...none, image: "b" }, list, [...list, p("c")]).image).toBe("b");
   });
 });

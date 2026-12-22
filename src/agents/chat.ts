@@ -1,5 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { Brief, DeliveryEvent, Region } from "../chat/reducer";
+import type { AssetBundleView } from "../podium/types";
 
 /** One streamed token (or the final marker) from the Rust core. */
 export interface ChatStreamEvent {
@@ -46,19 +47,53 @@ export interface AppActionDto {
   profileId: string | null;
 }
 
+/**
+ * What one `send_message` turn returns: as soon as the reply's words
+ * are finished. The brief update and any app action come separately
+ * on the `molly-brief` window event (see `BriefUpdateEvent`).
+ */
 export interface TurnResult {
   reply: string;
+  /** 1-based turn number within this chat; matches the `turn` on
+   *  the brief event for this turn. */
+  turn: number;
+  secretRemoved: boolean;
+  stopped: boolean;
+  tokens: number;
+  /** True when a background brief/app-action proposal will follow;
+   *  false for small talk, which is answered straight. */
+  proposalPending: boolean;
+}
+
+/**
+ * The background proposal for one turn, emitted on `molly-brief`
+ * once the second Main Chat call finishes (after the reply's words
+ * are already on screen). `turn` lets the UI tell a proposal for the
+ * newest turn from one for an older turn.
+ */
+export interface QuestionChoices {
+  /** The short question as asked, when supplied. */
+  question: string | null;
+  /** Two to four short answers, the recommended one first. */
+  options: string[];
+  /** 0-based index of the recommended answer, when one is marked. */
+  recommended: number | null;
+}
+
+export interface BriefUpdateEvent {
+  workspaceId: string;
+  turn: number;
   brief: Brief | null;
   briefRejected: boolean;
   refusedToolRequest: string | null;
   appAction: AppActionDto | null;
-  /** Plain-words explanation when a consented app action could
-   *  not be done as asked, or the Settings path for a chat-model
-   *  switch request. Shown as an in-conversation notice. */
+  /** Plain-words explanation when a consented app action could not
+   *  be done as asked, or the Settings path for a chat-model switch
+   *  request. Shown as an in-conversation notice. */
   appActionNotice: string | null;
-  secretRemoved: boolean;
-  stopped: boolean;
-  tokens: number;
+  /** The questions Molly just asked (each with suggested answers),
+   *  when any. Answered on one card, one step per question. */
+  choices: QuestionChoices[] | null;
 }
 
 export async function sendMessage(
@@ -116,7 +151,8 @@ export interface ConfirmResult {
     | "missingService"
     | "missingBrief"
     | "needsReferenceImage"
-    | "needsApproval";
+    | "needsApproval"
+    | "alreadyRunning";
   message: string | null;
   settingsAction: string | null;
   path: string | null;
@@ -170,6 +206,15 @@ export async function commentOnImage(
     region,
     comment,
   });
+}
+
+/** Stops a picture (or a change to one) still being made. Returns the
+ *  card as it now stands: cancelled, or back to its earlier picture. */
+export async function cancelReferenceImage(
+  workspaceId: string,
+  cardId: string,
+): Promise<ImageCardRecord> {
+  return invoke<ImageCardRecord>("cancel_reference_image", { workspaceId, cardId });
 }
 
 export async function approveImage(
@@ -234,10 +279,33 @@ export interface JobSummary {
   attempt: number;
   resultVersionId: string | null;
   lastError: string | null;
+  createdAtMs: number;
 }
 
 export async function listJobs(workspaceId: string): Promise<JobSummary[]> {
   return invoke<JobSummary[]>("list_jobs", { workspaceId });
+}
+
+/** A picture card as the store reports it: the card row plus the
+ *  approved version (if any) resolved from the approval table. */
+export interface SnapshotImageCard extends ImageCardRecord {
+  approvedVersionId: string | null;
+}
+
+/** One consistent read of everything the open chat shows. */
+export interface WorkspaceSnapshot {
+  messages: StoredMessage[];
+  brief: Brief | null;
+  assets: AssetBundleView[];
+  imageCards: SnapshotImageCard[];
+  /** Version ids per card id, oldest first. */
+  cardVersions: Record<string, string[]>;
+  jobs: JobSummary[];
+}
+
+/** Reads the open chat's whole state in one IPC call. */
+export async function workspaceSnapshot(workspaceId: string): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>("workspace_snapshot", { workspaceId });
 }
 
 export type { DeliveryEvent };

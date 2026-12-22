@@ -76,3 +76,17 @@ describe("gallery items", () => {
     expect(filterGalleryItems(items, "all")).toHaveLength(2);
   });
 });
+
+describe("gallery hides undelivered attempts", () => {
+  it("lists only delivered GLB versions", () => {
+    const bundle: AssetBundleView = {
+      asset: { id: "a1", workspaceId: "ws1", name: "Chest", createdAtMs: 900 },
+      versions: [
+        version({ id: "delivered", versionNumber: 1, createdAtMs: 1000, delivered: true }),
+        version({ id: "rejected", versionNumber: 2, createdAtMs: 2000, delivered: false }),
+      ],
+    };
+    const items = buildGalleryItems([bundle], [], new Map());
+    expect(items.map((i) => i.key)).toEqual(["3d:delivered"]);
+  });
+});

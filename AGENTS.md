@@ -55,6 +55,7 @@ Milestone 0 sets these (Rust may need `%USERPROFILE%\.cargo\bin` added to PATH; 
 - Regenerate the licence inventory: `py scripts/list_licenses.py` (see `docs/dependency-licenses.md`)
 - Measure footprint/FPS/timings on the debug build: `pwsh -File scripts/measure-m0.ps1` (see `docs/milestone-0-report.md`)
 - Reference protocol server skeleton (plumbing only — every `deploy/` recipe stays NOT ACCEPTED until a real generation verifies it): `py deploy/reference_server.py` (set `MOLLY_DEMO_CUBE=1` only to check the wiring with a demo cube)
+- Mock-stack end-to-end run (real window, temp data, no live services or keys; close any open Molly window first): `pwsh -File scripts/run-mock-e2e.ps1` (starts `scripts/mock_openai_server.py` + the demo-cube 3D server, seeds the temp store, drives send → brief → picture → approve → Make it → podium → export, prints timings)
 
 ## Rules
 

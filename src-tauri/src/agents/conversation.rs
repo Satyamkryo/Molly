@@ -6,12 +6,19 @@
 //! Flow of a chat turn: record the user message → delivery
 //! `UserSent` → Main Chat (highest scheduler priority) streams
 //! through the persona output filter → delivery `ReplyEnded`
-//! releases held job events once, in arrival order → a second,
-//! non-streamed Main Chat call proposes a validated brief update.
+//! releases held job events once, in arrival order → the turn
+//! returns. A second, non-streamed Main Chat call then proposes a
+//! validated brief update (and any consented app action) in the
+//! background; its result arrives on the [`ProposalSink`] tagged
+//! with the turn number, never holding the reply or the composer.
 //! Ordinary chat never starts a generation: the only path from a
-//! brief to a job is [`prepare_generation`] behind the UI's
-//! explicit confirmation action, which freezes the brief copy the
-//! job will carry.
+//! brief to a job is the UI's explicit confirmation action. That
+//! path creates the durable job and claims it first
+//! ([`ConversationCore::begin_generation`]), so the job card appears
+//! at once, then probes the service and asks Creator for the prompt
+//! behind it ([`ConversationCore::prepare_started`]) before
+//! [`ConversationCore::run_generation_reviewed`] runs it. The brief
+//! copy the job carries is frozen at confirmation time.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,27 +36,29 @@ use super::delivery::{
     DeliveryAction, DeliveryEvent, DeliveryInput, DeliveryKind, DeliveryPhase, DeliveryQueue,
     ReplyOutcome,
 };
-use super::persona::{redact_secrets, OutputFilter};
+use super::persona::{redact_secrets, strip_command_lines, OutputFilter};
 use super::review::{
     closest_candidate, decision_after, final_message, fix_request, regenerate_request,
     validate_candidate, AttemptDecision, CandidateRecord, CreatorReviewer, ReviewOutcome,
     ReviewTempDir, Reviewer, ViewRenderer, WgpuViewRenderer, MAX_ATTEMPTS,
 };
 use super::roles::{
-    artist_instruction, chat_model_switch_request, chat_title_instruction, clean_chat_title,
-    creator_instruction, fallback_chat_title, main_chat_brief_instruction,
-    main_chat_system_messages, parse_artist_output, parse_creator_output, parse_main_chat_proposal,
-    prompt_from_brief, select_generation_path, structured_call, validate_specialist_prompt,
-    AppAction, ArtistOutput, CreatorOutput, GenerationPath, MainChatProposal,
-    CHAT_MODEL_SWITCH_MESSAGE,
+    artist_instruction, asks_for_picture, chat_model_switch_request, chat_title_instruction,
+    clean_chat_title, creator_instruction, fallback_chat_title, is_idle_chitchat,
+    main_chat_brief_instruction, main_chat_system_messages, own_words, parse_artist_output,
+    parse_creator_output, parse_main_chat_proposal, prompt_from_brief, request_too_broad,
+    select_generation_path, structured_call, structured_call_with_retry,
+    validate_specialist_prompt, AppAction, ArtistOutput, CreatorOutput, GenerationPath,
+    MainChatProposal, QuestionChoices, CHAT_MODEL_SWITCH_MESSAGE, TOO_BROAD_NOTE,
 };
 use super::scheduler::{estimate_tokens, LlmScheduler, RolePriority, TokenScope};
+use crate::adapters::openai_images::wait_for_cancel;
 use crate::clock::Clock;
 use crate::jobs::JobEngine;
 use crate::models::profiles::{connection_status_lines, RedactedConnection};
 use crate::render::offscreen::ReviewView;
 use crate::service_protocol::{MollyServiceClient, ServiceCapabilities, SubmitJobRequest};
-use crate::store::{AssetVersion, ImageCard, NewVersion, Store};
+use crate::store::{AssetVersion, ImageCard, Message, NewVersion, Store};
 use crate::tools::stub::ProgressCallback;
 use crate::tools::ToolManifest;
 
@@ -93,44 +102,90 @@ pub type ProviderFactory =
 pub type DeliverySink = Arc<dyn Fn(DeliveryEvent) + Send + Sync>;
 /// Receives streamed reply tokens (already output-filtered).
 pub type TokenSink = Arc<dyn Fn(String) + Send + Sync>;
+/// Receives short human-readable stage names while a prompt is being
+/// curated or refined internally (for example "Curating the prompt",
+/// "Refining the prompt"), so the UI can show what Molly is doing.
+pub type StageCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// A stage callback that ignores every stage (for callers with no UI
+/// to update, such as tests).
+pub fn no_stage() -> StageCallback {
+    Arc::new(|_| {})
+}
+
+/// Receives each completed background proposal for a turn: the
+/// validated brief update and any consented app action, produced by
+/// the second Main Chat call that runs after the reply's words have
+/// finished. The turn itself returns as soon as the words are out;
+/// this arrives a moment later (or not at all when the reply was
+/// stopped, failed, or the app closed first).
+pub type ProposalSink = Arc<dyn Fn(BriefUpdate) + Send + Sync>;
+
+/// One turn's background proposal, delivered once the second model
+/// call finishes. `turn` matches [`TurnOutcome::turn`], so the UI
+/// can tell a proposal for the newest turn from one for an older
+/// turn that finished while a newer message was being answered.
+#[derive(Debug, Clone)]
+pub struct BriefUpdate {
+    pub workspace_id: String,
+    pub turn: u64,
+    /// Newly validated brief, when one formed and was saved.
+    pub brief: Option<Brief>,
+    /// A proposal was malformed even after repair (or the budget ran
+    /// out) and the previous brief was kept.
+    pub brief_rejected: bool,
+    /// A tool the model asked for in chat was refused (consent rule).
+    pub refused_tool_request: Option<String>,
+    /// A validated, consented app-control action for the UI.
+    pub app_action: Option<ResolvedAppAction>,
+    /// Plain-words explanation when an action could not be done, or
+    /// the Settings path for a chat-model switch request.
+    pub app_action_notice: Option<String>,
+    /// The questions the reply just asked, each with suggested
+    /// answers, when the model offered any (answered on one question
+    /// card, one step per question).
+    pub choices: Option<Vec<QuestionChoices>>,
+}
 
 /// Sent once on the token sink when the reply's words are finished,
 /// before any follow-up work in the turn. Streamed tokens are never
 /// empty, so the empty string cannot be confused with reply text.
 pub const REPLY_DONE_MARKER: &str = "";
 
+/// Molly's own words when a generation was cancelled before or
+/// during its run: nothing from it was saved over earlier work.
+pub const CANCELLED_GENERATION_MESSAGE: &str =
+    "That generation was cancelled, so nothing from it was \
+     saved over your earlier work.";
+
 /// Tokens a chat-title request must leave free in the conversation
 /// budget: room for one more reply and its brief update.
 const TITLE_BUDGET_HEADROOM: i64 = 4_096;
 
-/// Outcome of one chat turn.
+/// How long the background brief / question-options / action call may
+/// take before it is abandoned (the reply is already on screen).
+const PROPOSAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Outcome of one chat turn, returned as soon as the reply's words
+/// are finished. The brief update and any app action arrive
+/// separately on the [`ProposalSink`] (see [`BriefUpdate`]).
 #[derive(Debug, Clone)]
 pub struct TurnOutcome {
     pub reply_text: String,
-    /// Newly validated brief proposed this turn, when one formed.
-    pub brief: Option<Brief>,
-    /// A brief proposal was malformed even after repair and the
-    /// previous brief was kept.
-    pub brief_rejected: bool,
-    /// A tool the model asked for in chat was refused (consent rule).
-    pub refused_tool_request: Option<String>,
-    /// A validated, consented app-control action for the UI to
-    /// finish after this turn (navigation, theme, generation-model
-    /// switch, new connection). Model switches and connection
-    /// creation are already applied to the store by the resolver;
-    /// the UI refreshes and navigates from this.
-    pub app_action: Option<ResolvedAppAction>,
-    /// A plain-words explanation produced by the resolver when a
-    /// consented action could not be done (model not listed,
-    /// duplicate connection, unusable address…), or the Settings
-    /// path when the user asks Molly to switch her own chat model.
-    pub app_action_notice: Option<String>,
+    /// 1-based sequence of this turn within its conversation; the
+    /// matching [`BriefUpdate::turn`] carries the same number.
+    pub turn: u64,
     /// The user's message contained secret-shaped material that
     /// was replaced with `[secret removed]` before storage and
     /// before the model saw it.
     pub secret_removed: bool,
     pub stopped: bool,
     pub tokens: i64,
+    /// True when a background brief/app-action proposal will follow
+    /// this turn. Small talk ("hi", "thanks", "how are you?") is
+    /// answered straight, so no proposal runs and the UI shows no
+    /// working indicator.
+    pub proposal_pending: bool,
 }
 
 /// An app action resolved against the store, ready for the UI to
@@ -157,6 +212,9 @@ pub enum ResolvedAppAction {
         /// Canonical card slot: "chat", "image" or "model".
         card: String,
     },
+    /// Start the reference picture the user asked for (the UI runs
+    /// the same picture command the brief card button uses).
+    CreateReferenceImage,
     ReportStatus,
 }
 
@@ -170,6 +228,7 @@ impl ResolvedAppAction {
             ResolvedAppAction::SwitchImageModel { .. } => "switch_image_model",
             ResolvedAppAction::Switch3dModel { .. } => "switch_3d_model",
             ResolvedAppAction::AddConnection { .. } => "add_connection",
+            ResolvedAppAction::CreateReferenceImage => "create_reference_image",
             ResolvedAppAction::ReportStatus => "report_status",
         }
     }
@@ -565,6 +624,7 @@ fn connection_type_named(user_lower: &str, card: &str, connection_type: &str) ->
 /// the user did not ask for is refused, exactly like generation
 /// tool requests in ordinary chat.
 pub fn app_action_consented(action: &AppAction, user_text: &str) -> bool {
+    let user_text = &own_words(user_text);
     let t = user_text.to_lowercase();
     match action {
         AppAction::OpenSettings => t.contains("setting"),
@@ -663,12 +723,53 @@ pub fn app_action_consented(action: &AppAction, user_text: &str) -> bool {
                 type_keys.as_deref(),
             )
         }
+        AppAction::CreateReferenceImage => {
+            // Single-message check; the conversation-level rule (the
+            // request may be a few messages back while the user
+            // answers Molly's questions) lives in `picture_request_open`.
+            asks_for_picture(user_text)
+        }
         AppAction::ReportStatus => {
             t.contains("connect")
                 || t.contains("which model")
                 || t.contains("status")
                 || t.contains("connected")
         }
+    }
+}
+
+/// True when the user's own messages in this conversation ask for a
+/// picture to be made and no picture has been finished since that
+/// request. This is the consent gate for starting a reference picture
+/// from chat: the request can be the latest message ("generate this:
+/// ...") or an earlier one the user is still answering questions
+/// about, but a picture that is already ready closes it until the
+/// user asks again. Assistant, service and tool text never counts.
+pub fn picture_request_open(
+    user_messages: &[(i64, String)],
+    latest_ready_card_ms: Option<i64>,
+) -> bool {
+    let latest_intent = user_messages
+        .iter()
+        .filter(|(_, content)| asks_for_picture(content))
+        .map(|(created_at, _)| *created_at)
+        .max();
+    match latest_intent {
+        None => false,
+        Some(intent_ms) => match latest_ready_card_ms {
+            None => true,
+            Some(card_ms) => intent_ms > card_ms,
+        },
+    }
+}
+
+/// A stored message as the model may see it again: an older reply of
+/// Molly's that spelled out a command must not teach her to repeat it.
+fn without_commands(role: &str, content: &str) -> String {
+    if role == "assistant" {
+        strip_command_lines(content)
+    } else {
+        content.to_string()
     }
 }
 
@@ -730,15 +831,100 @@ pub struct PreparedGeneration {
     pub image_base64: Option<String>,
 }
 
-/// Why a confirmation did not start a job. The brief is preserved in
-/// every case; nothing placeholder is ever presented as success.
+/// The locally validated inputs of a confirmation: the frozen brief
+/// and, when one was approved, that exact picture's bytes.
+struct FrozenConfirmation {
+    workspace_id: String,
+    frozen_brief: Brief,
+    approved_image_version_id: Option<String>,
+    approved_image_bytes: Option<Vec<u8>>,
+}
+
+/// Local validation result: either ready for the capability-dependent
+/// half, or refused with the plain reason.
+enum Confirmation {
+    Ready(FrozenConfirmation),
+    Refused(ConfirmOutcome),
+}
+
+/// A confirmation that passed every local check and now owns a
+/// durable job row, already claimed. The slow preparation (capability
+/// probe, Creator prompt) runs behind the job card the caller shows;
+/// [`ConversationCore::prepare_started`] then routes it and
+/// [`ConversationCore::run_generation_reviewed`] runs it.
+#[derive(Debug, Clone)]
+pub struct StartedGeneration {
+    pub job_id: String,
+    pub lease_token: String,
+    pub workspace_id: String,
+    pub frozen_brief: Brief,
+    pub approved_image_version_id: Option<String>,
+    /// Bytes of the exact approved picture, when one was approved.
+    pub approved_image_bytes: Option<Vec<u8>>,
+    /// Held for as long as something is working on this job.
+    _active: Arc<ActiveGeneration>,
+}
+
+/// Marks a chat as having a model being made, for exactly as long as
+/// the run holds it. The job row alone cannot say this: a row can stay
+/// "running" (its answer was lost) or "pending" (the app closed) with
+/// nobody working on it, and that must never block a new "Make it".
+#[derive(Debug)]
+struct ActiveGeneration {
+    registry: Arc<Mutex<HashMap<String, String>>>,
+    workspace_id: String,
+    job_id: String,
+}
+
+impl Drop for ActiveGeneration {
+    fn drop(&mut self) {
+        let mut active = self.registry.lock().expect("active generations poisoned");
+        if active.get(&self.workspace_id) == Some(&self.job_id) {
+            active.remove(&self.workspace_id);
+        }
+    }
+}
+
+/// Why a confirmation did not start a job, or the job it started.
+/// The brief is preserved in every refusal; nothing placeholder is
+/// ever presented as success.
 #[derive(Debug, Clone)]
 pub enum ConfirmOutcome {
+    /// A durable job exists and is claimed: show its card now and
+    /// prepare behind it.
+    Started(Box<StartedGeneration>),
     Prepared(Box<PreparedGeneration>),
-    MissingService { message: String },
-    MissingBrief { message: String },
-    NeedsReferenceImage { message: String },
-    NeedsApproval { message: String },
+    MissingService {
+        message: String,
+    },
+    MissingBrief {
+        message: String,
+    },
+    NeedsReferenceImage {
+        message: String,
+    },
+    NeedsApproval {
+        message: String,
+    },
+    /// A generation for this chat is already running or queued: a
+    /// second "Make it" starts nothing new.
+    AlreadyRunning {
+        message: String,
+    },
+}
+
+impl ConfirmOutcome {
+    /// The plain sentence shown for a refusal, if this outcome is one.
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            ConfirmOutcome::Started(_) | ConfirmOutcome::Prepared(_) => None,
+            ConfirmOutcome::MissingService { message }
+            | ConfirmOutcome::MissingBrief { message }
+            | ConfirmOutcome::NeedsReferenceImage { message }
+            | ConfirmOutcome::NeedsApproval { message }
+            | ConfirmOutcome::AlreadyRunning { message } => Some(message),
+        }
+    }
 }
 
 /// What a finished generation execution produced.
@@ -919,7 +1105,15 @@ pub struct ConversationCore {
     /// in turn order, each starting from the brief the one before it
     /// saved, so no accepted change is overwritten.
     brief_locks: BriefLocks,
-    /// Picture cards whose "failed" state could not be saved (the
+    /// The picture being made on each card and its cancel flag. Card
+    /// writes made by a run happen under this lock after checking the
+    /// flag (see `while_wanted`), so a cancel always wins or loses
+    /// cleanly.
+    picture_runs: PictureRuns,
+    /// The model job a live run in this process is working on, per
+    /// chat (see [`ActiveGeneration`]).
+    active_generations: Arc<Mutex<HashMap<String, String>>>,
+    /// Picture cards whose final state could not be saved (the
     /// store refused the write). Kept here and saved again on the
     /// next card read, so a card never stays "creating" with no
     /// worker behind it while the app is running.
@@ -929,15 +1123,89 @@ pub struct ConversationCore {
     /// switching connections in Settings mid-reply never sends the
     /// first message to a service that did not answer it.
     reply_providers: Arc<Mutex<HashMap<String, ResolvedProvider>>>,
+    /// Receives each turn's background brief/app-action proposal
+    /// (installed by the app; tests install a recorder).
+    proposal_sink: Arc<Mutex<Option<ProposalSink>>>,
+    /// 1-based turn counter per conversation (see `TurnOutcome::turn`).
+    turn_counters: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 type ResolvedProvider = (Arc<dyn ChatStreamProvider>, String);
+
+/// Cancel flags of the pictures being made, by card id.
+type PictureRuns = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
+/// What a cancelled picture run returns to its own caller. It is
+/// never delivered: the card was already settled by the cancel.
+const CANCELLED_PICTURE_MESSAGE: &str = "that picture was cancelled";
+
+/// One run making one picture. Dropping it (however the run ends)
+/// forgets its flag, unless a newer run on the same card replaced it.
+struct PictureRun {
+    registry: PictureRuns,
+    card_id: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl PictureRun {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for PictureRun {
+    fn drop(&mut self) {
+        let mut runs = self.registry.lock().expect("picture runs poisoned");
+        if runs
+            .get(&self.card_id)
+            .is_some_and(|flag| Arc::ptr_eq(flag, &self.cancelled))
+        {
+            runs.remove(&self.card_id);
+        }
+    }
+}
 
 /// Per-conversation brief-update lock map (see `ConversationCore::brief_locks`).
 type BriefLocks = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 
 /// Per-conversation emit-lock map (see `ConversationCore::emit_locks`).
 type EmitLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
+
+/// Feeds one progress-like event through the delivery queue and
+/// forwards what it releases, with the same per-conversation emit
+/// serialization as `ConversationCore::feed`. Used for stage updates
+/// that do not come from a job's own progress callback.
+fn emit_progress_event(
+    delivery: &Arc<Mutex<DeliveryQueue>>,
+    emit_locks: &EmitLocks,
+    sink: &DeliverySink,
+    event: DeliveryEvent,
+) {
+    let conversation_id = event.conversation_id.clone();
+    let lock = emit_lock_for(emit_locks, &conversation_id);
+    let _emit_guard = lock.lock().expect("emit lock poisoned");
+    let actions = {
+        let mut queue = delivery.lock().expect("delivery poisoned");
+        queue.apply(DeliveryInput::JobEvent(event))
+    };
+    for action in actions {
+        match action {
+            DeliveryAction::DeliverNow(event) | DeliveryAction::UpdateInPlace(event) => sink(event),
+            DeliveryAction::Hold => {}
+        }
+    }
+}
+
+/// The persisted parameters a generation job carries: the prompt,
+/// the chosen path, the frozen brief and the approved reference id.
+fn generation_base_params(prepared: &PreparedGeneration) -> serde_json::Value {
+    serde_json::json!({
+        "prompt": prepared.prompt,
+        "path": prepared.path.name(),
+        "brief": prepared.frozen_brief,
+        "approvedImageVersionId": prepared.approved_image_version_id,
+    })
+}
 
 fn emit_lock_for(locks: &EmitLocks, conversation_id: &str) -> Arc<Mutex<()>> {
     let mut map = locks.lock().expect("emit locks poisoned");
@@ -964,8 +1232,35 @@ impl ConversationCore {
             emit_locks: Arc::new(Mutex::new(HashMap::new())),
             connection_status: Mutex::new(None),
             brief_locks: Arc::new(Mutex::new(HashMap::new())),
+            picture_runs: Arc::new(Mutex::new(HashMap::new())),
+            active_generations: Arc::new(Mutex::new(HashMap::new())),
             unsaved_failures: Arc::new(Mutex::new(HashMap::new())),
             reply_providers: Arc::new(Mutex::new(HashMap::new())),
+            proposal_sink: Arc::new(Mutex::new(None)),
+            turn_counters: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Installs the receiver for background brief/app-action proposals.
+    pub fn set_proposal_sink(&self, sink: ProposalSink) {
+        *self.proposal_sink.lock().expect("proposal sink poisoned") = Some(sink);
+    }
+
+    fn next_turn(&self, conversation_id: &str) -> u64 {
+        let mut counters = self.turn_counters.lock().expect("turn counters poisoned");
+        let next = counters.entry(conversation_id.to_string()).or_insert(0);
+        *next += 1;
+        *next
+    }
+
+    fn publish_proposal(&self, update: BriefUpdate) {
+        let sink = self
+            .proposal_sink
+            .lock()
+            .expect("proposal sink poisoned")
+            .clone();
+        if let Some(sink) = sink {
+            sink(update);
         }
     }
 
@@ -993,6 +1288,48 @@ impl ConversationCore {
             Some(provider) => connection_status_lines(&provider()),
             None => Vec::new(),
         }
+    }
+
+    /// Conversation-level consent for starting a reference picture
+    /// from chat: the user's own messages in this chat ask for a
+    /// picture and none has been finished since (see
+    /// [`picture_request_open`]).
+    fn picture_request_open(&self, workspace_id: &str) -> bool {
+        let messages = self.store.list_messages(workspace_id).unwrap_or_default();
+        let user_messages: Vec<(i64, String)> = messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| (m.created_at_ms, m.content.clone()))
+            .collect();
+        let latest_ready = self
+            .store
+            .list_image_cards(workspace_id)
+            .unwrap_or_default()
+            .iter()
+            .filter(|card| card.state == "ready")
+            .map(|card| card.created_at_ms)
+            .max();
+        picture_request_open(&user_messages, latest_ready)
+    }
+
+    /// Whether the user's latest request in this chat still names no
+    /// particular thing to make. A picture made since settles it.
+    fn still_too_broad(&self, workspace_id: &str, messages: &[Message]) -> bool {
+        let latest_picture = self
+            .store
+            .list_image_cards(workspace_id)
+            .unwrap_or_default()
+            .iter()
+            .filter(|card| card.state == "ready" || card.state == "creating")
+            .map(|card| card.created_at_ms)
+            .max();
+        let user_messages: Vec<String> = messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .filter(|m| latest_picture.is_none_or(|made| m.created_at_ms > made))
+            .map(|m| m.content.clone())
+            .collect();
+        request_too_broad(&user_messages)
     }
 
     /// Resolves a validated, consented app action against the
@@ -1047,6 +1384,9 @@ impl ConversationCore {
                     }),
                     Err(message) => AppActionResolution::Notice(message),
                 }
+            }
+            AppAction::CreateReferenceImage => {
+                AppActionResolution::Action(ResolvedAppAction::CreateReferenceImage)
             }
         }
     }
@@ -1155,8 +1495,11 @@ impl ConversationCore {
                 status_lines.join("\n")
             )));
         }
-        // Bounded context: the most recent exchanges only.
         let stored = self.store.list_messages(workspace_id).unwrap_or_default();
+        if self.still_too_broad(workspace_id, &stored) {
+            messages.push(ChatMessage::system(TOO_BROAD_NOTE));
+        }
+        // Bounded context: the most recent exchanges only.
         for message in stored
             .iter()
             .rev()
@@ -1169,7 +1512,10 @@ impl ConversationCore {
             // again on the way out so nothing secret-shaped ever
             // reaches the model, even from older rows.
             let (clean, _) = redact_secrets(&message.content);
-            let content: String = clean.chars().take(2000).collect();
+            let content: String = without_commands(&message.role, &clean)
+                .chars()
+                .take(2000)
+                .collect();
             messages.push(ChatMessage {
                 role: message.role.clone(),
                 content,
@@ -1290,13 +1636,14 @@ impl ConversationCore {
     }
 
     pub async fn turn(
-        &self,
+        self: &Arc<Self>,
         workspace_id: &str,
         user_text: &str,
         on_token: &TokenSink,
         sink: &DeliverySink,
     ) -> Result<TurnOutcome, String> {
         let conversation_id = workspace_id.to_string();
+        let turn_no = self.next_turn(&conversation_id);
         let stop_flag = self.stop_flag(&conversation_id);
         stop_flag.store(false, Ordering::SeqCst);
 
@@ -1305,6 +1652,11 @@ impl ConversationCore {
         // UI tells the user to enter keys in Settings instead.
         let (clean_text, secret_removed) = redact_secrets(user_text);
         let user_text: &str = &clean_text;
+
+        // If Molly's previous message was a question, a short reply
+        // ("yes", "ok") may be the answer: the background proposal
+        // must still run so the brief and any start action follow.
+        let answering_question = self.last_assistant_asked_question(workspace_id);
 
         self.store
             .insert_message(workspace_id, "user", user_text)
@@ -1463,28 +1815,80 @@ impl ConversationCore {
             return Err(error);
         }
 
-        let mut result = TurnOutcome {
+        // Small talk and light questions about Molly ("hi", "thanks",
+        // "what can you do?") are answered straight: no brief, prompt
+        // or action can come of them, so no second model call runs
+        // and the UI shows no working indicator. A short reply to
+        // Molly's own question still goes through.
+        let proposal_follows = !stopped && (answering_question || !is_idle_chitchat(user_text));
+        let result = TurnOutcome {
             reply_text,
+            turn: turn_no,
+            secret_removed,
+            stopped,
+            tokens,
+            proposal_pending: proposal_follows,
+        };
+        if !proposal_follows {
+            return Ok(result);
+        }
+
+        // The brief update (and any app action) comes from a second
+        // Main Chat call. It runs in the background so the turn -
+        // and the composer - is not held while it thinks; the
+        // validated result is published on the proposal sink, tagged
+        // with this turn's number.
+        let core = Arc::clone(self);
+        let workspace = workspace_id.to_string();
+        let redacted_user_text = user_text.to_string();
+        tokio::spawn(async move {
+            let update = core
+                .propose_update(&workspace, turn_no, &provider, &redacted_user_text)
+                .await;
+            core.publish_proposal(update);
+        });
+        Ok(result)
+    }
+
+    /// True when Molly's most recent stored message was a question
+    /// (ends with a question mark), so the user's next short message
+    /// may be its answer.
+    fn last_assistant_asked_question(&self, workspace_id: &str) -> bool {
+        self.store
+            .list_messages(workspace_id)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .map(|m| m.content.trim_end().ends_with('?'))
+            .unwrap_or(false)
+    }
+
+    /// The background second Main Chat call: proposes a validated
+    /// brief update and resolves any consented app action. Held from
+    /// reading the stored brief until the save, so overlapping turns
+    /// update it one after another (see `brief_locks`). Taken in
+    /// arrival order: tokio's mutex is fair.
+    async fn propose_update(
+        &self,
+        workspace_id: &str,
+        turn: u64,
+        provider: &Arc<dyn ChatStreamProvider>,
+        user_text: &str,
+    ) -> BriefUpdate {
+        let conversation_id = workspace_id.to_string();
+        let brief_lock = self.brief_lock(&conversation_id);
+        let _brief_guard = brief_lock.lock().await;
+        let mut update = BriefUpdate {
+            workspace_id: workspace_id.to_string(),
+            turn,
             brief: None,
             brief_rejected: false,
             refused_tool_request: None,
             app_action: None,
             app_action_notice: None,
-            secret_removed,
-            stopped,
-            tokens,
+            choices: None,
         };
-        if stopped {
-            return Ok(result);
-        }
-
-        // Brief extraction: a second Main Chat call whose structured
-        // output is validated before it can touch the stored brief.
-        // Held from reading the stored brief until the save, so
-        // overlapping turns update it one after another (see
-        // `brief_locks`). Taken in arrival order: tokio's mutex is fair.
-        let brief_lock = self.brief_lock(&conversation_id);
-        let _brief_guard = brief_lock.lock().await;
         let ids = self.registered_tool_ids();
         let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         let current = load_brief(&self.store, workspace_id).unwrap_or(None);
@@ -1492,24 +1896,27 @@ impl ConversationCore {
             .as_ref()
             .map(|b| serde_json::to_string(b).unwrap_or_default())
             .unwrap_or_else(|| "none yet".to_string());
-        let history: Vec<String> = self
-            .store
-            .list_messages(workspace_id)
-            .unwrap_or_default()
+        let stored = self.store.list_messages(workspace_id).unwrap_or_default();
+        let history: Vec<String> = stored
             .iter()
             .rev()
             .take(8)
-            .map(|m| format!("{}: {}", m.role, m.content))
+            .map(|m| format!("{}: {}", m.role, without_commands(&m.role, &m.content)))
             .collect();
         let data = format!(
             "Current brief (data): {current_json}\nConversation so far (data):\n{}",
             history.into_iter().rev().collect::<Vec<_>>().join("\n")
         );
-        let extract_messages = vec![
-            ChatMessage::system(&main_chat_brief_instruction()),
-            ChatMessage::user(&data),
-        ];
-        let extract_scope = scope.clone();
+        let mut instruction = main_chat_brief_instruction();
+        if self.still_too_broad(workspace_id, &stored) {
+            instruction.push(' ');
+            instruction.push_str(TOO_BROAD_NOTE);
+        }
+        let extract_messages = vec![ChatMessage::system(&instruction), ChatMessage::user(&data)];
+        let extract_scope = TokenScope {
+            conversation_id: Some(conversation_id.clone()),
+            job_id: None,
+        };
         let est = estimate_tokens(&data) + 128;
         match self.scheduler.enqueue(
             RolePriority::MainChat,
@@ -1520,17 +1927,38 @@ impl ConversationCore {
             Ok(extract_ticket) => {
                 self.scheduler.wait_turn(&extract_ticket).await;
                 let parse = |text: &str| parse_main_chat_proposal(text, &id_refs, false);
-                let parsed: Result<MainChatProposal, String> =
-                    structured_call(&provider, &extract_messages, parse).await;
-                let extract_tokens = est;
-                self.scheduler.finish(&extract_ticket, extract_tokens);
-                self.record_llm_tokens(workspace_id, None, extract_tokens);
-                result.tokens += extract_tokens;
+                // Bounded: a stalled model must never leave the UI's
+                // working indicator running with nothing to show.
+                let parsed: Result<MainChatProposal, String> = match tokio::time::timeout(
+                    PROPOSAL_TIMEOUT,
+                    structured_call(provider, &extract_messages, parse),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err("the brief update took too long".to_string()),
+                };
+                self.scheduler.finish(&extract_ticket, est);
+                self.record_llm_tokens(workspace_id, None, est);
                 match parsed {
                     Ok(proposal) => {
-                        result.refused_tool_request = proposal.refused_tool_request;
+                        update.choices = proposal.choices;
+                        update.refused_tool_request = proposal.refused_tool_request;
+                        if proposal.brief_rejected {
+                            update.brief_rejected = true;
+                        }
                         if let Some(action) = &proposal.app_action {
-                            if app_action_consented(action, user_text) {
+                            // Starting a picture from chat is consented
+                            // by the user's own request in this
+                            // conversation (possibly a few messages
+                            // back, while they answer questions), not
+                            // only by the latest message.
+                            let consented = if matches!(action, AppAction::CreateReferenceImage) {
+                                self.picture_request_open(workspace_id)
+                            } else {
+                                app_action_consented(action, user_text)
+                            };
+                            if consented {
                                 match self.resolve_app_action(action) {
                                     AppActionResolution::Action(resolved) => {
                                         // A newly added connection still
@@ -1541,54 +1969,57 @@ impl ConversationCore {
                                         if let ResolvedAppAction::AddConnection { label, .. } =
                                             &resolved
                                         {
-                                            result.app_action_notice = Some(format!(
+                                            update.app_action_notice = Some(format!(
                                                 "Added \"{label}\". Add your key here to finish."
                                             ));
                                         }
-                                        result.app_action = Some(resolved);
+                                        update.app_action = Some(resolved);
                                     }
                                     AppActionResolution::Notice(message) => {
-                                        result.app_action_notice = Some(message);
-                                        result
+                                        update.app_action_notice = Some(message);
+                                        update
                                             .refused_tool_request
                                             .get_or_insert_with(|| action.name().to_string());
                                     }
                                 }
                             } else {
-                                result
+                                update
                                     .refused_tool_request
                                     .get_or_insert_with(|| action.name().to_string());
                             }
                         }
                         if let Some(brief) = proposal.brief {
                             match save_brief(&self.store, workspace_id, &brief) {
-                                Ok(saved) => result.brief = Some(saved),
-                                Err(_) => result.brief_rejected = true,
+                                Ok(saved) => update.brief = Some(saved),
+                                Err(_) => update.brief_rejected = true,
                             }
                         }
                     }
-                    Err(_) => {
-                        // Malformed even after repair: keep the old brief.
-                        result.brief_rejected = true;
+                    Err(error) => {
+                        // Malformed even after repair (or too slow):
+                        // keep the old brief. The reason goes to the
+                        // local log, never to the user.
+                        crate::diag::log("chat", &format!("background proposal rejected: {error}"));
+                        update.brief_rejected = true;
                     }
                 }
                 // Asking Molly to switch her own chat model never
                 // becomes an action: show the Settings path plainly
                 // (the structured call has no such action to emit).
-                if result.app_action.is_none()
-                    && result.app_action_notice.is_none()
+                if update.app_action.is_none()
+                    && update.app_action_notice.is_none()
                     && chat_model_switch_request(user_text)
                 {
-                    result.app_action_notice = Some(CHAT_MODEL_SWITCH_MESSAGE.to_string());
+                    update.app_action_notice = Some(CHAT_MODEL_SWITCH_MESSAGE.to_string());
                 }
             }
             Err(_) => {
                 // Budget spent during extraction: the reply already
                 // went out; a later turn can try the brief again.
-                result.brief_rejected = true;
+                update.brief_rejected = true;
             }
         }
-        Ok(result)
+        update
     }
 
     /// Begins a reference-image card and persists it. The caller
@@ -1614,6 +2045,7 @@ impl ConversationCore {
         self.store
             .upsert_image_card(&card)
             .map_err(|e| e.to_string())?;
+        self.start_picture_run(&card.id);
         Ok(card)
     }
 
@@ -1633,7 +2065,101 @@ impl ConversationCore {
         self.store
             .upsert_image_card(&pending)
             .map_err(|e| e.to_string())?;
+        self.start_picture_run(&pending.id);
         Ok(pending)
+    }
+
+    /// Stops a picture the user no longer wants. The stored card is
+    /// settled here, at once, without waiting for the run: a first
+    /// picture becomes "cancelled", and a change to an existing
+    /// picture goes back to that picture (its approval is kept in its
+    /// own table and is not touched). The run then notices its flag,
+    /// tells the service to stop, and can no longer write to the card
+    /// or announce anything. A card that already finished is returned
+    /// as it is.
+    pub fn cancel_image_card(
+        &self,
+        workspace_id: &str,
+        card_id: &str,
+    ) -> Result<ImageCard, String> {
+        let runs = self.picture_runs.lock().expect("picture runs poisoned");
+        let card = self
+            .store
+            .get_image_card(card_id)
+            .map_err(|e| e.to_string())?
+            .filter(|card| card.workspace_id == workspace_id)
+            .ok_or_else(|| "that picture card no longer exists".to_string())?;
+        if card.state != "creating" {
+            return Ok(card);
+        }
+        if let Some(flag) = runs.get(card_id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let mut settled = card;
+        if settled.version_id.is_some() {
+            settled.state = "ready".to_string();
+            settled.stage = "Change cancelled. Your earlier picture is unchanged".to_string();
+        } else {
+            settled.state = "cancelled".to_string();
+            settled.stage = "Picture cancelled".to_string();
+        }
+        settled.progress_percent = None;
+        settled.error = None;
+        settled.updated_at_ms = crate::clock::system_now_ms();
+        self.save_settled_card(&settled);
+        Ok(settled)
+    }
+
+    /// Stops every picture still being made in a chat (used before
+    /// the chat is deleted, so nothing late can land in it).
+    pub fn cancel_workspace_pictures(&self, workspace_id: &str) -> Result<(), String> {
+        for card in self
+            .store
+            .list_image_cards(workspace_id)
+            .map_err(|e| e.to_string())?
+        {
+            if card.state == "creating" {
+                self.cancel_image_card(workspace_id, &card.id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers a fresh cancel flag for the run about to work on a
+    /// card, replacing any earlier run's flag.
+    fn start_picture_run(&self, card_id: &str) {
+        self.picture_runs
+            .lock()
+            .expect("picture runs poisoned")
+            .insert(card_id.to_string(), Arc::new(AtomicBool::new(false)));
+    }
+
+    /// The registered run for a card, released when it is dropped.
+    fn picture_run(&self, card_id: &str) -> PictureRun {
+        let cancelled = self
+            .picture_runs
+            .lock()
+            .expect("picture runs poisoned")
+            .entry(card_id.to_string())
+            .or_default()
+            .clone();
+        PictureRun {
+            registry: self.picture_runs.clone(),
+            card_id: card_id.to_string(),
+            cancelled,
+        }
+    }
+
+    /// Runs a card write only while its picture is still wanted.
+    /// Checked and written under the lock [`Self::cancel_image_card`]
+    /// takes, so a cancel lands wholly before or wholly after the
+    /// write and can never be overwritten by it.
+    fn while_wanted<T>(&self, run: &PictureRun, write: impl FnOnce() -> T) -> Result<T, String> {
+        let _guard = self.picture_runs.lock().expect("picture runs poisoned");
+        if run.is_cancelled() {
+            return Err(CANCELLED_PICTURE_MESSAGE.to_string());
+        }
+        Ok(write())
     }
 
     /// Runs the Artist + image-service leg for a begun card and
@@ -1645,11 +2171,13 @@ impl ConversationCore {
         client: &dyn ImageService,
         sink: &DeliverySink,
     ) -> Result<ImageCard, String> {
+        let run = self.picture_run(&card.id);
         self.run_image_generation(
             card,
             brief_prompt_text,
             &ImageEditContext::default(),
             client,
+            &run,
             sink,
         )
         .await
@@ -1673,13 +2201,19 @@ impl ConversationCore {
         // failure from here on must settle the card through the
         // terminal failure path (the earlier version stays put) —
         // never a bare `?` that leaves the card creating forever.
+        let run = self.picture_run(&card.id);
         let region = match region.validated() {
             Ok(region) => region,
-            Err(error) => return Err(self.fail_image_card_delivery(card, error, sink)),
+            Err(error) => return Err(self.fail_image_card_delivery(card, error, &run, sink)),
         };
-        let localized_supported = match client.region_edit_supported().await {
+        let supported = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&run.cancelled) => Err(CANCELLED_PICTURE_MESSAGE.to_string()),
+            supported = client.region_edit_supported() => supported,
+        };
+        let localized_supported = match supported {
             Ok(supported) => supported,
-            Err(error) => return Err(self.fail_image_card_delivery(card, error, sink)),
+            Err(error) => return Err(self.fail_image_card_delivery(card, error, &run, sink)),
         };
         let context = ImageEditContext {
             parent_version_id: Some(parent_version_id.to_string()),
@@ -1687,7 +2221,7 @@ impl ConversationCore {
             comment: comment.to_string(),
             localized_supported,
         };
-        self.run_image_generation(card, comment, &context, client, sink)
+        self.run_image_generation(card, comment, &context, client, &run, sink)
             .await
     }
 
@@ -1697,6 +2231,7 @@ impl ConversationCore {
         request_text: &str,
         edit: &ImageEditContext,
         client: &dyn ImageService,
+        run: &PictureRun,
         sink: &DeliverySink,
     ) -> Result<ImageCard, String> {
         let workspace_id = card.workspace_id.clone();
@@ -1720,32 +2255,34 @@ impl ConversationCore {
             );
         }
 
-        // Artist builds the detailed prompt through the scheduler.
-        let artist_prompt = match self.artist_prompt(card, request_text, edit).await {
+        // Artist builds the detailed prompt through the scheduler; the
+        // card shows each internal stage ("Curating the prompt", and
+        // "Refining the prompt" when a repair is needed).
+        let on_stage = self.card_stage_callback(card, run, sink);
+        let artist_prompt = match self
+            .artist_prompt(card, request_text, edit, &run.cancelled, &on_stage)
+            .await
+        {
             Ok(prompt) => prompt,
-            Err(error) => {
-                let _ = self.fail_image_card(card, &error);
-                self.deliver_event(
-                    DeliveryEvent::for_card(
-                        &conversation_id,
-                        &card.id,
-                        DeliveryKind::Error {
-                            message: error.clone(),
-                        },
-                    ),
-                    sink,
-                );
-                return Err(error);
-            }
+            Err(error) => return Err(self.fail_image_card_delivery(card, error, run, sink)),
         };
 
+        let creating_stage = if edit.is_revision() {
+            "Creating revised reference picture"
+        } else {
+            "Creating reference image"
+        };
         let mut current = card.clone();
         current.prompt = artist_prompt.clone();
         current.state = "creating".to_string();
-        current.stage = "Creating reference image".to_string();
+        current.stage = creating_stage.to_string();
         current.error = None;
         current.updated_at_ms = crate::clock::system_now_ms();
-        let _ = self.store.upsert_image_card(&current);
+        self.while_wanted(run, || {
+            let _ = self.store.upsert_image_card(&current);
+        })?;
+        // The prompt is ready: the picture service takes over now.
+        on_stage(creating_stage);
 
         // Source image bytes for a revision (exact parent version).
         // Every failure from here on — parent reads, generation,
@@ -1773,7 +2310,7 @@ impl ConversationCore {
         })() {
             Ok(source) => source,
             Err(error) => {
-                let message = self.fail_image_card_delivery(card, error, sink);
+                let message = self.fail_image_card_delivery(card, error, run, sink);
                 return Err(message);
             }
         };
@@ -1806,8 +2343,12 @@ impl ConversationCore {
         let progress_card = card.clone();
         let progress_sink: DeliverySink = sink.clone();
         let seen_for_progress = seen_percent.clone();
+        let progress_cancelled = run.cancelled.clone();
         let progress: ProgressCallback =
             Arc::new(move |p: crate::tools::stub::GenerationProgress| {
+                if progress_cancelled.load(Ordering::SeqCst) {
+                    return;
+                }
                 if let Some(percent) = p.percent {
                     *seen_for_progress.lock().expect("lock") = Some(i64::from(percent));
                 }
@@ -1835,14 +2376,13 @@ impl ConversationCore {
                     }
                 }
             });
-        let cancelled = AtomicBool::new(false);
         let outcome = client
             .generate_image(
                 &remote_id,
                 &artist_prompt,
                 &images,
                 params,
-                &cancelled,
+                &run.cancelled,
                 &progress,
             )
             .await;
@@ -1854,57 +2394,60 @@ impl ConversationCore {
                 // handler as generation failures: the card settles
                 // failed with its previous version preserved, and
                 // CardMoved is emitted only after the version+card
-                // transaction below commits.
-                let persisted: Result<ImageCard, String> = (|| {
-                    let mime = sniff_image_mime(&bytes).to_string();
-                    let hash = self.store.store_blob(&bytes).map_err(|e| e.to_string())?;
-                    let asset_id = match &current.asset_id {
-                        Some(existing) => existing.clone(),
-                        None => {
-                            self.store
-                                .create_asset(&workspace_id, "Reference picture")
-                                .map_err(|e| e.to_string())?
-                                .id
-                        }
-                    };
-                    let parent_version_id = edit.parent_version_id.clone();
-                    let new_version = NewVersion {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        asset_id: asset_id.clone(),
-                        workspace_id: workspace_id.clone(),
-                        parent_version_id,
-                        blob_hash: hash,
-                        kind: "image".to_string(),
-                        mime: mime.clone(),
-                        tool_id: "reference_image".to_string(),
-                        job_id: None,
-                        params_json: serde_json::json!({
-                            "prompt": artist_prompt,
-                            "localizedEdit": localized,
-                            "region": edit.region,
-                            "approved": false,
-                        })
-                        .to_string(),
-                        traits: Default::default(),
-                        byte_len: bytes.len() as i64,
-                        created_at_ms: crate::clock::system_now_ms(),
-                    };
-                    current.asset_id = Some(asset_id);
-                    // The version id is known before the atomic
-                    // write, so the card update carries it; both
-                    // rows commit together or neither does.
-                    current.version_id = Some(new_version.id.clone());
-                    current.state = "ready".to_string();
-                    current.stage = "Reference image ready".to_string();
-                    current.progress_percent = *seen_percent.lock().expect("lock");
-                    current.updated_at_ms = crate::clock::system_now_ms();
-                    // One writer transaction: a failed card update
-                    // cannot leave the version visible in history.
-                    self.store
-                        .persist_image_version_and_card(new_version, &current)
-                        .map_err(|e| e.to_string())?;
-                    Ok(current.clone())
-                })();
+                // transaction below commits. A picture cancelled in the
+                // meantime is dropped here: nothing is stored.
+                let persisted: Result<ImageCard, String> = self
+                    .while_wanted(run, || {
+                        let mime = sniff_image_mime(&bytes).to_string();
+                        let hash = self.store.store_blob(&bytes).map_err(|e| e.to_string())?;
+                        let asset_id = match &current.asset_id {
+                            Some(existing) => existing.clone(),
+                            None => {
+                                self.store
+                                    .create_asset(&workspace_id, "Reference picture")
+                                    .map_err(|e| e.to_string())?
+                                    .id
+                            }
+                        };
+                        let parent_version_id = edit.parent_version_id.clone();
+                        let new_version = NewVersion {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            asset_id: asset_id.clone(),
+                            workspace_id: workspace_id.clone(),
+                            parent_version_id,
+                            blob_hash: hash,
+                            kind: "image".to_string(),
+                            mime: mime.clone(),
+                            tool_id: "reference_image".to_string(),
+                            job_id: None,
+                            params_json: serde_json::json!({
+                                "prompt": artist_prompt,
+                                "localizedEdit": localized,
+                                "region": edit.region,
+                                "approved": false,
+                            })
+                            .to_string(),
+                            traits: Default::default(),
+                            byte_len: bytes.len() as i64,
+                            created_at_ms: crate::clock::system_now_ms(),
+                        };
+                        current.asset_id = Some(asset_id);
+                        // The version id is known before the atomic
+                        // write, so the card update carries it; both
+                        // rows commit together or neither does.
+                        current.version_id = Some(new_version.id.clone());
+                        current.state = "ready".to_string();
+                        current.stage = "Reference image ready".to_string();
+                        current.progress_percent = *seen_percent.lock().expect("lock");
+                        current.updated_at_ms = crate::clock::system_now_ms();
+                        // One writer transaction: a failed card update
+                        // cannot leave the version visible in history.
+                        self.store
+                            .persist_image_version_and_card(new_version, &current)
+                            .map_err(|e| e.to_string())?;
+                        Ok(current.clone())
+                    })
+                    .and_then(|saved| saved);
                 match persisted {
                     Ok(current) => {
                         // Exactly one move: the same card relocates and reveals.
@@ -1921,13 +2464,13 @@ impl ConversationCore {
                         Ok(current)
                     }
                     Err(error) => {
-                        let message = self.fail_image_card_delivery(card, error, sink);
+                        let message = self.fail_image_card_delivery(card, error, run, sink);
                         Err(message)
                     }
                 }
             }
             Err(error) => {
-                let _ = self.fail_image_card_delivery(card, error.to_string(), sink);
+                let _ = self.fail_image_card_delivery(card, error.to_string(), run, sink);
                 Err("that picture could not be made just now".to_string())
             }
         }
@@ -1938,6 +2481,8 @@ impl ConversationCore {
         card: &ImageCard,
         request_text: &str,
         edit: &ImageEditContext,
+        cancelled: &AtomicBool,
+        on_stage: &StageCallback,
     ) -> Result<String, String> {
         let Some((provider, _model)) = self.provider() else {
             // No chat model: build the prompt deterministically from
@@ -1976,35 +2521,94 @@ impl ConversationCore {
         let ticket = self
             .scheduler
             .enqueue(RolePriority::Artist, "artist", scope, estimated)?;
-        self.scheduler.wait_turn(&ticket).await;
-        let parsed: Result<ArtistOutput, String> =
-            structured_call(&provider, &messages, parse_artist_output).await;
+        if !self
+            .scheduler
+            .wait_turn_cancellable(&ticket, cancelled)
+            .await
+        {
+            return Err(CANCELLED_PICTURE_MESSAGE.to_string());
+        }
+        // The prompt is written and checked internally: the user only
+        // sees the stage, never the draft prompt or its repair.
+        on_stage("Curating the prompt");
+        // A cancel drops the model call, so the shared chat model is
+        // free for the next message right away. The request was sent,
+        // so its tokens still count below.
+        let parsed: Result<ArtistOutput, String> = tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancelled) => Err(CANCELLED_PICTURE_MESSAGE.to_string()),
+            parsed = structured_call_with_retry(&provider, &messages, parse_artist_output, || {
+                on_stage("Refining the prompt")
+            }) => parsed,
+        };
         self.scheduler.finish(&ticket, estimated);
         self.record_llm_tokens(&card.workspace_id, Some(&card.id), estimated);
         let output = parsed?;
         Ok(output.image_prompt)
     }
 
+    /// A stage callback that updates one picture card's stage in
+    /// place (progress-like delivery, so it is shown even while a
+    /// chat reply is still streaming).
+    fn card_stage_callback(
+        &self,
+        card: &ImageCard,
+        run: &PictureRun,
+        sink: &DeliverySink,
+    ) -> StageCallback {
+        let cancelled = run.cancelled.clone();
+        let delivery = self.delivery.clone();
+        let emit_locks = self.emit_locks.clone();
+        let sink = sink.clone();
+        let workspace_id = card.workspace_id.clone();
+        let card_id = card.id.clone();
+        Arc::new(move |stage: &str| {
+            if cancelled.load(Ordering::SeqCst) {
+                return;
+            }
+            emit_progress_event(
+                &delivery,
+                &emit_locks,
+                &sink,
+                DeliveryEvent::for_card(
+                    &workspace_id,
+                    &card_id,
+                    DeliveryKind::Progress {
+                        stage: stage.to_string(),
+                        percent: None,
+                    },
+                ),
+            );
+        })
+    }
+
     /// Terminal failure for a card whose start was already
     /// published: settle the stored card as failed (its current
     /// version is preserved) and deliver exactly one error event.
-    /// Returns the message for the caller to propagate.
+    /// Returns the message for the caller to propagate. A picture the
+    /// user cancelled is already settled: nothing is written or shown.
     fn fail_image_card_delivery(
         &self,
         card: &ImageCard,
         message: String,
+        run: &PictureRun,
         sink: &DeliverySink,
     ) -> String {
         // Settle from the stored row (not the caller's copy, which
         // may predate the current version) so the earlier ready
         // version and its asset link survive the failure.
-        let base = self
-            .store
-            .get_image_card(&card.id)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| card.clone());
-        let _ = self.fail_image_card(&base, &message);
+        let failed = self.while_wanted(run, || {
+            let base = self
+                .store
+                .get_image_card(&card.id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| card.clone());
+            self.fail_image_card(&base, &message)
+        });
+        if let Err(cancelled) = failed {
+            return cancelled;
+        }
         self.deliver_event(
             DeliveryEvent::for_card(
                 &card.workspace_id,
@@ -2028,17 +2632,24 @@ impl ConversationCore {
         failed.stage = "That picture could not be made".to_string();
         failed.error = Some(message.to_string());
         failed.updated_at_ms = crate::clock::system_now_ms();
-        if let Err(error) = self.store.upsert_image_card(&failed) {
+        self.save_settled_card(&failed);
+        failed
+    }
+
+    /// Saves a card's final state. If the store refuses the write it
+    /// is kept and saved again on the next card read, so a card never
+    /// stays "creating" with nobody working on it.
+    fn save_settled_card(&self, card: &ImageCard) {
+        if let Err(error) = self.store.upsert_image_card(card) {
             crate::diag::log(
                 "picture",
-                &format!("picture card {} failure not saved yet: {error}", card.id),
+                &format!("picture card {} result not saved yet: {error}", card.id),
             );
             self.unsaved_failures
                 .lock()
                 .expect("unsaved failures lock")
-                .insert(failed.id.clone(), failed.clone());
+                .insert(card.id.clone(), card.clone());
         }
-        failed
     }
 
     /// Saves again any picture-card failure the store refused
@@ -2081,29 +2692,163 @@ impl ConversationCore {
             .map_err(|e| e.to_string())
     }
 
-    /// The explicit-confirmation path: freezes the brief, asks
-    /// Creator (through the scheduler) for the detailed prompt, and
-    /// selects the path by capability. Starts no job itself — the
-    /// caller runs [`Self::execute_generation`] in the background.
+    /// The explicit-confirmation path, local half: freezes the brief
+    /// and checks the approved picture, then creates the durable job
+    /// row and claims it. No network or model call happens here, so
+    /// the caller can show the job card at once and run
+    /// [`Self::prepare_started`] behind it.
+    pub fn begin_generation(
+        &self,
+        workspace_id: &str,
+        approved_image_version_id: Option<&str>,
+        engine: &JobEngine,
+    ) -> Result<ConfirmOutcome, String> {
+        // One generation at a time per chat: a second click (or a
+        // retried request) must never start a second run. Held until
+        // this one is registered, so two requests cannot both pass. A
+        // cancelled job counts as over while its run winds down.
+        let mut active = self
+            .active_generations
+            .lock()
+            .expect("active generations poisoned");
+        let busy = match active.get(workspace_id) {
+            Some(job_id) => self
+                .store
+                .list_jobs_by_workspace(workspace_id)
+                .map_err(|e| e.to_string())?
+                .iter()
+                .any(|job| &job.id == job_id && job.status == "running"),
+            None => false,
+        };
+        if busy {
+            return Ok(ConfirmOutcome::AlreadyRunning {
+                message: "A model is already being made in this chat. Wait for it to \
+                          finish, or cancel it, before starting another."
+                    .to_string(),
+            });
+        }
+        let frozen = match self.freeze_confirmation(workspace_id, approved_image_version_id)? {
+            Confirmation::Ready(frozen) => frozen,
+            Confirmation::Refused(outcome) => return Ok(outcome),
+        };
+        // The job row carries the frozen brief from the start (a
+        // later chat edit never reaches it); prompt and path are
+        // filled in by the version row once Creator has answered.
+        let base_params = serde_json::json!({
+            "brief": frozen.frozen_brief,
+            "approvedImageVersionId": frozen.approved_image_version_id,
+            "preparing": true,
+        });
+        let job = engine
+            .submit(
+                workspace_id,
+                "generate",
+                &base_params.to_string(),
+                frozen.approved_image_version_id.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+        let claim = engine
+            .claim(&job.id, 1_800_000)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "the generation job could not start".to_string())?;
+        active.insert(workspace_id.to_string(), job.id.clone());
+        Ok(ConfirmOutcome::Started(Box::new(StartedGeneration {
+            _active: Arc::new(ActiveGeneration {
+                registry: self.active_generations.clone(),
+                workspace_id: workspace_id.to_string(),
+                job_id: job.id.clone(),
+            }),
+            job_id: job.id,
+            lease_token: claim.lease_token,
+            workspace_id: workspace_id.to_string(),
+            frozen_brief: frozen.frozen_brief,
+            approved_image_version_id: frozen.approved_image_version_id,
+            approved_image_bytes: frozen.approved_image_bytes,
+        })))
+    }
+
+    /// The second half of confirmation for a job [`Self::begin_generation`]
+    /// already created: routes by the service's real capabilities and
+    /// asks Creator (through the scheduler) for the detailed prompt.
+    pub async fn prepare_started(
+        &self,
+        started: &StartedGeneration,
+        capabilities: &ServiceCapabilities,
+        on_stage: &StageCallback,
+    ) -> Result<ConfirmOutcome, String> {
+        let frozen = FrozenConfirmation {
+            workspace_id: started.workspace_id.clone(),
+            frozen_brief: started.frozen_brief.clone(),
+            approved_image_version_id: started.approved_image_version_id.clone(),
+            approved_image_bytes: started.approved_image_bytes.clone(),
+        };
+        self.prepare_from_frozen(frozen, capabilities, on_stage)
+            .await
+    }
+
+    /// Settles a generation that failed before any attempt (service
+    /// unreachable, service cannot make GLB models, missing approved
+    /// picture…): the job is marked failed unless it was already
+    /// cancelled, and one plain error reaches its card.
+    pub fn fail_started_generation(
+        &self,
+        started: &StartedGeneration,
+        engine: &JobEngine,
+        message: &str,
+        sink: &DeliverySink,
+    ) {
+        let _ = engine.fail(&started.job_id, &started.lease_token, message, false);
+        self.deliver_event(
+            DeliveryEvent::for_job(
+                &started.workspace_id,
+                &started.job_id,
+                DeliveryKind::Error {
+                    message: message.to_string(),
+                },
+            ),
+            sink,
+        );
+    }
+
+    /// The explicit-confirmation path in one call: freezes the brief,
+    /// asks Creator for the detailed prompt, and selects the path by
+    /// capability. Starts no job itself — the caller runs
+    /// [`Self::execute_generation`] in the background.
     pub async fn prepare_generation(
         &self,
         workspace_id: &str,
         approved_image_version_id: Option<&str>,
         capabilities: Option<&ServiceCapabilities>,
     ) -> Result<ConfirmOutcome, String> {
-        let Some(brief) = load_brief(&self.store, workspace_id)? else {
-            return Ok(ConfirmOutcome::MissingBrief {
-                message: "Tell me a little more about what you'd like to make first, \
-                          and I'll put together a short brief for you to check."
-                    .to_string(),
-            });
+        let frozen = match self.freeze_confirmation(workspace_id, approved_image_version_id)? {
+            Confirmation::Ready(frozen) => frozen,
+            Confirmation::Refused(outcome) => return Ok(outcome),
         };
-        let frozen_brief = brief.frozen();
         let Some(capabilities) = capabilities else {
             return Ok(ConfirmOutcome::MissingService {
                 message: MISSING_3D_SERVICE_MESSAGE.to_string(),
             });
         };
+        self.prepare_from_frozen(frozen, capabilities, &no_stage())
+            .await
+    }
+
+    /// Local-only checks shared by both confirmation paths: the brief
+    /// exists (frozen copy) and, when an approved picture is named,
+    /// it really is an approved picture in this workspace.
+    fn freeze_confirmation(
+        &self,
+        workspace_id: &str,
+        approved_image_version_id: Option<&str>,
+    ) -> Result<Confirmation, String> {
+        let Some(brief) = load_brief(&self.store, workspace_id)? else {
+            return Ok(Confirmation::Refused(ConfirmOutcome::MissingBrief {
+                message: "Tell me a little more about what you'd like to make first, \
+                          and I'll put together a short brief for you to check."
+                    .to_string(),
+            }));
+        };
+        let frozen_brief = brief.frozen();
 
         // An approved image may only be handed over when it really
         // is approved, in this workspace, and a picture.
@@ -2114,22 +2859,22 @@ impl ConversationCore {
                 .get_version(version_id)
                 .map_err(|e| e.to_string())?;
             let Some(version) = version else {
-                return Ok(ConfirmOutcome::NeedsApproval {
+                return Ok(Confirmation::Refused(ConfirmOutcome::NeedsApproval {
                     message: "That picture version no longer exists. \
                               Approve a picture first, then make the model."
                         .to_string(),
-                });
+                }));
             };
             let approved = self
                 .store
                 .is_image_approved(version_id)
                 .map_err(|e| e.to_string())?;
             if version.workspace_id != workspace_id || version.kind != "image" || !approved {
-                return Ok(ConfirmOutcome::NeedsApproval {
+                return Ok(Confirmation::Refused(ConfirmOutcome::NeedsApproval {
                     message: "Creator can only receive a picture version you have \
                               approved. Open the picture and press Approve first."
                         .to_string(),
-                });
+                }));
             }
             approved_bytes = Some(
                 self.store
@@ -2137,8 +2882,25 @@ impl ConversationCore {
                     .map_err(|e| e.to_string())?,
             );
         }
+        Ok(Confirmation::Ready(FrozenConfirmation {
+            workspace_id: workspace_id.to_string(),
+            frozen_brief,
+            approved_image_version_id: approved_image_version_id.map(str::to_string),
+            approved_image_bytes: approved_bytes,
+        }))
+    }
 
-        let path = match select_generation_path(capabilities, approved_bytes.is_some()) {
+    /// Capability-dependent half of confirmation: routing plus the
+    /// Creator prompt (scheduler, Creator priority; falls back to the
+    /// brief's own words when the model cannot answer).
+    async fn prepare_from_frozen(
+        &self,
+        frozen: FrozenConfirmation,
+        capabilities: &ServiceCapabilities,
+        on_stage: &StageCallback,
+    ) -> Result<ConfirmOutcome, String> {
+        let path = match select_generation_path(capabilities, frozen.approved_image_bytes.is_some())
+        {
             Ok(path) => path,
             Err(message) => {
                 if message.contains("reference picture") {
@@ -2148,26 +2910,30 @@ impl ConversationCore {
             }
         };
 
-        // Creator builds the prompt (scheduler, Creator priority).
-        let prompt = match self.creator_prompt(&frozen_brief, capabilities, path).await {
+        // Creator builds the prompt (scheduler, Creator priority); the
+        // job card shows "Curating the prompt" / "Refining the prompt".
+        let prompt = match self
+            .creator_prompt(&frozen.frozen_brief, capabilities, path, on_stage)
+            .await
+        {
             Ok(prompt) => prompt,
-            Err(_) => prompt_from_brief(&frozen_brief),
+            Err(_) => prompt_from_brief(&frozen.frozen_brief),
         };
 
         let (approved_id, image_base64) = match path {
             GenerationPath::TextTo3d => (None, None),
             GenerationPath::ImageRequired => {
-                let bytes = approved_bytes.expect("checked by routing");
+                let bytes = frozen.approved_image_bytes.expect("checked by routing");
                 (
-                    approved_image_version_id.map(str::to_string),
+                    frozen.approved_image_version_id,
                     Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
                 )
             }
         };
 
         Ok(ConfirmOutcome::Prepared(Box::new(PreparedGeneration {
-            workspace_id: workspace_id.to_string(),
-            frozen_brief,
+            workspace_id: frozen.workspace_id,
+            frozen_brief: frozen.frozen_brief,
             prompt,
             supports_edit: capabilities.supports_edit,
             path,
@@ -2181,6 +2947,7 @@ impl ConversationCore {
         brief: &Brief,
         capabilities: &ServiceCapabilities,
         path: GenerationPath,
+        on_stage: &StageCallback,
     ) -> Result<String, String> {
         let Some((provider, _model)) = self.provider() else {
             return Ok(prompt_from_brief(brief));
@@ -2209,8 +2976,13 @@ impl ConversationCore {
             .scheduler
             .enqueue(RolePriority::Creator, "creator", scope, estimated)?;
         self.scheduler.wait_turn(&ticket).await;
+        // Written and checked internally; the user only sees the stage.
+        on_stage("Curating the prompt");
         let parsed: Result<CreatorOutput, String> =
-            structured_call(&provider, &messages, parse_creator_output).await;
+            structured_call_with_retry(&provider, &messages, parse_creator_output, || {
+                on_stage("Refining the prompt")
+            })
+            .await;
         self.scheduler.finish(&ticket, estimated);
         let output = parsed?;
         Ok(output.prompt)
@@ -2277,13 +3049,7 @@ impl ConversationCore {
         renderer: Option<Arc<dyn ViewRenderer>>,
     ) -> Result<ExecutedGeneration, String> {
         let workspace_id = prepared.workspace_id.clone();
-        let brief = prepared.frozen_brief.clone();
-        let base_params = serde_json::json!({
-            "prompt": prepared.prompt,
-            "path": prepared.path.name(),
-            "brief": prepared.frozen_brief,
-            "approvedImageVersionId": prepared.approved_image_version_id,
-        });
+        let base_params = generation_base_params(prepared);
         let job = engine
             .submit(
                 &workspace_id,
@@ -2333,10 +3099,47 @@ impl ConversationCore {
             sink,
         );
 
+        self.run_generation_reviewed(
+            prepared,
+            engine,
+            &job.id,
+            &claim.lease_token,
+            backend,
+            cancelled,
+            sink,
+            reviewer,
+            renderer,
+        )
+        .await
+    }
+
+    /// Runs an already-claimed generation job (its `JobStarted` card
+    /// is already on screen — the app publishes it right after
+    /// [`Self::begin_generation`]). The caller owns the cancel-flag
+    /// registration for the job's lifetime.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_generation_reviewed(
+        &self,
+        prepared: &PreparedGeneration,
+        engine: &JobEngine,
+        job_id: &str,
+        lease_token: &str,
+        backend: &dyn ModelBackend,
+        cancelled: &Arc<AtomicBool>,
+        sink: &DeliverySink,
+        reviewer: Option<Arc<dyn Reviewer>>,
+        renderer: Option<Arc<dyn ViewRenderer>>,
+    ) -> Result<ExecutedGeneration, String> {
+        let job_id = job_id.to_string();
+        let lease_token = lease_token.to_string();
+        let workspace_id = prepared.workspace_id.clone();
+        let brief = prepared.frozen_brief.clone();
+        let base_params = generation_base_params(prepared);
+
         let progress_sink: DeliverySink = sink.clone();
         let progress_delivery = self.delivery.clone();
         let progress_emit_locks = self.emit_locks.clone();
-        let progress_job = job.id.clone();
+        let progress_job = job_id.clone();
         let progress_workspace = workspace_id.clone();
         let progress: ProgressCallback =
             Arc::new(move |p: crate::tools::stub::GenerationProgress| {
@@ -2364,21 +3167,17 @@ impl ConversationCore {
                 }
             });
 
-        let cancel_message = "That generation was cancelled, so nothing from it \
-                              was saved over your earlier work."
-            .to_string();
-
         // Temporary review images for this run (reviewed path only).
         // The guard's Drop deletes them on every exit path.
         let temp_dir = if reviewer.is_some() {
-            match ReviewTempDir::create(self.store.root(), &job.id) {
+            match ReviewTempDir::create(self.store.root(), &job_id) {
                 Ok(dir) => Some(dir),
                 Err(error) => {
-                    let _ = engine.fail(&job.id, &claim.lease_token, &error, false);
+                    let _ = engine.fail(&job_id, &lease_token, &error, false);
                     self.deliver_event(
                         DeliveryEvent::for_job(
                             &workspace_id,
-                            &job.id,
+                            &job_id,
                             DeliveryKind::Error {
                                 message: error.clone(),
                             },
@@ -2438,31 +3237,31 @@ impl ConversationCore {
 
         for attempt in 1..=MAX_ATTEMPTS {
             if cancelled.load(Ordering::SeqCst) {
-                let _ = engine.cancel(&job.id);
+                let _ = engine.cancel(&job_id);
                 self.deliver_event(
                     DeliveryEvent::for_job(
                         &workspace_id,
-                        &job.id,
+                        &job_id,
                         DeliveryKind::Error {
-                            message: cancel_message.clone(),
+                            message: CANCELLED_GENERATION_MESSAGE.to_string(),
                         },
                     ),
                     sink,
                 );
-                return Err(cancel_message);
+                return Err(CANCELLED_GENERATION_MESSAGE.to_string());
             }
-            if !engine.heartbeat(&job.id, &claim.lease_token, 1_800_000) {
+            if !engine.heartbeat(&job_id, &lease_token, 1_800_000) {
                 self.deliver_event(
                     DeliveryEvent::for_job(
                         &workspace_id,
-                        &job.id,
+                        &job_id,
                         DeliveryKind::Error {
-                            message: cancel_message.clone(),
+                            message: CANCELLED_GENERATION_MESSAGE.to_string(),
                         },
                     ),
                     sink,
                 );
-                return Err(cancel_message);
+                return Err(CANCELLED_GENERATION_MESSAGE.to_string());
             }
             submissions += 1;
 
@@ -2471,13 +3270,13 @@ impl ConversationCore {
             // get their own ids, so a retry can never be mistaken
             // for a resubmission of the first attempt.
             let external_id = if attempt == 1 {
-                job.id.clone()
+                job_id.clone()
             } else {
-                format!("{}-attempt-{attempt}", job.id)
+                format!("{}-attempt-{attempt}", job_id)
             };
             let engine_for_hook = engine.clone();
-            let job_for_hook = job.id.clone();
-            let token_for_hook = claim.lease_token.clone();
+            let job_for_hook = job_id.clone();
+            let token_for_hook = lease_token.clone();
             let ext_for_hook = external_id.clone();
             let unknown_fired = Arc::new(AtomicBool::new(false));
             let unknown_fired_in_hook = unknown_fired.clone();
@@ -2509,10 +3308,11 @@ impl ConversationCore {
             // (and cancels remotely) instead of waiting for a result
             // this worker can no longer commit.
             let lease_engine = engine.clone();
-            let lease_job_id = job.id.clone();
-            let lease_token = claim.lease_token.clone();
-            let lease_check: Arc<dyn Fn() -> bool + Send + Sync> =
-                Arc::new(move || lease_engine.heartbeat(&lease_job_id, &lease_token, 1_800_000));
+            let lease_job_id = job_id.clone();
+            let lease_job_token = lease_token.clone();
+            let lease_check: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                lease_engine.heartbeat(&lease_job_id, &lease_job_token, 1_800_000)
+            });
             // Persist the submission-in-flight marker BEFORE the
             // remote POST: a crash after sending but before any
             // reply then recovers as NeedsRecovery (never blindly
@@ -2520,45 +3320,42 @@ impl ConversationCore {
             // stay eligible for requeue. If the marker write fails,
             // do not send at all. The marker clears on a known
             // outcome below (and at job completion on success).
-            let outcome = match engine.mark_submission_unknown(
-                &job.id,
-                &claim.lease_token,
-                Some(&external_id),
-            ) {
-                Ok(_) => {
-                    backend
-                        .generate_model(
-                            prompt_arg,
-                            prepared.image_base64.clone(),
-                            &external_id,
-                            params.clone(),
-                            cancelled,
-                            &progress,
-                            &on_unknown,
-                            &lease_check,
-                        )
-                        .await
-                }
-                Err(error) => Err(format!(
-                    "Molly couldn't record the service request before sending it: {error}"
-                )),
-            };
+            let outcome =
+                match engine.mark_submission_unknown(&job_id, &lease_token, Some(&external_id)) {
+                    Ok(_) => {
+                        backend
+                            .generate_model(
+                                prompt_arg,
+                                prepared.image_base64.clone(),
+                                &external_id,
+                                params.clone(),
+                                cancelled,
+                                &progress,
+                                &on_unknown,
+                                &lease_check,
+                            )
+                            .await
+                    }
+                    Err(error) => Err(format!(
+                        "Molly couldn't record the service request before sending it: {error}"
+                    )),
+                };
             let bytes = match outcome {
                 Ok(bytes) => bytes,
                 Err(message) => {
                     if cancelled.load(Ordering::SeqCst) {
-                        let _ = engine.cancel(&job.id);
+                        let _ = engine.cancel(&job_id);
                         self.deliver_event(
                             DeliveryEvent::for_job(
                                 &workspace_id,
-                                &job.id,
+                                &job_id,
                                 DeliveryKind::Error {
-                                    message: cancel_message.clone(),
+                                    message: CANCELLED_GENERATION_MESSAGE.to_string(),
                                 },
                             ),
                             sink,
                         );
-                        return Err(cancel_message);
+                        return Err(CANCELLED_GENERATION_MESSAGE.to_string());
                     }
                     if unknown_fired.load(Ordering::SeqCst) {
                         // Unresolved remote ownership after acceptance:
@@ -2574,7 +3371,7 @@ impl ConversationCore {
                         self.deliver_event(
                             DeliveryEvent::for_job(
                                 &workspace_id,
-                                &job.id,
+                                &job_id,
                                 DeliveryKind::Error {
                                     message: message.clone(),
                                 },
@@ -2585,13 +3382,13 @@ impl ConversationCore {
                     }
                     // Known outcome: clear the pre-submission marker so
                     // recovery may requeue.
-                    let _ = engine.clear_submission_unknown(&job.id, &claim.lease_token);
+                    let _ = engine.clear_submission_unknown(&job_id, &lease_token);
                     if candidates.is_empty() {
-                        let _ = engine.fail(&job.id, &claim.lease_token, &message, false);
+                        let _ = engine.fail(&job_id, &lease_token, &message, false);
                         self.deliver_event(
                             DeliveryEvent::for_job(
                                 &workspace_id,
-                                &job.id,
+                                &job_id,
                                 DeliveryKind::Error {
                                     message: message.clone(),
                                 },
@@ -2610,22 +3407,22 @@ impl ConversationCore {
             // the heartbeat check is the lease validation, and a
             // cancelled job can never appear as a success.
             if cancelled.load(Ordering::SeqCst)
-                || !engine.heartbeat(&job.id, &claim.lease_token, 1_800_000)
+                || !engine.heartbeat(&job_id, &lease_token, 1_800_000)
             {
                 if cancelled.load(Ordering::SeqCst) {
-                    let _ = engine.cancel(&job.id);
+                    let _ = engine.cancel(&job_id);
                 }
                 self.deliver_event(
                     DeliveryEvent::for_job(
                         &workspace_id,
-                        &job.id,
+                        &job_id,
                         DeliveryKind::Error {
-                            message: cancel_message.clone(),
+                            message: CANCELLED_GENERATION_MESSAGE.to_string(),
                         },
                     ),
                     sink,
                 );
-                return Err(cancel_message);
+                return Err(CANCELLED_GENERATION_MESSAGE.to_string());
             }
 
             let traits = match validate_candidate(&bytes) {
@@ -2636,11 +3433,11 @@ impl ConversationCore {
                         let message = format!(
                             "that service sent back a model Molly could not read: {reason}"
                         );
-                        let _ = engine.fail(&job.id, &claim.lease_token, &message, false);
+                        let _ = engine.fail(&job_id, &lease_token, &message, false);
                         self.deliver_event(
                             DeliveryEvent::for_job(
                                 &workspace_id,
-                                &job.id,
+                                &job_id,
                                 DeliveryKind::Error {
                                     message: message.clone(),
                                 },
@@ -2694,7 +3491,7 @@ impl ConversationCore {
                         kind: "glb".to_string(),
                         mime: "model/gltf-binary".to_string(),
                         tool_id: "generate".to_string(),
-                        job_id: Some(job.id.clone()),
+                        job_id: Some(job_id.clone()),
                         params_json: params.to_string(),
                         traits,
                         byte_len: bytes.len() as i64,
@@ -2708,11 +3505,11 @@ impl ConversationCore {
                     if let Some(id) = &created_asset_id {
                         let _ = self.store.delete_asset_if_empty(id);
                     }
-                    let _ = engine.fail(&job.id, &claim.lease_token, &error, false);
+                    let _ = engine.fail(&job_id, &lease_token, &error, false);
                     self.deliver_event(
                         DeliveryEvent::for_job(
                             &workspace_id,
-                            &job.id,
+                            &job_id,
                             DeliveryKind::Error {
                                 message: error.clone(),
                             },
@@ -2735,7 +3532,7 @@ impl ConversationCore {
 
             let (review_outcome, render_failed) = self
                 .review_candidate_step(
-                    &job.id,
+                    &job_id,
                     &workspace_id,
                     &brief,
                     &version,
@@ -2751,18 +3548,18 @@ impl ConversationCore {
             // event instead of acting on the verdict (the step has
             // already cleared its temporary views).
             if cancelled.load(Ordering::SeqCst) {
-                let _ = engine.cancel(&job.id);
+                let _ = engine.cancel(&job_id);
                 self.deliver_event(
                     DeliveryEvent::for_job(
                         &workspace_id,
-                        &job.id,
+                        &job_id,
                         DeliveryKind::Error {
-                            message: cancel_message.clone(),
+                            message: CANCELLED_GENERATION_MESSAGE.to_string(),
                         },
                     ),
                     sink,
                 );
-                return Err(cancel_message);
+                return Err(CANCELLED_GENERATION_MESSAGE.to_string());
             }
             record.review = review_outcome.clone();
             if matches!(&record.review, Some(review) if review.is_exact()) {
@@ -2793,7 +3590,7 @@ impl ConversationCore {
                     self.deliver_event(
                         DeliveryEvent::for_job(
                             &workspace_id,
-                            &job.id,
+                            &job_id,
                             DeliveryKind::Progress {
                                 stage: "Trying a refinement".to_string(),
                                 percent: None,
@@ -2809,7 +3606,7 @@ impl ConversationCore {
                     self.deliver_event(
                         DeliveryEvent::for_job(
                             &workspace_id,
-                            &job.id,
+                            &job_id,
                             DeliveryKind::Progress {
                                 stage: "Trying a fresh approach".to_string(),
                                 percent: None,
@@ -2822,18 +3619,18 @@ impl ConversationCore {
         }
 
         if cancelled.load(Ordering::SeqCst) {
-            let _ = engine.cancel(&job.id);
+            let _ = engine.cancel(&job_id);
             self.deliver_event(
                 DeliveryEvent::for_job(
                     &workspace_id,
-                    &job.id,
+                    &job_id,
                     DeliveryKind::Error {
-                        message: cancel_message.clone(),
+                        message: CANCELLED_GENERATION_MESSAGE.to_string(),
                     },
                 ),
                 sink,
             );
-            return Err(cancel_message);
+            return Err(CANCELLED_GENERATION_MESSAGE.to_string());
         }
 
         // An exact verdict stops the loop for that candidate; only
@@ -2849,11 +3646,11 @@ impl ConversationCore {
                  Your brief is saved — please try Make it again."
                     .to_string()
             };
-            let _ = engine.fail(&job.id, &claim.lease_token, &message, false);
+            let _ = engine.fail(&job_id, &lease_token, &message, false);
             self.deliver_event(
                 DeliveryEvent::for_job(
                     &workspace_id,
-                    &job.id,
+                    &job_id,
                     DeliveryKind::Error {
                         message: message.clone(),
                     },
@@ -2865,25 +3662,25 @@ impl ConversationCore {
 
         let message = final_message(&brief, &selected);
         if engine
-            .complete(&job.id, &claim.lease_token, Some(&selected.version_id))
+            .complete(&job_id, &lease_token, Some(&selected.version_id))
             .is_err()
         {
             self.deliver_event(
                 DeliveryEvent::for_job(
                     &workspace_id,
-                    &job.id,
+                    &job_id,
                     DeliveryKind::Error {
-                        message: cancel_message.clone(),
+                        message: CANCELLED_GENERATION_MESSAGE.to_string(),
                     },
                 ),
                 sink,
             );
-            return Err(cancel_message);
+            return Err(CANCELLED_GENERATION_MESSAGE.to_string());
         }
         self.deliver_event(
             DeliveryEvent::for_job(
                 &workspace_id,
-                &job.id,
+                &job_id,
                 DeliveryKind::Completed {
                     version_id: Some(selected.version_id.clone()),
                     opens_podium: true,
@@ -2893,7 +3690,7 @@ impl ConversationCore {
             sink,
         );
         Ok(ExecutedGeneration {
-            job_id: job.id.clone(),
+            job_id: job_id.clone(),
             version_id: selected.version_id,
             message,
             attempts: submissions,
@@ -3047,9 +3844,22 @@ mod tests {
         store: Store,
         root: PathBuf,
         log: Arc<Mutex<Vec<String>>>,
+        proposals: Arc<Mutex<Vec<BriefUpdate>>>,
     }
 
     impl Harness {
+        /// Waits for the background proposal for the turn at `index`
+        /// (0-based) and returns it.
+        async fn proposal(&self, index: usize) -> BriefUpdate {
+            let proposals = self.proposals.clone();
+            wait_until("background proposal", || {
+                proposals.lock().expect("proposals").len() > index
+            })
+            .await;
+            let update = proposals.lock().expect("proposals")[index].clone();
+            update
+        }
+
         fn log_snapshot(&self) -> Vec<String> {
             self.log.lock().expect("log").clone()
         }
@@ -3095,33 +3905,7 @@ mod tests {
             clock,
         ));
         let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink: DeliverySink = {
-            let log = log.clone();
-            Arc::new(move |event: DeliveryEvent| {
-                let who = event
-                    .card_id
-                    .clone()
-                    .or_else(|| event.job_id.clone())
-                    .unwrap_or_else(|| "-".to_string());
-                let detail = match &event.kind {
-                    DeliveryKind::Completed { version_id, .. } => {
-                        format!(" version={}", version_id.as_deref().unwrap_or("-"))
-                    }
-                    DeliveryKind::CardMoved { version_id } => {
-                        format!(" version={}", version_id.as_deref().unwrap_or("-"))
-                    }
-                    DeliveryKind::Error { message } => format!(" message={message}"),
-                    _ => String::new(),
-                };
-                log.lock().expect("log").push(format!(
-                    "delivery:{}:{}:{}{}",
-                    event.kind.name(),
-                    event.conversation_id,
-                    who,
-                    detail
-                ));
-            })
-        };
+        let sink = logging_sink(log.clone());
         let on_token: TokenSink = {
             let log = log.clone();
             Arc::new(move |token: String| {
@@ -3133,14 +3917,62 @@ mod tests {
                 log.lock().expect("log").push(entry);
             })
         };
+        let proposals: Arc<Mutex<Vec<BriefUpdate>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let proposals = proposals.clone();
+            let log = log.clone();
+            core.set_proposal_sink(Arc::new(move |update: BriefUpdate| {
+                log.lock().expect("log").push(format!(
+                    "proposal:{}:turn={}:brief={}:rejected={}",
+                    update.workspace_id,
+                    update.turn,
+                    update.brief.is_some(),
+                    update.brief_rejected
+                ));
+                proposals.lock().expect("proposals").push(update);
+            }));
+        }
         let harness = Harness {
             core,
             workspace_id: workspace.id.clone(),
             store,
             root,
             log,
+            proposals,
         };
         (harness, sink, on_token)
+    }
+
+    /// Test delivery sink: records every released event in the
+    /// harness log (with stage text for started/progress events).
+    fn logging_sink(log: Arc<Mutex<Vec<String>>>) -> DeliverySink {
+        Arc::new(move |event: DeliveryEvent| {
+            let who = event
+                .card_id
+                .clone()
+                .or_else(|| event.job_id.clone())
+                .unwrap_or_else(|| "-".to_string());
+            let detail = match &event.kind {
+                DeliveryKind::Completed { version_id, .. } => {
+                    format!(" version={}", version_id.as_deref().unwrap_or("-"))
+                }
+                DeliveryKind::CardMoved { version_id } => {
+                    format!(" version={}", version_id.as_deref().unwrap_or("-"))
+                }
+                DeliveryKind::Error { message } => format!(" message={message}"),
+                DeliveryKind::Progress { stage, .. } => format!(" stage={stage}"),
+                DeliveryKind::JobStarted { stage } => format!(" stage={stage}"),
+                DeliveryKind::CardStarted { stage, .. } => format!(" stage={stage}"),
+                _ => String::new(),
+            };
+            log.lock().expect("log").push(format!(
+                "delivery:{}:{}:{}{}",
+                event.kind.name(),
+                event.conversation_id,
+                who,
+                detail
+            ));
+        })
     }
 
     /// Scripted provider for redaction/injection/action tests:
@@ -3220,7 +4052,7 @@ mod tests {
             Arc::new(SystemClock),
         ));
         let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink: DeliverySink = Arc::new(move |_event| {});
+        let sink = logging_sink(log.clone());
         let on_token: TokenSink = {
             let log = log.clone();
             Arc::new(move |token: String| {
@@ -3232,12 +4064,28 @@ mod tests {
                 log.lock().expect("log").push(entry);
             })
         };
+        let proposals: Arc<Mutex<Vec<BriefUpdate>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let proposals = proposals.clone();
+            let log = log.clone();
+            core.set_proposal_sink(Arc::new(move |update: BriefUpdate| {
+                log.lock().expect("log").push(format!(
+                    "proposal:{}:turn={}:brief={}:rejected={}",
+                    update.workspace_id,
+                    update.turn,
+                    update.brief.is_some(),
+                    update.brief_rejected
+                ));
+                proposals.lock().expect("proposals").push(update);
+            }));
+        }
         let harness = Harness {
             core,
             workspace_id: workspace.id.clone(),
             store,
             root,
             log,
+            proposals,
         };
         (harness, sink, on_token, replies, seen)
     }
@@ -3513,7 +4361,7 @@ mod tests {
             "{\"brief\": null, \"requestedTool\": null, \
              \"appAction\": {\"action\": \"open_settings\", \"value\": null}}",
         ]);
-        let outcome = harness
+        let _outcome = harness
             .core
             .turn(
                 &harness.workspace_id,
@@ -3523,7 +4371,8 @@ mod tests {
             )
             .await
             .expect("turn");
-        assert_eq!(outcome.app_action, Some(ResolvedAppAction::OpenSettings));
+        let update = harness.proposal(0).await;
+        assert_eq!(update.app_action, Some(ResolvedAppAction::OpenSettings));
         let _ = std::fs::remove_dir_all(&harness.root);
 
         // Same request, user never asked: refused, nothing happens.
@@ -3532,7 +4381,7 @@ mod tests {
             "{\"brief\": null, \"requestedTool\": null, \
              \"appAction\": {\"action\": \"open_settings\", \"value\": null}}",
         ]);
-        let outcome = harness
+        let _outcome = harness
             .core
             .turn(
                 &harness.workspace_id,
@@ -3542,9 +4391,10 @@ mod tests {
             )
             .await
             .expect("turn");
-        assert_eq!(outcome.app_action, None);
+        let update = harness.proposal(0).await;
+        assert_eq!(update.app_action, None);
         assert_eq!(
-            outcome.refused_tool_request.as_deref(),
+            update.refused_tool_request.as_deref(),
             Some("open_settings")
         );
         let _ = std::fs::remove_dir_all(&harness.root);
@@ -3582,7 +4432,7 @@ mod tests {
                 })
                 .expect("catalog");
         }
-        let outcome = harness
+        let _outcome = harness
             .core
             .turn(
                 &harness.workspace_id,
@@ -3592,8 +4442,9 @@ mod tests {
             )
             .await
             .expect("turn");
+        let update = harness.proposal(0).await;
         assert_eq!(
-            outcome.app_action,
+            update.app_action,
             Some(ResolvedAppAction::SwitchImageModel {
                 profile_id: profile.id.clone(),
                 model_id: "flux-pro".to_string(),
@@ -3617,7 +4468,7 @@ mod tests {
             "{\"brief\": null, \"requestedTool\": null, \
              \"appAction\": {\"action\": \"switch_image_model\", \"value\": \"flux-pro\"}}",
         ]);
-        let outcome = harness
+        let _outcome = harness
             .core
             .turn(
                 &harness.workspace_id,
@@ -3627,9 +4478,10 @@ mod tests {
             )
             .await
             .expect("turn");
-        assert_eq!(outcome.app_action, None);
+        let update = harness.proposal(0).await;
+        assert_eq!(update.app_action, None);
         assert_eq!(
-            outcome.refused_tool_request.as_deref(),
+            update.refused_tool_request.as_deref(),
             Some("switch_image_model")
         );
         let _ = std::fs::remove_dir_all(&harness.root);
@@ -3664,7 +4516,7 @@ mod tests {
                 source: "id-type".to_string(),
             })
             .expect("catalog");
-        let outcome = harness
+        let _outcome = harness
             .core
             .turn(
                 &harness.workspace_id,
@@ -3674,8 +4526,9 @@ mod tests {
             )
             .await
             .expect("turn");
-        assert_eq!(outcome.app_action, None);
-        let notice = outcome.app_action_notice.expect("notice");
+        let update = harness.proposal(0).await;
+        assert_eq!(update.app_action, None);
+        let notice = update.app_action_notice.expect("notice");
         assert!(notice.contains("trellis-3d"), "notice: {notice}");
         assert_eq!(
             harness
@@ -3696,7 +4549,7 @@ mod tests {
             "{\"brief\": null, \"requestedTool\": null, \
              \"appAction\": {\"action\": \"switch_chat_model\", \"value\": \"other-chat\"}}",
         ]);
-        let outcome = harness
+        let _outcome = harness
             .core
             .turn(
                 &harness.workspace_id,
@@ -3706,8 +4559,9 @@ mod tests {
             )
             .await
             .expect("turn");
-        assert_eq!(outcome.app_action, None);
-        let notice = outcome.app_action_notice.expect("pointer notice");
+        let update = harness.proposal(0).await;
+        assert_eq!(update.app_action, None);
+        let notice = update.app_action_notice.expect("pointer notice");
         assert!(notice.contains("Settings → Models"), "notice: {notice}");
         assert!(
             !notice.to_lowercase().contains("composer"),
@@ -3740,17 +4594,18 @@ mod tests {
             .await
             .expect("turn");
         assert!(outcome.secret_removed, "pasted key must be flagged");
+        let update = harness.proposal(0).await;
         let Some(ResolvedAppAction::AddConnection {
             profile_id,
             label,
             card,
-        }) = &outcome.app_action
+        }) = &update.app_action
         else {
-            panic!("expected add_connection, got {:?}", outcome.app_action);
+            panic!("expected add_connection, got {:?}", update.app_action);
         };
         assert_eq!(label, "Drawings");
         assert_eq!(card, "image");
-        let notice = outcome.app_action_notice.expect("added notice");
+        let notice = update.app_action_notice.expect("added notice");
         assert!(
             notice.contains("Drawings") && notice.contains("key"),
             "{notice}"
@@ -3804,12 +4659,13 @@ mod tests {
                     "{{\"brief\": null, \"requestedTool\": null, \"appAction\": {action_json}}}"
                 ),
             ]);
-            let outcome = harness
+            let _outcome = harness
                 .core
                 .turn(&harness.workspace_id, user_text, &on_token, &sink)
                 .await
                 .expect("turn");
-            assert_eq!(outcome.app_action, None, "{user_text}");
+            let update = harness.proposal(0).await;
+            assert_eq!(update.app_action, None, "{user_text}");
             assert_eq!(
                 harness.store.list_profiles().expect("list").len(),
                 0,
@@ -3817,6 +4673,426 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&harness.root);
         }
+    }
+
+    #[test]
+    fn picture_request_stays_open_until_a_picture_is_ready() {
+        let ask = vec![
+            (100, "lets create an image of a cat".to_string()),
+            (200, "cute cartoon".to_string()),
+        ];
+        assert!(picture_request_open(&ask, None));
+        assert!(picture_request_open(&ask, Some(50)));
+        assert!(
+            !picture_request_open(&ask, Some(150)),
+            "a ready picture closes the request until the user asks again"
+        );
+        let no_ask = vec![(100, "hello".to_string())];
+        assert!(!picture_request_open(&no_ask, None));
+        assert!(!picture_request_open(&[], None));
+    }
+
+    #[tokio::test]
+    async fn small_talk_is_answered_straight_without_a_background_proposal() {
+        // Only the greeting reply is scripted: if a proposal ran it
+        // would consume a second reply (none exists) and publish an
+        // update, which must not happen.
+        let (harness, sink, on_token, _r, _s) =
+            make_scripted_harness(vec!["Hey! Good to see you."]);
+        let outcome = harness
+            .core
+            .turn(&harness.workspace_id, "hello", &on_token, &sink)
+            .await
+            .expect("turn");
+        assert!(!outcome.proposal_pending, "small talk gets no proposal");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            harness.proposals.lock().expect("proposals").is_empty(),
+            "no background update for a greeting"
+        );
+        assert_eq!(harness.count("proposal:"), 0);
+        assert_eq!(harness.count("reply_done"), 1);
+        let _ = std::fs::remove_dir_all(&harness.root);
+
+        // The same for a light question about Molly and for thanks.
+        for (text, reply) in [
+            ("what can you do?", "I can help you make and change models."),
+            ("thanks!", "Anytime."),
+        ] {
+            let (harness, sink, on_token, _r, _s) = make_scripted_harness(vec![reply]);
+            let outcome = harness
+                .core
+                .turn(&harness.workspace_id, text, &on_token, &sink)
+                .await
+                .expect("turn");
+            assert!(!outcome.proposal_pending, "{text:?} gets no proposal");
+            let _ = std::fs::remove_dir_all(&harness.root);
+        }
+    }
+
+    #[tokio::test]
+    async fn short_answer_to_mollys_question_still_runs_the_proposal() {
+        // Earlier the user asked for a picture and Molly asked a
+        // question back; a one-word answer like "ok" must still go
+        // through the proposal so the brief and the start action run.
+        let (harness, sink, on_token, _r, _s) = make_scripted_harness(vec![
+            "Making it now.",
+            "{\"brief\": {\"title\": \"Cute orange cat\", \"intendedUse\": null, \
+              \"mustHaves\": [], \"preferences\": [], \"style\": \"cute cartoon\", \
+              \"materials\": [], \"polygonTarget\": null}, \
+              \"requestedTool\": null, \"choices\": null, \
+              \"appAction\": {\"action\": \"create_reference_image\", \"value\": null}}",
+        ]);
+        harness
+            .store
+            .insert_message(&harness.workspace_id, "user", "create an image of a cat")
+            .expect("earlier user message");
+        harness
+            .store
+            .insert_message(
+                &harness.workspace_id,
+                "assistant",
+                "What style are you picturing?",
+            )
+            .expect("earlier assistant question");
+        let outcome = harness
+            .core
+            .turn(&harness.workspace_id, "ok", &on_token, &sink)
+            .await
+            .expect("turn");
+        assert!(
+            outcome.proposal_pending,
+            "a short reply to Molly's question still gets the proposal"
+        );
+        let update = harness.proposal(0).await;
+        assert_eq!(
+            update.app_action,
+            Some(ResolvedAppAction::CreateReferenceImage)
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn a_request_still_too_broad_is_pointed_out_to_both_calls() {
+        const NOTE: &str = "names no particular subject";
+        let no_change = "{\"brief\": null, \"requestedTool\": null, \"appAction\": null, \
+             \"choices\": null}";
+        for (answer, expected) in [("A cute animal", true), ("A red panda waving", false)] {
+            let (harness, sink, on_token, _r, seen) =
+                make_scripted_harness(vec!["Which one?", no_change]);
+            for (role, content) in [
+                ("user", "lets create an image"),
+                (
+                    "assistant",
+                    "What do you want to see?\n\nappAction: create_reference_image",
+                ),
+            ] {
+                harness
+                    .store
+                    .insert_message(&harness.workspace_id, role, content)
+                    .expect("earlier message");
+            }
+            let _outcome = harness
+                .core
+                .turn(
+                    &harness.workspace_id,
+                    &format!("What do you want to see? → {answer}"),
+                    &on_token,
+                    &sink,
+                )
+                .await
+                .expect("turn");
+            let _update = harness.proposal(0).await;
+            let calls = seen.lock().expect("seen").clone();
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            for call in &calls {
+                assert_eq!(call.contains(NOTE), expected, "{answer}: {call}");
+                // An old reply that spelled a command out must not
+                // teach her to do it again.
+                assert!(
+                    !call.contains("appAction: create_reference_image"),
+                    "{call}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&harness.root);
+        }
+    }
+
+    #[test]
+    fn a_picture_made_since_settles_a_broad_request() {
+        let (harness, _sink, _on_token, _r, _s) = make_scripted_harness(vec![]);
+        let ws = harness.workspace_id.as_str();
+        for text in ["make an image", "a cute animal"] {
+            harness
+                .store
+                .insert_message(ws, "user", text)
+                .expect("message");
+        }
+        let stored = harness.store.list_messages(ws).expect("messages");
+        assert!(harness.core.still_too_broad(ws, &stored));
+        // Molly chose one herself: "ok cool" must not reopen it.
+        harness.core.begin_image_card(ws, "Drawing").expect("card");
+        assert!(!harness.core.still_too_broad(ws, &stored));
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn proposal_carries_choices_and_starts_a_requested_picture() {
+        let brief_json = "\"brief\": {\"title\": \"Cute orange cat\", \"intendedUse\": \"game\", \
+             \"mustHaves\": [\"sitting\"], \"preferences\": [], \"style\": \"cute cartoon\", \
+             \"materials\": [], \"polygonTarget\": null}";
+
+        // A clear picture request: the brief, the start action, no chips.
+        let (harness, sink, on_token, _r, _s) = make_scripted_harness(vec![
+            "I'll make a reference picture of a cute orange cat sitting down.",
+            &format!(
+                "{{{brief_json}, \"requestedTool\": null, \"choices\": null, \
+                  \"appAction\": {{\"action\": \"create_reference_image\", \"value\": null}}}}"
+            ),
+        ]);
+        let _outcome = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "create an image of a cute orange cat",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("turn");
+        let update = harness.proposal(0).await;
+        assert_eq!(
+            update.app_action,
+            Some(ResolvedAppAction::CreateReferenceImage)
+        );
+        assert_eq!(update.choices, None);
+        assert!(
+            update.brief.is_some(),
+            "brief saved before the picture starts"
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+
+        // Questions with suggested answers: no action yet, one card
+        // with both questions is offered.
+        let (harness, sink, on_token, _r, _s) = make_scripted_harness(vec![
+            "Sure — a couple of quick questions.",
+            "{\"brief\": null, \"requestedTool\": null, \"appAction\": null, \
+              \"choices\": {\"questions\": [\
+                {\"question\": \"What are you picturing?\", \
+                 \"options\": [\"A character\", \"An object\"], \"recommended\": 0}, \
+                {\"question\": \"What style are you picturing?\", \
+                 \"options\": [\"Cute cartoon\", \"Realistic\"], \"recommended\": 1}]}}",
+        ]);
+        let _outcome = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "lets create an image",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("turn");
+        let update = harness.proposal(0).await;
+        assert_eq!(update.app_action, None);
+        let questions = update.choices.expect("questions");
+        assert_eq!(questions.len(), 2);
+        assert_eq!(
+            questions[0].question.as_deref(),
+            Some("What are you picturing?")
+        );
+        assert_eq!(questions[0].options, vec!["A character", "An object"]);
+        assert_eq!(questions[0].recommended, Some(0));
+        assert_eq!(questions[1].options, vec!["Cute cartoon", "Realistic"]);
+        assert_eq!(questions[1].recommended, Some(1));
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn malformed_brief_still_delivers_the_question_card() {
+        // The model answered the question in prose and its structured
+        // brief came back malformed (here: an empty title). The brief
+        // is refused, but the question options still reach the UI.
+        let (harness, sink, on_token, _r, _s) = make_scripted_harness(vec![
+            "Hey! Sounds good — what are you picturing?",
+            "{\"brief\": {\"title\": \"\"}, \"requestedTool\": null, \"appAction\": null, \
+              \"choices\": {\"question\": \"What are you picturing?\", \
+              \"options\": [\"A cute cat\", \"A little robot\"], \"recommended\": 0}}",
+        ]);
+        let _outcome = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "hey I wanna make an image",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("turn");
+        let update = harness.proposal(0).await;
+        assert!(update.brief.is_none(), "the malformed brief is refused");
+        assert!(update.brief_rejected);
+        let questions = update.choices.expect("question options still arrive");
+        assert_eq!(questions.len(), 1);
+        assert_eq!(
+            questions[0].question.as_deref(),
+            Some("What are you picturing?")
+        );
+        assert_eq!(questions[0].options, vec!["A cute cat", "A little robot"]);
+        assert_eq!(questions[0].recommended, Some(0));
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[test]
+    fn mollys_question_is_not_the_users_consent() {
+        assert!(!app_action_consented(
+            &AppAction::NewChat,
+            "Would you like to start over? → No"
+        ));
+        assert!(app_action_consented(
+            &AppAction::NewChat,
+            "What next? → Start over"
+        ));
+    }
+
+    #[tokio::test]
+    async fn answers_sent_with_their_questions_still_start_the_picture() {
+        let (harness, sink, on_token, _r, _s) = make_scripted_harness(vec![
+            "Making it now.",
+            "{\"brief\": null, \"requestedTool\": null, \"choices\": null, \
+              \"appAction\": {\"action\": \"create_reference_image\", \"value\": null}}",
+        ]);
+        harness
+            .store
+            .insert_message(&harness.workspace_id, "user", "lets create an image")
+            .expect("earlier user message");
+        // Molly's words did not end in a question: the questions were
+        // on the card only.
+        harness
+            .store
+            .insert_message(&harness.workspace_id, "assistant", "Happy to help.")
+            .expect("earlier reply");
+        let outcome = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "What are you picturing? → A dragon\nWhich style? → Cute cartoon",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("turn");
+        assert!(outcome.proposal_pending, "the answers must be used");
+        assert_eq!(
+            harness.proposal(0).await.app_action,
+            Some(ResolvedAppAction::CreateReferenceImage)
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn picture_start_needs_the_users_own_request_in_this_chat() {
+        let action_json = "{\"brief\": null, \"requestedTool\": null, \"choices\": null, \
+             \"appAction\": {\"action\": \"create_reference_image\", \"value\": null}}";
+
+        // No picture request anywhere in the user's words: refused.
+        let (harness, sink, on_token, _r, _s) =
+            make_scripted_harness(vec!["Sure — let's make a chest.", action_json]);
+        let _outcome = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "make a treasure chest",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("turn");
+        let update = harness.proposal(0).await;
+        assert_eq!(update.app_action, None);
+        assert_eq!(
+            update.refused_tool_request.as_deref(),
+            Some("create_reference_image")
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+
+        // The request was made a turn earlier, while the user answers
+        // Molly's questions: the start action is still consented.
+        let (harness, sink, on_token, _r, _s) = make_scripted_harness(vec![
+            "What style are you picturing?",
+            "{\"brief\": {\"title\": \"Cat\", \"intendedUse\": null, \"mustHaves\": [], \
+              \"preferences\": [], \"style\": \"\", \"materials\": [], \"polygonTarget\": null}, \
+              \"requestedTool\": null, \"appAction\": null, \"choices\": \
+              {\"options\": [\"Cute cartoon\", \"Realistic\"], \"recommended\": 0}}",
+            "Making it now — a cute cartoon cat sitting down.",
+            action_json,
+        ]);
+        let _first = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "lets create an image of a cat",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("first turn");
+        let _first_update = harness.proposal(0).await;
+        let _second = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "cute cartoon, sitting down",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("second turn");
+        let second_update = harness.proposal(1).await;
+        assert_eq!(
+            second_update.app_action,
+            Some(ResolvedAppAction::CreateReferenceImage),
+            "the earlier picture request stays open while the user answers"
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+
+        // Once a picture is ready, an old request cannot start another.
+        let (harness, sink, on_token, _r, _s) =
+            make_scripted_harness(vec!["Making it now.", action_json]);
+        let now = crate::clock::system_now_ms();
+        harness
+            .store
+            .upsert_image_card(&ImageCard {
+                id: "ready-card".to_string(),
+                workspace_id: harness.workspace_id.clone(),
+                asset_id: None,
+                version_id: None,
+                state: "ready".to_string(),
+                stage: "Reference image ready".to_string(),
+                progress_percent: None,
+                prompt: String::new(),
+                error: None,
+                created_at_ms: now + 60_000,
+                updated_at_ms: now + 60_000,
+            })
+            .expect("card");
+        let _outcome = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "create an image of a cat",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("turn");
+        let update = harness.proposal(0).await;
+        assert_eq!(update.app_action, None);
+        assert_eq!(
+            update.refused_tool_request.as_deref(),
+            Some("create_reference_image")
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
     }
 
     #[tokio::test]
@@ -4009,37 +5285,33 @@ mod tests {
     #[tokio::test]
     async fn brief_updates_wait_for_the_one_before() {
         // While an earlier turn holds the brief update, a new turn's
-        // reply still finishes, but its brief update waits its turn.
+        // reply still finishes and the turn returns, but its
+        // background brief update waits its turn.
         let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
         let (harness, sink, on_token) = make_harness(chat.base_url(), TokenBudget::default());
         let lock = harness.core.brief_lock(&harness.workspace_id);
         let held = lock.clone().lock_owned().await;
-        let core = harness.core.clone();
-        let turn = {
-            let core = core.clone();
-            let ws = harness.workspace_id.clone();
-            tokio::spawn(async move {
-                core.turn(&ws, "make a worn treasure chest", &on_token, &sink)
-                    .await
-            })
-        };
-        let log = harness.log.clone();
-        wait_until("reply done", || {
-            log.lock().expect("log").iter().any(|l| l == "reply_done")
-        })
-        .await;
+        let outcome = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "make a worn treasure chest",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("turn ok");
+        assert_eq!(outcome.turn, 1);
+        assert_eq!(harness.count("reply_done"), 1, "words are done");
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
-            !turn.is_finished(),
+            harness.proposals.lock().expect("proposals").is_empty(),
             "brief update waits for the earlier one"
         );
         drop(held);
-        let outcome = tokio::time::timeout(Duration::from_secs(10), turn)
-            .await
-            .expect("finishes once released")
-            .expect("join")
-            .expect("turn ok");
-        assert!(outcome.brief.is_some());
+        let update = harness.proposal(0).await;
+        assert!(update.brief.is_some());
+        assert_eq!(update.turn, 1);
         let _ = std::fs::remove_dir_all(&harness.root);
     }
 
@@ -4063,7 +5335,12 @@ mod tests {
             "reply: {}",
             outcome.reply_text
         );
-        let brief = outcome.brief.expect("brief proposed");
+        // The turn returned at the words; the brief arrives later on
+        // the proposal sink, tagged with the same turn number.
+        assert_eq!(outcome.turn, 1);
+        let update = harness.proposal(0).await;
+        assert_eq!(update.turn, 1);
+        let brief = update.brief.expect("brief proposed");
         assert_eq!(brief.title, "Worn treasure chest");
         let persisted = load_brief(&harness.store, &harness.workspace_id)
             .expect("load")
@@ -4071,9 +5348,13 @@ mod tests {
         assert_eq!(persisted, brief);
         assert!(chat.chat_request_count().await > chat_count_before);
         // The reply-done marker went out exactly once, after every
-        // streamed word (before the brief call had to finish).
+        // streamed word and before the background proposal.
         assert_eq!(harness.count("reply_done"), 1, "one reply-done marker");
         assert!(harness.index_of("reply_done").unwrap() > harness.last_token_index());
+        assert!(
+            harness.index_of("proposal:").unwrap() > harness.index_of("reply_done").unwrap(),
+            "proposal lands after the words are done"
+        );
         let _ = std::fs::remove_dir_all(&harness.root);
 
         // A tight budget stops the turn before any model call, with a
@@ -4109,6 +5390,356 @@ mod tests {
             "no brief from a refused turn"
         );
         let _ = std::fs::remove_dir_all(&h2.root);
+    }
+
+    #[tokio::test]
+    async fn picture_prompt_is_curated_and_refined_internally_with_visible_stages() {
+        // The Artist's first structured answer is unusable; the repair
+        // call fixes it. The user only sees the stage updates on the
+        // card, never the draft prompt or the repair.
+        let (harness, sink, _on_token, _replies, _seen) = make_scripted_harness(vec![
+            "not json at all",
+            "{\"imagePrompt\": \"a worn treasure chest, three-quarter view\", \"localizedEdit\": false}",
+        ]);
+        let image_server = MockMollyServer::start(MollyMode::ImageService).await;
+        let card = harness
+            .core
+            .begin_image_card(&harness.workspace_id, "Thinking about your idea")
+            .expect("card");
+        harness.core.deliver_event(
+            DeliveryEvent::for_card(
+                &harness.workspace_id,
+                &card.id,
+                DeliveryKind::CardStarted {
+                    stage: "Thinking about your idea".to_string(),
+                    percent: None,
+                },
+            ),
+            &sink,
+        );
+        let done = harness
+            .core
+            .complete_reference_image(
+                &card,
+                "worn treasure chest",
+                &fast_client(&image_server.base_url(), 10),
+                &sink,
+            )
+            .await
+            .expect("image");
+        assert_eq!(done.state, "ready");
+        let log = harness.log_snapshot();
+        let stages: Vec<&str> = log
+            .iter()
+            .filter_map(|line| line.split("stage=").nth(1))
+            .collect();
+        // Our own stages come first, in order; the picture service's
+        // progress stages (if it reports any) follow afterwards.
+        let ours: Vec<&str> = stages
+            .iter()
+            .copied()
+            .filter(|stage| {
+                [
+                    "Thinking about your idea",
+                    "Curating the prompt",
+                    "Refining the prompt",
+                    "Creating reference image",
+                ]
+                .contains(stage)
+            })
+            .collect();
+        assert_eq!(
+            ours,
+            vec![
+                "Thinking about your idea",
+                "Curating the prompt",
+                "Refining the prompt",
+                "Creating reference image",
+            ],
+            "stages in order: {stages:?}"
+        );
+        // The stored prompt is the curated one, never the malformed draft.
+        let stored = harness
+            .store
+            .get_image_card(&card.id)
+            .expect("card")
+            .expect("row");
+        assert_eq!(stored.prompt, "a worn treasure chest, three-quarter view");
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn creator_prompt_reports_curation_and_refinement_stages() {
+        let (harness, sink, _on_token, _replies, _seen) = make_scripted_harness(vec![
+            "not json",
+            "{\"prompt\": \"a worn treasure chest with a curved lid, stylised\", \"route\": \"text\"}",
+        ]);
+        save_brief(&harness.store, &harness.workspace_id, &test_brief()).expect("brief");
+        let engine = JobEngine::with_system_clock(harness.store.clone());
+        let started = match harness
+            .core
+            .begin_generation(&harness.workspace_id, None, &engine)
+            .expect("begin")
+        {
+            ConfirmOutcome::Started(started) => *started,
+            other => panic!("expected started, got {other:?}"),
+        };
+        let gen_server = MockMollyServer::start(MollyMode::Normal).await;
+        let caps = fast_client(&gen_server.base_url(), 10)
+            .capabilities()
+            .await
+            .expect("caps");
+        let stages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = stages.clone();
+        let on_stage: StageCallback = Arc::new(move |stage: &str| {
+            recorded.lock().expect("stages").push(stage.to_string());
+        });
+        let outcome = harness
+            .core
+            .prepare_started(&started, &caps, &on_stage)
+            .await
+            .expect("prepare");
+        match outcome {
+            ConfirmOutcome::Prepared(prepared) => {
+                assert!(
+                    prepared.prompt.contains("curved lid"),
+                    "prompt: {}",
+                    prepared.prompt
+                );
+            }
+            other => panic!("expected prepared, got {other:?}"),
+        }
+        assert_eq!(
+            *stages.lock().expect("stages"),
+            vec!["Curating the prompt", "Refining the prompt"],
+            "the prompt is curated, then refined once"
+        );
+        let _ = sink;
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn started_generation_owns_its_job_before_any_network_or_model_call() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        save_brief(&harness.store, &harness.workspace_id, &test_brief()).expect("brief");
+        let engine = JobEngine::with_system_clock(harness.store.clone());
+
+        // Local half: a durable job row exists and is claimed at once,
+        // before any capability probe or Creator call.
+        let started = match harness
+            .core
+            .begin_generation(&harness.workspace_id, None, &engine)
+            .expect("begin")
+        {
+            ConfirmOutcome::Started(started) => *started,
+            other => panic!("expected started, got {other:?}"),
+        };
+        let job = engine.get(&started.job_id).expect("get").expect("job row");
+        assert_eq!(job.status.as_str(), "running", "job claimed up front");
+        assert!(
+            job.params_json.contains("Worn treasure chest"),
+            "frozen brief carried from the start: {}",
+            job.params_json
+        );
+        assert_eq!(
+            chat.chat_request_count().await,
+            0,
+            "begin_generation makes no model call"
+        );
+
+        // Later brief edits never reach the job started before them.
+        let mut edited = test_brief();
+        edited.title = "A completely different hat".to_string();
+        save_brief(&harness.store, &harness.workspace_id, &edited).expect("edit brief");
+
+        // Capability-dependent half: routing and the Creator prompt.
+        let gen_server = MockMollyServer::start(MollyMode::Normal).await;
+        let client = fast_client(&gen_server.base_url(), 10);
+        let caps = client.capabilities().await.expect("caps");
+        let prepared = match harness
+            .core
+            .prepare_started(&started, &caps, &no_stage())
+            .await
+            .expect("prepare")
+        {
+            ConfirmOutcome::Prepared(prepared) => *prepared,
+            other => panic!("expected prepared, got {other:?}"),
+        };
+        assert_eq!(prepared.workspace_id, harness.workspace_id);
+        assert_eq!(prepared.path, GenerationPath::TextTo3d);
+        assert!(
+            prepared.prompt.contains("chest"),
+            "prompt: {}",
+            prepared.prompt
+        );
+
+        // Running uses the job created at confirmation (no second job)
+        // and the caller owns the JobStarted card.
+        let backend = ProtocolModelBackend { client };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let executed = harness
+            .core
+            .run_generation_reviewed(
+                &prepared,
+                &engine,
+                &started.job_id,
+                &started.lease_token,
+                &backend,
+                &cancelled,
+                &sink,
+                None,
+                None,
+            )
+            .await
+            .expect("run");
+        assert_eq!(executed.job_id, started.job_id);
+        assert_eq!(
+            harness.count("delivery:job_started:"),
+            0,
+            "caller publishes the card"
+        );
+        assert_eq!(harness.count("delivery:completed:"), 1);
+        let job = engine.get(&started.job_id).expect("get").expect("row");
+        assert_eq!(job.status.as_str(), "succeeded");
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn a_second_make_it_while_one_job_is_active_starts_nothing() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, _sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        save_brief(&harness.store, &harness.workspace_id, &test_brief()).expect("brief");
+        let engine = JobEngine::with_system_clock(harness.store.clone());
+        let first = match harness
+            .core
+            .begin_generation(&harness.workspace_id, None, &engine)
+            .expect("begin")
+        {
+            ConfirmOutcome::Started(started) => *started,
+            other => panic!("expected started, got {other:?}"),
+        };
+        // While the first job is still running, a second confirmation
+        // is refused and no second job row is created.
+        let second = harness
+            .core
+            .begin_generation(&harness.workspace_id, None, &engine)
+            .expect("second begin");
+        match second {
+            ConfirmOutcome::AlreadyRunning { message } => {
+                assert!(message.contains("already being made"), "message: {message}");
+            }
+            other => panic!("expected already running, got {other:?}"),
+        }
+        let jobs = harness
+            .store
+            .list_jobs_by_workspace(&harness.workspace_id)
+            .expect("jobs");
+        assert_eq!(jobs.len(), 1, "only the first job exists");
+        // Once that job settles, Make it works again.
+        engine
+            .fail(
+                &first.job_id,
+                &first.lease_token,
+                "the service said no",
+                false,
+            )
+            .expect("fail first");
+        let third = harness
+            .core
+            .begin_generation(&harness.workspace_id, None, &engine)
+            .expect("third begin");
+        assert!(
+            matches!(third, ConfirmOutcome::Started(_)),
+            "a new job starts once the earlier one settled, got {third:?}"
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn failed_preparation_settles_the_started_job_and_tells_its_card() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        save_brief(&harness.store, &harness.workspace_id, &test_brief()).expect("brief");
+        let engine = JobEngine::with_system_clock(harness.store.clone());
+        let started = match harness
+            .core
+            .begin_generation(&harness.workspace_id, None, &engine)
+            .expect("begin")
+        {
+            ConfirmOutcome::Started(started) => *started,
+            other => panic!("expected started, got {other:?}"),
+        };
+        // A service that cannot make GLB models is refused after the
+        // job card exists: the job settles failed and one plain error
+        // reaches the card (never left running).
+        let image_only = MockMollyServer::start(MollyMode::ImageOnly).await;
+        let caps = fast_client(&image_only.base_url(), 10)
+            .capabilities()
+            .await
+            .expect("caps");
+        let outcome = harness
+            .core
+            .prepare_started(&started, &caps, &no_stage())
+            .await
+            .expect("prepare");
+        let message = outcome.message().expect("refusal message").to_string();
+        assert!(message.contains("reference picture"), "message: {message}");
+        harness
+            .core
+            .fail_started_generation(&started, &engine, &message, &sink);
+        let job = engine.get(&started.job_id).expect("get").expect("row");
+        assert_eq!(job.status.as_str(), "failed");
+        assert_eq!(harness.count("delivery:error:"), 1);
+        assert!(
+            harness
+                .log_snapshot()
+                .iter()
+                .any(|line| line.contains("reference picture")),
+            "the card carries the plain sentence"
+        );
+        assert_eq!(image_only.submission_count().await, 0, "nothing submitted");
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn each_turn_gets_its_own_numbered_proposal() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, sink, on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let first = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "make a worn treasure chest for my mobile game",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("first turn");
+        let second = harness
+            .core
+            .turn(
+                &harness.workspace_id,
+                "make the lid curved and keep it stylised",
+                &on_token,
+                &sink,
+            )
+            .await
+            .expect("second turn");
+        assert_eq!(first.turn, 1);
+        assert_eq!(second.turn, 2);
+        let one = harness.proposal(0).await;
+        let two = harness.proposal(1).await;
+        assert_eq!(one.turn, 1);
+        assert_eq!(two.turn, 2);
+        assert!(one.brief.is_some());
+        assert!(two.brief.is_some());
+        // The later proposal started from the brief the earlier saved.
+        let persisted = load_brief(&harness.store, &harness.workspace_id)
+            .expect("load")
+            .expect("persisted");
+        assert_eq!(persisted, two.brief.expect("second brief"));
+        let _ = std::fs::remove_dir_all(&harness.root);
     }
 
     #[tokio::test]
@@ -4479,6 +6110,445 @@ mod tests {
             harness.count("delivery:card_moved:"),
             1,
             "only the first image moved"
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    /// A picture service that never looks at its cancel flag: it says
+    /// when it was called and answers only when the test lets it, so a
+    /// result can arrive after the user already cancelled.
+    #[derive(Default)]
+    struct LatePictureService {
+        called: AtomicBool,
+        release: AtomicBool,
+    }
+
+    #[async_trait]
+    impl ImageService for LatePictureService {
+        async fn region_edit_supported(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+        async fn generate_image(
+            &self,
+            _remote_id: &str,
+            _prompt: &str,
+            _images: &[String],
+            _params: serde_json::Value,
+            _cancelled: &AtomicBool,
+            progress: &ProgressCallback,
+        ) -> Result<Vec<u8>, String> {
+            self.called.store(true, Ordering::SeqCst);
+            while !self.release.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            progress(crate::tools::stub::GenerationProgress {
+                stage: "Late progress".to_string(),
+                percent: Some(90),
+            });
+            Ok(b"\x89PNG\r\n\x1a\nlate".to_vec())
+        }
+    }
+
+    const WHOLE: Region = Region {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    };
+
+    #[tokio::test]
+    async fn cancelling_a_picture_settles_it_and_drops_the_late_result() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let service = Arc::new(LatePictureService::default());
+        let card = harness
+            .core
+            .begin_image_card(&harness.workspace_id, "Thinking about your idea")
+            .expect("card");
+        let run = {
+            let (core, service, card, sink) = (
+                harness.core.clone(),
+                service.clone(),
+                card.clone(),
+                sink.clone(),
+            );
+            tokio::spawn(async move {
+                core.complete_reference_image(&card, "worn chest", service.as_ref(), &sink)
+                    .await
+            })
+        };
+        wait_until("service called", || service.called.load(Ordering::SeqCst)).await;
+
+        let cancelled = harness
+            .core
+            .cancel_image_card(&harness.workspace_id, &card.id)
+            .expect("cancel");
+        assert_eq!(cancelled.state, "cancelled");
+        assert!(cancelled.error.is_none(), "a cancel is not a failure");
+        let progress_before = harness.count("Late progress");
+
+        service.release.store(true, Ordering::SeqCst);
+        assert!(run.await.expect("join").is_err(), "nothing is delivered");
+        let stored = harness
+            .store
+            .get_image_card(&card.id)
+            .expect("read")
+            .expect("card");
+        assert_eq!(
+            stored.state, "cancelled",
+            "the late picture changed nothing"
+        );
+        assert!(stored.version_id.is_none());
+        assert_eq!(harness.count("delivery:card_moved:"), 0);
+        assert_eq!(harness.count("delivery:error:"), 0);
+        assert_eq!(harness.count("Late progress"), progress_before);
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_revision_keeps_the_earlier_picture_and_its_approval() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let image_server = MockMollyServer::start(MollyMode::ImageService).await;
+        let card = harness
+            .core
+            .begin_image_card(&harness.workspace_id, "Thinking about your idea")
+            .expect("card");
+        let first = harness
+            .core
+            .complete_reference_image(
+                &card,
+                "worn chest",
+                &fast_client(&image_server.base_url(), 10),
+                &sink,
+            )
+            .await
+            .expect("first picture");
+        let v1 = first.version_id.clone().expect("v1");
+        harness
+            .core
+            .approve_image(&harness.workspace_id, &v1)
+            .expect("approve");
+
+        let service = Arc::new(LatePictureService::default());
+        let pending = harness
+            .core
+            .begin_image_revision(&first, "Thinking about your change")
+            .expect("pending");
+        let run = {
+            let (core, service, sink, v1) = (
+                harness.core.clone(),
+                service.clone(),
+                sink.clone(),
+                v1.clone(),
+            );
+            tokio::spawn(async move {
+                core.complete_image_edit(&pending, &v1, WHOLE, "darker", service.as_ref(), &sink)
+                    .await
+            })
+        };
+        wait_until("service called", || service.called.load(Ordering::SeqCst)).await;
+        let settled = harness
+            .core
+            .cancel_image_card(&harness.workspace_id, &card.id)
+            .expect("cancel");
+        service.release.store(true, Ordering::SeqCst);
+        assert!(run.await.expect("join").is_err());
+
+        let stored = harness
+            .store
+            .get_image_card(&card.id)
+            .expect("read")
+            .expect("card");
+        for shown in [&settled, &stored] {
+            assert_eq!(shown.state, "ready", "the earlier picture is usable again");
+            assert_eq!(shown.version_id.as_deref(), Some(v1.as_str()));
+            assert!(shown.error.is_none());
+        }
+        assert!(harness.store.is_image_approved(&v1).expect("approved"));
+        let asset_id = stored.asset_id.expect("asset");
+        assert_eq!(
+            harness.store.list_versions(&asset_id).expect("list").len(),
+            1,
+            "no version was added by the cancelled change"
+        );
+
+        // A new change on the same card works normally afterwards.
+        let again = harness
+            .store
+            .get_image_card(&card.id)
+            .expect("read")
+            .expect("card");
+        let pending = harness
+            .core
+            .begin_image_revision(&again, "Thinking about your change")
+            .expect("pending again");
+        let revised = harness
+            .core
+            .complete_image_edit(
+                &pending,
+                &v1,
+                WHOLE,
+                "darker",
+                &fast_client(&image_server.base_url(), 10),
+                &sink,
+            )
+            .await
+            .expect("second change");
+        assert_eq!(revised.state, "ready");
+        assert_ne!(revised.version_id.as_deref(), Some(v1.as_str()));
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_picture_tells_the_service_to_stop() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let server = MockMollyServer::start(MollyMode::SlowRunning).await;
+        let client = fast_client(&server.base_url(), 10);
+        let card = harness
+            .core
+            .begin_image_card(&harness.workspace_id, "Thinking about your idea")
+            .expect("card");
+        let run = {
+            let (core, card, sink) = (harness.core.clone(), card.clone(), sink.clone());
+            tokio::spawn(async move {
+                core.complete_reference_image(&card, "worn chest", &client, &sink)
+                    .await
+            })
+        };
+        wait_submission(&server, 1).await;
+        harness
+            .core
+            .cancel_image_card(&harness.workspace_id, &card.id)
+            .expect("cancel");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the run stops")
+            .expect("join");
+        assert!(outcome.is_err());
+        assert_eq!(
+            server.delete_count().await,
+            1,
+            "the remote job is cancelled"
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    /// A chat model that never answers, and knows when its call ended.
+    #[derive(Clone, Default)]
+    struct HangingProvider {
+        started: Arc<AtomicBool>,
+        stopped: Arc<AtomicBool>,
+    }
+
+    struct SetOnDrop(Arc<AtomicBool>);
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl ChatStreamProvider for HangingProvider {
+        async fn stream_reply(
+            &self,
+            _messages: &[ChatMessage],
+            _tx: mpsc::Sender<String>,
+        ) -> Result<(), String> {
+            let _guard = SetOnDrop(self.stopped.clone());
+            self.started.store(true, Ordering::SeqCst);
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_the_prompt_is_written_frees_the_chat_model() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let provider = HangingProvider::default();
+        let scheduler = Arc::new(LlmScheduler::new(TokenBudget::default()));
+        let core = {
+            let provider = provider.clone();
+            Arc::new(ConversationCore::new(
+                harness.store.clone(),
+                scheduler.clone(),
+                Arc::new(move || {
+                    let provider: Arc<dyn ChatStreamProvider> = Arc::new(provider.clone());
+                    Some((provider, "vision-a".to_string()))
+                }),
+                Vec::new(),
+                Arc::new(SystemClock),
+            ))
+        };
+        let service = Arc::new(LatePictureService::default());
+        let card = core
+            .begin_image_card(&harness.workspace_id, "Thinking about your idea")
+            .expect("card");
+        let run = {
+            let (core, service, card, sink) =
+                (core.clone(), service.clone(), card.clone(), sink.clone());
+            tokio::spawn(async move {
+                core.complete_reference_image(&card, "worn chest", service.as_ref(), &sink)
+                    .await
+            })
+        };
+        wait_until("prompt being written", || {
+            provider.started.load(Ordering::SeqCst)
+        })
+        .await;
+        core.cancel_image_card(&harness.workspace_id, &card.id)
+            .expect("cancel");
+        let outcome = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("the run stops without waiting for the model")
+            .expect("join");
+        assert!(outcome.is_err());
+        assert!(!scheduler.is_running(), "the chat model is free again");
+        assert!(
+            !service.called.load(Ordering::SeqCst),
+            "no picture was asked for"
+        );
+        wait_until("the model call to be stopped", || {
+            provider.stopped.load(Ordering::SeqCst)
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn a_picture_finishing_after_its_chat_was_deleted_writes_nothing() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let service = Arc::new(LatePictureService::default());
+        let card = harness
+            .core
+            .begin_image_card(&harness.workspace_id, "Thinking about your idea")
+            .expect("card");
+        let run = {
+            let (core, service, card, sink) = (
+                harness.core.clone(),
+                service.clone(),
+                card.clone(),
+                sink.clone(),
+            );
+            tokio::spawn(async move {
+                core.complete_reference_image(&card, "worn chest", service.as_ref(), &sink)
+                    .await
+            })
+        };
+        wait_until("service called", || service.called.load(Ordering::SeqCst)).await;
+        harness
+            .core
+            .cancel_workspace_pictures(&harness.workspace_id)
+            .expect("cancel all");
+        harness
+            .store
+            .delete_workspace(&harness.workspace_id)
+            .expect("delete");
+        service.release.store(true, Ordering::SeqCst);
+        assert!(run.await.expect("join").is_err());
+        assert!(harness
+            .store
+            .get_image_card(&card.id)
+            .expect("read")
+            .is_none());
+        assert_eq!(harness.count("delivery:error:"), 0);
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn only_a_picture_in_progress_in_this_chat_can_be_cancelled() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        let image_server = MockMollyServer::start(MollyMode::ImageService).await;
+        let card = harness
+            .core
+            .begin_image_card(&harness.workspace_id, "Thinking about your idea")
+            .expect("card");
+        let other = harness.store.create_workspace("Other").expect("other");
+        assert!(harness.core.cancel_image_card(&other.id, &card.id).is_err());
+        assert_eq!(
+            harness
+                .store
+                .get_image_card(&card.id)
+                .expect("read")
+                .expect("card")
+                .state,
+            "creating",
+            "another chat cannot touch it"
+        );
+        let ready = harness
+            .core
+            .complete_reference_image(
+                &card,
+                "worn chest",
+                &fast_client(&image_server.base_url(), 10),
+                &sink,
+            )
+            .await
+            .expect("picture");
+        // Cancelling just after it finished returns the finished card.
+        let after = harness
+            .core
+            .cancel_image_card(&harness.workspace_id, &card.id)
+            .expect("already finished");
+        assert_eq!(after.state, "ready");
+        assert_eq!(after.version_id, ready.version_id);
+        assert_eq!(after.stage, ready.stage, "nothing was rewritten");
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn a_model_interrupted_by_closing_the_app_never_blocks_make_it() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, _sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        save_brief(&harness.store, &harness.workspace_id, &test_brief()).expect("brief");
+        let engine = JobEngine::with_system_clock(harness.store.clone());
+        let begin = || {
+            harness
+                .core
+                .begin_generation(&harness.workspace_id, None, &engine)
+                .expect("begin")
+        };
+        // The app closes: the worker is gone and startup recovery
+        // leaves the never-submitted job waiting with nobody on it.
+        drop(begin());
+        let recovered = engine.recover_on_startup().expect("recover");
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].status.as_str(), "pending");
+        let again = begin();
+        assert!(
+            matches!(again, ConfirmOutcome::Started(_)),
+            "Make it works again after a restart, got {again:?}"
+        );
+        let _ = std::fs::remove_dir_all(&harness.root);
+    }
+
+    #[tokio::test]
+    async fn a_model_whose_answer_was_lost_never_blocks_make_it() {
+        let chat = MockOpenAiServer::start(OpenAiMode::Normal).await;
+        let (harness, _sink, _on_token) = make_harness(chat.base_url(), TokenBudget::default());
+        save_brief(&harness.store, &harness.workspace_id, &test_brief()).expect("brief");
+        let engine = JobEngine::with_system_clock(harness.store.clone());
+        let begin = || {
+            harness
+                .core
+                .begin_generation(&harness.workspace_id, None, &engine)
+                .expect("begin")
+        };
+        // The run ended without a known outcome: the row deliberately
+        // stays "running" for reconciliation, but no worker is left.
+        drop(begin());
+        let jobs = harness
+            .store
+            .list_jobs_by_workspace(&harness.workspace_id)
+            .expect("jobs");
+        assert_eq!(jobs[0].status, "running");
+        let again = begin();
+        assert!(
+            matches!(again, ConfirmOutcome::Started(_)),
+            "Make it works once nothing is working on the old job, got {again:?}"
         );
         let _ = std::fs::remove_dir_all(&harness.root);
     }

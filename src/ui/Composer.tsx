@@ -1,4 +1,4 @@
-import { useEffect, useRef, type DragEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { ArrowUpIcon, MonitorIcon, PlusIcon, StopIcon } from "./icons";
 
 /** What pressing Enter in the composer should do. */
@@ -30,11 +30,20 @@ interface Props {
   /** Increment to move focus into the field (new chat, chip pick). */
   focusNonce?: number;
   autoFocus?: boolean;
+  /** Send/Enter is allowed even with an empty field (a question
+   *  card option is picked, so the answer is already chosen). */
+  allowSendWithoutText?: boolean;
 }
 
 function droppedPath(file: File): string | null {
   const path = (file as File & { path?: unknown }).path;
   return typeof path === "string" && path.length > 0 ? path : null;
+}
+
+/** A drag only matters here when it carries files (not, say,
+ * selected text or a link being dragged within the app). */
+export function dragHasFiles(types: readonly string[]): boolean {
+  return types.includes("Files");
 }
 
 /**
@@ -61,8 +70,11 @@ export default function Composer(props: Props) {
     topRow = null,
     focusNonce = 0,
     autoFocus = false,
+    allowSendWithoutText = false,
   } = props;
+  const canSend = allowSendWithoutText || canSendNow(value, streaming);
   const areaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [dragOver, setDragOver] = useState(false);
 
   // Grow with the text (one to about six lines), then scroll.
   useEffect(() => {
@@ -76,8 +88,23 @@ export default function Composer(props: Props) {
     if (focusNonce > 0) areaRef.current?.focus();
   }, [focusNonce]);
 
+  const handleDragOver = (event: DragEvent) => {
+    if (!dragHasFiles(event.dataTransfer.types)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    if (!dragOver) setDragOver(true);
+  };
+
+  const handleDragLeave = (event: DragEvent) => {
+    // Moving between children of the shell fires dragleave on the
+    // shell too; only leaving the shell itself ends the highlight.
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    setDragOver(false);
+  };
+
   const handleDrop = (event: DragEvent) => {
     event.preventDefault();
+    setDragOver(false);
     const file = event.dataTransfer.files?.[0];
     if (!file) return;
     const path = droppedPath(file);
@@ -86,9 +113,19 @@ export default function Composer(props: Props) {
   };
 
   return (
-    <div className="composer-shell" onDragOver={(e) => e.preventDefault()} onDrop={handleDrop}>
+    <div
+      className="composer-shell"
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       {topRow ? <div className="composer-toprow">{topRow}</div> : null}
-      <div className={topRow ? "composer-card composer-card-main" : "composer-card"}>
+      <div
+        className={
+          (topRow ? "composer-card composer-card-main" : "composer-card") +
+          (dragOver ? " composer-drop" : "")
+        }
+      >
         <label className="sr-only" htmlFor="composer-field">
           {ariaLabel}
         </label>
@@ -113,7 +150,7 @@ export default function Composer(props: Props) {
             if (event.nativeEvent.isComposing) return;
             if (sendKeyAction(event.key, event.shiftKey) === "send") {
               event.preventDefault();
-              if (canSendNow(value, streaming)) onSend();
+              if (canSend) onSend();
             }
           }}
           placeholder={placeholder}
@@ -138,7 +175,7 @@ export default function Composer(props: Props) {
               type="button"
               className="icon-btn composer-send"
               onClick={onSend}
-              disabled={!canSendNow(value, streaming)}
+              disabled={!canSend}
               aria-label="Send"
             >
               <ArrowUpIcon size={18} />

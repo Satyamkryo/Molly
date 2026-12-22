@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { orderForDisplay, type Brief, type ChatItem } from "./reducer";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { orderForDisplay, pictureInProgress, type Brief, type ChatItem } from "./reducer";
 import BriefCard from "./BriefCard";
 import ImageCard from "./ImageCard";
 import ConnectionBanner from "../ui/ConnectionBanner";
@@ -8,6 +8,21 @@ interface Props {
   items: ChatItem[];
   briefConfirmed: boolean;
   confirmPending?: boolean;
+  /** A reference picture is being requested (one at a time). */
+  referencePending?: boolean;
+  /** The reply's words are done; the brief update is still running. */
+  briefPending?: boolean;
+  /** A model is being made in this chat: "Make it" stays disabled. */
+  jobRunning?: boolean;
+  /** The active 3D connection uses an approved picture (false when
+   *  it makes models from text only). */
+  referencePictureUsed?: boolean;
+  /** Stops the picture (or change) being made on one card. */
+  onCancelImage?: (cardId: string) => Promise<void> | void;
+  /** Starts a fresh reference picture after one failed or was cancelled. */
+  onRetryImage?: () => void;
+  /** Tries the saved brief again after a failed or interrupted model. */
+  onRetryJob?: () => void;
   onSaveBrief: (brief: Brief) => Promise<void> | void;
   onConfirmBrief: (brief: Brief) => void;
   onReferenceBrief: (brief: Brief) => void;
@@ -25,6 +40,12 @@ interface Props {
 
 /** Labels the thinking indicator cycles through while Molly prepares a reply. */
 export const THINKING_LABELS = ["Thinking", "Curating", "Shaping a reply"] as const;
+
+/** Labels shown after a reply's words finish while Molly works out the
+ *  brief and the next step in the background (before a card takes over
+ *  with its own stages like "Curating the prompt"). Kept short and
+ *  honest: prompt work is only named on the card that does it. */
+export const WORKING_LABELS = ["Thinking", "Curating", "Working on it"] as const;
 
 /** Distance from the bottom, in pixels, that still counts as "at the latest message". */
 const STICK_THRESHOLD = 96;
@@ -78,33 +99,78 @@ export function isFollowing(
   return Math.abs(scrollTop - target) <= threshold;
 }
 
-/** Molly's "thinking" row: a breathing mark and a softly cycling label. */
-function ThinkingIndicator() {
+/** Molly's activity row: a breathing mark and a softly cycling label
+ *  ("Thinking", "Curating", ...). Used while a reply is being prepared
+ *  and while the brief and prompt are worked out in the background. */
+function ActivityIndicator({
+  labels,
+  ariaLabel,
+  className = "",
+}: {
+  labels: readonly string[];
+  ariaLabel: string;
+  className?: string;
+}) {
   const [index, setIndex] = useState(0);
   useEffect(() => {
     const timer = window.setInterval(
-      () => setIndex((i) => (i + 1) % THINKING_LABELS.length),
+      () => setIndex((i) => (i + 1) % labels.length),
       2200,
     );
     return () => window.clearInterval(timer);
-  }, []);
+  }, [labels]);
   return (
-    <div className="thinking-row" role="status" aria-live="polite" aria-label="Molly is thinking">
+    <div
+      className={className ? `thinking-row ${className}` : "thinking-row"}
+      role="status"
+      aria-live="polite"
+      aria-label={ariaLabel}
+    >
       <span className="thinking-mark" aria-hidden="true">
         <span className="thinking-dot" />
         <span className="thinking-dot" />
         <span className="thinking-dot" />
       </span>
       <span key={index} className="thinking-label" aria-hidden="true">
-        {THINKING_LABELS[index]}…
+        {labels[index]}…
       </span>
     </div>
+  );
+}
+
+function ThinkingIndicator() {
+  return <ActivityIndicator labels={THINKING_LABELS} ariaLabel="Molly is thinking" />;
+}
+
+function WorkingIndicator() {
+  return (
+    <ActivityIndicator
+      labels={WORKING_LABELS}
+      ariaLabel="Molly is working"
+      className="working-row"
+    />
   );
 }
 
 function needsSettings(text: string): boolean {
   return /connect|settings|service address|no model/i.test(text);
 }
+
+/** Plain message rows are memoized: while a reply streams, only the
+ *  growing bubble re-renders, not every earlier message. */
+const MessageRow = memo(function MessageRow({
+  kind,
+  text,
+}: {
+  kind: "user" | "assistant";
+  text: string;
+}) {
+  return (
+    <div className={kind === "user" ? "message user-message" : "message assistant-message"}>
+      {text}
+    </div>
+  );
+});
 
 /** Conversation transcript: user bubbles right, Molly's words plain,
  * brief and reference cards and background job cards in place. Job
@@ -115,6 +181,13 @@ export default function Conversation(props: Props) {
     items,
     briefConfirmed,
     confirmPending = false,
+    referencePending = false,
+    briefPending = false,
+    jobRunning = false,
+    referencePictureUsed = true,
+    onCancelImage,
+    onRetryImage,
+    onRetryJob,
     onSaveBrief,
     onConfirmBrief,
     onReferenceBrief,
@@ -174,17 +247,8 @@ export default function Conversation(props: Props) {
   const renderItem = (item: ChatItem) => {
     switch (item.type) {
       case "user":
-        return (
-          <div key={item.id} className="message user-message">
-            {item.text}
-          </div>
-        );
       case "assistant":
-        return (
-          <div key={item.id} className="message assistant-message">
-            {item.text}
-          </div>
-        );
+        return <MessageRow key={item.id} kind={item.type} text={item.text} />;
       case "brief":
         return (
           <BriefCard
@@ -192,6 +256,9 @@ export default function Conversation(props: Props) {
             brief={item.brief}
             confirmed={briefConfirmed}
             confirmPending={confirmPending}
+            referencePending={referencePending}
+            pictureRunning={pictureInProgress(items)}
+            jobRunning={jobRunning}
             onSave={onSaveBrief}
             onConfirm={onConfirmBrief}
             onReference={onReferenceBrief}
@@ -204,18 +271,47 @@ export default function Conversation(props: Props) {
             card={item.card}
             onOpen={onOpenImageCard}
             onApprove={onApproveImage}
+            referencePictureUsed={referencePictureUsed}
+            onCancel={onCancelImage}
+            onRetry={onRetryImage}
+            retryPending={referencePending || pictureInProgress(items)}
           />
         );
+
       case "job":
         return (
           <div key={item.id} className="job-card" aria-label="Background generation">
-            {item.error ? (
+            {item.cancelled ? (
+              // The user's own cancel: a neutral note, never a red
+              // failure, with no retry button.
+              <div className="job-cancelled" role="status">
+                <span className="job-title">Generation cancelled</span>
+                <span className="job-stage">
+                  {item.message ?? "Nothing from it will appear later."}
+                </span>
+              </div>
+            ) : item.interrupted ? (
+              <ConnectionBanner
+                tone="warning"
+                title="That model was interrupted"
+                message={
+                  item.message ??
+                  "Molly closed while this model was being made, so nothing from it was saved."
+                }
+                actionLabel={onRetryJob ? "Try again" : undefined}
+                onAction={onRetryJob}
+              />
+            ) : item.error ? (
               <ConnectionBanner
                 tone="danger"
                 title="That model could not be made"
                 message={item.error}
-                actionLabel={needsSettings(item.error) ? "Open Settings → Models" : undefined}
-                onAction={needsSettings(item.error) ? onOpenSettings : undefined}
+                actionLabel={
+                  needsSettings(item.error) ? "Open Settings → Models" : onRetryJob ? "Try again" : undefined
+                }
+                onAction={
+                  needsSettings(item.error) ? onOpenSettings : onRetryJob
+                }
               />
             ) : (
               <>
@@ -314,8 +410,13 @@ export default function Conversation(props: Props) {
   return (
     <div className="transcript" aria-label="Conversation" ref={scrollRef} onScroll={onScroll}>
       <div className="transcript-column">
-        {ordered.filter((item) => item.type !== "brief").map(renderItem)}
+        {/* The question card is docked to the composer (see App), never
+            part of the scrolling transcript. */}
+        {ordered
+          .filter((item) => item.type !== "brief" && item.type !== "choices")
+          .map(renderItem)}
         {thinking ? <ThinkingIndicator /> : null}
+        {briefPending ? <WorkingIndicator /> : null}
         {pinnedBriefs.length > 0 ? (
           <div ref={briefRef} className="pinned-brief">
             {pinnedBriefs.map(renderItem)}
@@ -333,6 +434,8 @@ function itemKey(item: ChatItem): string {
       return "brief";
     case "imageCard":
       return `card-${item.card.cardId}`;
+    case "choices":
+      return "choices";
     default:
       return `${item.type}-${item.id}`;
   }

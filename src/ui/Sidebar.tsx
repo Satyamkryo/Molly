@@ -1,5 +1,14 @@
-import { useEffect, useRef, useState } from "react";
-import { CubeIcon, GalleryIcon, HomeIcon, PanelIcon, PencilIcon, SearchIcon, SettingsIcon } from "./icons";
+import { memo, useEffect, useRef, useState } from "react";
+import {
+  CubeIcon,
+  GalleryIcon,
+  HomeIcon,
+  PanelIcon,
+  PencilIcon,
+  SearchIcon,
+  SettingsIcon,
+  TrashIcon,
+} from "./icons";
 
 export interface ChatListWorkspace {
   id: string;
@@ -11,6 +20,18 @@ export function filterChats<T extends ChatListWorkspace>(workspaces: T[], query:
   const q = query.trim().toLowerCase();
   if (!q) return workspaces;
   return workspaces.filter((w) => w.title.toLowerCase().includes(q));
+}
+
+/** Chat list order: newest activity first, so a new chat appears at
+ * the top of the list instead of at the bottom. */
+export function orderChatsNewestFirst<
+  T extends { createdAtMs: number; updatedAtMs?: number },
+>(workspaces: T[]): T[] {
+  return [...workspaces].sort(
+    (a, b) =>
+      (b.updatedAtMs ?? b.createdAtMs) - (a.updatedAtMs ?? a.createdAtMs) ||
+      b.createdAtMs - a.createdAtMs,
+  );
 }
 
 /** The workspace a click may switch to: the requested one when it
@@ -36,6 +57,8 @@ interface Props {
   onNewChat: () => void;
   onSelect: (id: string) => void;
   onRename: (id: string, title: string) => void;
+  /** Delete a chat and everything in it (after the inline confirm). */
+  onDelete: (id: string) => void;
   /** Real status word for the open chat ("Running", "Ready"); other
    * chats carry no word rather than an invented one. */
   currentStatus?: string | null;
@@ -46,9 +69,10 @@ interface Props {
  * Left sidebar per the designs: a 52px icon rail (Home, Gallery,
  * Settings), the one allowed separator line between rail and chat list,
  * then the wordmark, search, New chat and the chat list from the
- * store. Collapsing leaves the rail only.
+ * store. Collapsing leaves the rail only. Memoized: streaming chat
+ * text elsewhere on the screen does not re-render the list.
  */
-export default function Sidebar(props: Props) {
+function Sidebar(props: Props) {
   const {
     screen,
     workspaces,
@@ -61,10 +85,12 @@ export default function Sidebar(props: Props) {
     onNewChat,
     onSelect,
     onRename,
+    onDelete,
     currentStatus = null,
     currentStatusTone = "muted",
   } = props;
   const [searchOpen, setSearchOpen] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   /** Chat-list drawer, used at narrow widths where the panel
    * cannot sit beside the rail (see the 1024px rules in
    * styles.css): the rail's Chats button toggles it there. */
@@ -240,6 +266,29 @@ export default function Sidebar(props: Props) {
                   key={workspace.id}
                   className={active ? "chat-row active" : "chat-row"}
                 >
+                  {deletingId === workspace.id ? (
+                    <>
+                      <span className="chat-delete-text">Delete this chat?</span>
+                      <button
+                        type="button"
+                        className="btn btn-danger-ghost chat-confirm-btn"
+                        onClick={() => {
+                          setDeletingId(null);
+                          onDelete(workspace.id);
+                        }}
+                      >
+                        Delete
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost chat-confirm-btn"
+                        onClick={() => setDeletingId(null)}
+                      >
+                        Keep
+                      </button>
+                    </>
+                  ) : (
+                    <>
                   <CubeIcon size={16} />
                   {renaming ? (
                     <input
@@ -296,6 +345,20 @@ export default function Sidebar(props: Props) {
                       >
                         <PencilIcon size={14} />
                       </button>
+                      <button
+                        type="button"
+                        className="icon-btn chat-delete-btn"
+                        aria-label={`Delete ${workspace.title}`}
+                        title="Delete chat"
+                        onClick={() => {
+                          setRenamingId(null);
+                          setDeletingId(workspace.id);
+                        }}
+                      >
+                        <TrashIcon size={14} />
+                      </button>
+                    </>
+                  )}
                     </>
                   )}
                 </div>
@@ -309,3 +372,5 @@ export default function Sidebar(props: Props) {
     </div>
   );
 }
+
+export default memo(Sidebar);
