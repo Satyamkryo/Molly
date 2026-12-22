@@ -110,7 +110,7 @@ fn validate_image_bytes(bytes: &[u8]) -> Result<(), String> {
 
 /// Resolves when the cancellation flag flips (polled, like the
 /// send races elsewhere in this adapter).
-async fn wait_for_cancel(cancelled: &AtomicBool) {
+pub(crate) async fn wait_for_cancel(cancelled: &AtomicBool) {
     while !cancelled.load(Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

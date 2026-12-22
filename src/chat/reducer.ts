@@ -51,7 +51,9 @@ export interface DeliveryEvent {
 export interface ImageCardData {
   id: string;
   cardId: string;
-  state: "creating" | "ready" | "failed";
+  /** "cancelled": the user stopped a first picture, so there is
+   *  nothing to show (a cancelled change goes back to "ready"). */
+  state: "creating" | "ready" | "failed" | "cancelled";
   stage: string;
   percent: number | null;
   versionId: string | null;
@@ -62,10 +64,23 @@ export interface ImageCardData {
 }
 
 export type ChatItem =
-  | { type: "user"; id: string; text: string }
-  | { type: "assistant"; id: string; text: string }
+  | { type: "user"; id: string; text: string; at?: number }
+  | { type: "assistant"; id: string; text: string; at?: number }
   | { type: "brief"; id: string; brief: Brief }
-  | { type: "imageCard"; card: ImageCardData }
+  | { type: "imageCard"; card: ImageCardData; at?: number }
+  | {
+      /** The question card for Molly's latest questions: one to four
+       *  steps, each with suggested answers (one marked recommended).
+       *  A typed answer goes through the composer. Cleared as soon as
+       *  the user replies. */
+      type: "choices";
+      id: string;
+      questions: {
+        question: string | null;
+        options: string[];
+        recommended: number | null;
+      }[];
+    }
   | {
       type: "job";
       id: string;
@@ -77,6 +92,14 @@ export type ChatItem =
       versionId: string | null;
       /** Plain final wording (what matched/mismatched), when done. */
       message: string | null;
+      /** The user cancelled this job: shown neutrally, never as a
+       *  failure. */
+      cancelled?: boolean;
+      /** The app closed while this job was running: nothing will
+       *  resume it, and "Make it" can be pressed again. */
+      interrupted?: boolean;
+      /** Store time the job was created, for placing restored cards. */
+      at?: number;
     }
   | { type: "notice"; id: string; text: string; settingsAction: boolean; title?: string };
 
@@ -124,7 +147,20 @@ export type ChatAction =
   | { type: "user_sent"; id: string; text: string }
   | { type: "token"; text: string }
   | { type: "reply_ended" }
+  /** An in-flight reply restored after returning to its chat: its
+   *  words so far are shown and keep growing from the live stream. */
+  | { type: "live_reply_restored"; text: string }
+  /** Dismiss the question card (Skip on the last question). */
+  | { type: "choices_cleared" }
   | { type: "brief_proposed"; brief: Brief }
+  | {
+      type: "choices_proposed";
+      questions: {
+        question: string | null;
+        options: string[];
+        recommended: number | null;
+      }[];
+    }
   | { type: "notice_added"; id: string; text: string; settingsAction?: boolean; title?: string }
   | {
       type: "cards_loaded";
@@ -137,6 +173,9 @@ export type ChatAction =
         versions?: string[];
         approvedVersionId?: string | null;
         error?: string | null;
+        /** Store time the card was created, so restored cards sit in
+         *  the transcript where they were made. */
+        createdAtMs?: number;
       }[];
     }
   | {
@@ -158,7 +197,10 @@ export type ChatAction =
         error: string | null;
       }[];
     }
-  | { type: "history_loaded"; messages: { id: string; role: string; content: string }[] }
+  | {
+      type: "history_loaded";
+      messages: { id: string; role: string; content: string; createdAtMs?: number }[];
+    }
   | {
       type: "delivery";
       event: DeliveryEvent;
@@ -175,28 +217,81 @@ export type ChatAction =
        * and changed only by an explicit approval). */
       approved?: boolean;
     }
-  | { type: "image_approved"; versionId: string };
+  | { type: "image_approved"; versionId: string }
+  | {
+      /** The card as the store settled it after the user cancelled. */
+      type: "image_cancelled";
+      card: { id: string; state: string; stage: string; versionId: string | null };
+    }
+  /** Store creation times for restored model cards, so each sits in
+   *  the transcript where it happened. */
+  | { type: "jobs_placed"; createdAt: Record<string, number> };
+
+/** A stored picture-card state, as the chat shows it. */
+export function imageCardState(state: string): ImageCardData["state"] {
+  return state === "ready" || state === "failed" || state === "cancelled" ? state : "creating";
+}
+
+/** Whether a cancel really stopped the picture. One that finished
+ *  just before the click comes back as a new version (or a failure)
+ *  and is shown by its own delivery instead. */
+export function pictureWasCancelled(
+  settled: { state: string; versionId: string | null },
+  shownVersionId: string | null,
+): boolean {
+  return (
+    settled.state === "cancelled" ||
+    (settled.state === "ready" && settled.versionId === shownVersionId)
+  );
+}
 
 function upsertCard(
   items: ChatItem[],
   card: ImageCardData,
   moveToEnd: boolean,
+  at?: number,
 ): ChatItem[] {
   const index = items.findIndex(
     (item) => item.type === "imageCard" && item.card.cardId === card.cardId,
   );
   if (index === -1) {
-    return [...items, { type: "imageCard", card }];
+    return [...items, at !== undefined ? { type: "imageCard", card, at } : { type: "imageCard", card }];
   }
+  const existing = items[index];
+  const keptAt = existing && existing.type === "imageCard" ? existing.at : undefined;
   const next = [...items];
   next.splice(index, 1);
-  const item: ChatItem = { type: "imageCard", card };
+  const item: ChatItem =
+    keptAt !== undefined
+      ? { type: "imageCard", card, at: keptAt }
+      : at !== undefined
+        ? { type: "imageCard", card, at }
+        : { type: "imageCard", card };
   if (moveToEnd) {
     next.push(item);
   } else {
     next.splice(index, 0, item);
   }
   return next;
+}
+
+function itemTime(item: ChatItem): number | undefined {
+  return item.type === "user" ||
+    item.type === "assistant" ||
+    item.type === "imageCard" ||
+    item.type === "job"
+    ? item.at
+    : undefined;
+}
+
+/** Sorts items that carry a store time into time order; items with
+ *  no time keep their place, in their existing order. */
+function sortByTime(items: ChatItem[]): ChatItem[] {
+  const timed = items.filter((item) => itemTime(item) !== undefined);
+  if (timed.length === 0) return items;
+  const sorted = [...timed].sort((a, b) => (itemTime(a) ?? 0) - (itemTime(b) ?? 0));
+  let i = 0;
+  return items.map((item) => (itemTime(item) !== undefined ? sorted[i++] : item));
 }
 
 function existingCard(items: ChatItem[], cardId: string): ImageCardData | null {
@@ -215,6 +310,21 @@ function isFinishedJob(state: ChatState, jobId?: string): boolean {
   return !!jobId && state.finishedJobIds.includes(jobId);
 }
 
+/** The core's plain wording for a job the user cancelled (or a job
+ *  the store reports as cancelled). Shown neutrally, never as a
+ *  failure. */
+export function isCancelledMessage(message: string): boolean {
+  return /^that generation was cancelled/i.test(message.trim());
+}
+
+/** The plain wording for a job the app closed while it was running. */
+export function isInterruptedMessage(message: string): boolean {
+  return /^that model was interrupted/i.test(message.trim());
+}
+
+export const INTERRUPTED_JOB_MESSAGE =
+  "That model was interrupted when Molly closed, so nothing from it was saved. Press Make it again to retry.";
+
 function applyDelivery(
   state: ChatState,
   event: DeliveryEvent,
@@ -225,7 +335,9 @@ function applyDelivery(
     case "progress": {
       if (event.cardId) {
         const card = existingCard(state.items, event.cardId);
-        if (!card) return state;
+        // Late progress for a settled (or cancelled) picture changes
+        // nothing: its final wording stays.
+        if (!card || card.state !== "creating") return state;
         return {
           ...state,
           items: upsertCard(
@@ -286,6 +398,7 @@ function applyDelivery(
             error: null,
             versionId: null,
             message: null,
+            at: Date.now(),
           },
         ],
       };
@@ -334,6 +447,8 @@ function applyDelivery(
         // A second terminal event for an already finished job
         // changes nothing: the first outcome stands.
         if (isFinishedJob(state, event.jobId)) return state;
+        const cancelled = isCancelledMessage(kind.message);
+        const interrupted = isInterruptedMessage(kind.message);
         const exists = state.items.some(
           (item) => item.type === "job" && item.jobId === event.jobId,
         );
@@ -342,7 +457,30 @@ function applyDelivery(
             ...state,
             items: state.items.map((item) =>
               item.type === "job" && item.jobId === event.jobId
-                ? { ...item, done: true, stage: "That model could not be made", error: kind.message }
+                ? cancelled
+                  ? {
+                      ...item,
+                      done: true,
+                      cancelled: true,
+                      stage: "Generation cancelled",
+                      error: null,
+                      message: kind.message,
+                    }
+                  : interrupted
+                    ? {
+                        ...item,
+                        done: true,
+                        interrupted: true,
+                        stage: "Generation interrupted",
+                        error: null,
+                        message: kind.message,
+                      }
+                    : {
+                        ...item,
+                        done: true,
+                        stage: "That model could not be made",
+                        error: kind.message,
+                      }
                 : item,
             ),
             finishedJobIds: withFinishedJob(state, event.jobId),
@@ -469,7 +607,11 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         draft: "",
         replyStreaming: true,
         activeReplyId: null,
-        items: [...state.items, { type: "user", id: action.id, text: action.text }],
+        // Any question chips were for the message being answered.
+        items: [
+          ...state.items.filter((item) => item.type !== "choices"),
+          { type: "user", id: action.id, text: action.text, at: Date.now() },
+        ],
       };
     case "token": {
       const items = [...state.items];
@@ -488,11 +630,29 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       // No live reply yet (or it vanished): start one and track it.
       // Items inserted meanwhile stay visible after it.
       const id = `a-${items.length}`;
-      items.push({ type: "assistant", id, text: action.text });
+      items.push({ type: "assistant", id, text: action.text, at: Date.now() });
       return { ...state, items, activeReplyId: id };
     }
     case "reply_ended":
       return { ...state, replyStreaming: false, activeReplyId: null };
+    case "live_reply_restored": {
+      // Returning to a chat whose reply is still streaming: show the
+      // words so far as the active reply so later tokens keep
+      // appending to it (never a second bubble). Before the first
+      // word there is no bubble yet, just Molly thinking.
+      if (action.text.length === 0) {
+        return { ...state, replyStreaming: true, activeReplyId: null };
+      }
+      const id = `a-${state.items.length}`;
+      return {
+        ...state,
+        replyStreaming: true,
+        activeReplyId: id,
+        items: [...state.items, { type: "assistant", id, text: action.text, at: Date.now() }],
+      };
+    }
+    case "choices_cleared":
+      return { ...state, items: state.items.filter((item) => item.type !== "choices") };
     case "brief_proposed": {
       const index = state.items.findIndex((item) => item.type === "brief");
       if (index === -1) {
@@ -505,6 +665,24 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       const items = [...state.items];
       items[index] = { type: "brief", id: "brief", brief: action.brief };
       return { ...state, brief: action.brief, items };
+    }
+    case "choices_proposed": {
+      // Only the newest question's chips are ever shown: a new
+      // proposal replaces them, and an empty one (no question asked)
+      // clears them.
+      const items = state.items.filter((item) => item.type !== "choices");
+      if (action.questions.length === 0) return { ...state, items };
+      return {
+        ...state,
+        items: [
+          ...items,
+          {
+            type: "choices",
+            id: "choices",
+            questions: action.questions,
+          },
+        ],
+      };
     }
     case "notice_added":
       return {
@@ -527,6 +705,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
           type: m.role as "user" | "assistant",
           id: m.id,
           text: m.content,
+          ...(m.createdAtMs !== undefined ? { at: m.createdAtMs } : {}),
         }));
       return { ...state, items: [...loaded, ...state.items] };
     }
@@ -557,8 +736,11 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
           // falling back to a generic sentence.
           error: c.state === "failed" ? (c.error ?? null) : null,
         };
-        items = upsertCard(items, card, false);
+        items = upsertCard(items, card, false, c.createdAtMs);
       }
+      // Restored picture cards sit in the transcript where they were
+      // made (by store time), never all stacked after the messages.
+      items = sortByTime(items);
       // The generation reference is the last restored approval in
       // card order (cards arrive oldest first), independently of
       // any thumbnail loads that follow.
@@ -643,6 +825,40 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       };
       return { ...state, items };
     }
+    case "image_cancelled": {
+      const current = existingCard(state.items, action.card.id);
+      if (!current || !pictureWasCancelled(action.card, current.versionId)) return state;
+      // Counted like a live event, so a store read begun before the
+      // cancel can never bring the picture back as in progress.
+      const eventSeq = state.eventSeq + 1;
+      return {
+        ...state,
+        eventSeq,
+        cardEventSeq: { ...state.cardEventSeq, [action.card.id]: eventSeq },
+        items: upsertCard(
+          state.items,
+          {
+            ...current,
+            state: imageCardState(action.card.state),
+            stage: action.card.stage,
+            percent: null,
+            error: null,
+          },
+          false,
+        ),
+      };
+    }
+    case "jobs_placed":
+      return {
+        ...state,
+        items: sortByTime(
+          state.items.map((item) =>
+            item.type === "job" && action.createdAt[item.jobId] !== undefined
+              ? { ...item, at: action.createdAt[item.jobId] }
+              : item,
+          ),
+        ),
+      };
     case "image_approved": {
       return {
         ...state,
@@ -718,11 +934,40 @@ export function settledJobEvents(
   return events;
 }
 
+/** Whether the newest model attempt failed, was cancelled or was
+ *  interrupted: the brief is then open to be confirmed again. */
+export function lastJobFellThrough(items: ChatItem[]): boolean {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item.type === "job") {
+      return Boolean(item.error || item.cancelled || item.interrupted);
+    }
+  }
+  return false;
+}
+
+/** Whether a reply kept while its chat was off screen still has to be
+ *  shown, or is already among the messages just read from the store. */
+export function liveReplyNeedsRestoring(
+  live: { text: string; streaming: boolean },
+  messages: { role: string; content: string }[],
+): boolean {
+  if (!live.streaming && live.text.trim().length === 0) return false;
+  const lastUser = messages.map((m) => m.role).lastIndexOf("user");
+  const saved = messages.slice(lastUser + 1).find((m) => m.role === "assistant");
+  if (!saved) return true;
+  return live.streaming && saved.content.trim() !== live.text.trim();
+}
+
+/** True while a picture is being drawn or changed in this chat. */
+export function pictureInProgress(items: ChatItem[]): boolean {
+  return items.some((item) => item.type === "imageCard" && item.card.state === "creating");
+}
+
 /** True while something in this chat is still being made. */
 export function hasWorkInFlight(state: ChatState): boolean {
-  return state.items.some(
-    (item) =>
-      (item.type === "job" && !item.done) ||
-      (item.type === "imageCard" && item.card.state === "creating"),
+  return (
+    pictureInProgress(state.items) ||
+    state.items.some((item) => item.type === "job" && !item.done)
   );
 }

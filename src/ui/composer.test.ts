@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canSendNow, sendKeyAction } from "./Composer";
+import { canSendNow, dragHasFiles, sendKeyAction } from "./Composer";
 
 describe("composer keys", () => {
   it("Enter sends and Shift+Enter starts a new line", () => {
@@ -13,5 +13,14 @@ describe("composer keys", () => {
     expect(canSendNow("make a chest", false)).toBe(true);
     expect(canSendNow("   ", false)).toBe(false);
     expect(canSendNow("make a chest", true)).toBe(false);
+  });
+});
+
+describe("composer drops", () => {
+  it("only a drag carrying files is a drop target", () => {
+    expect(dragHasFiles(["Files"])).toBe(true);
+    expect(dragHasFiles(["text/plain", "Files"])).toBe(true);
+    expect(dragHasFiles(["text/plain"])).toBe(false);
+    expect(dragHasFiles([])).toBe(false);
   });
 });

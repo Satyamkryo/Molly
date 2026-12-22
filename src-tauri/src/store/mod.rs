@@ -42,6 +42,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (3, include_str!("migrations/0003_profiles.sql")),
     (4, include_str!("migrations/0004_conversation.sql")),
     (5, include_str!("migrations/0005_job_revision.sql")),
+    (6, include_str!("migrations/0006_workspace_delete.sql")),
 ];
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -86,10 +87,14 @@ pub struct Workspace {
     pub title: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
-    /// Messages persisted in this workspace. The sidebar only
-    /// lists chats that have started (a workspace exists in the
-    /// store from its first message; legacy empty ones stay hidden).
+    /// Messages persisted in this workspace. The sidebar hides chats
+    /// that never started: a chat counts as started once it holds a
+    /// message or an imported reference picture (see
+    /// `image_card_count`).
     pub message_count: i64,
+    /// Reference-image cards in this workspace (an imported picture
+    /// starts a chat without any message yet).
+    pub image_card_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,7 +191,8 @@ pub struct ImageCard {
     pub workspace_id: String,
     pub asset_id: Option<String>,
     pub version_id: Option<String>,
-    /// `"creating"`, `"ready"` or `"failed"`.
+    /// `"creating"`, `"ready"`, `"failed"`, or `"cancelled"` (the
+    /// user stopped a first picture, so there is no version to show).
     pub state: String,
     pub stage: String,
     /// Real progress only, when a service reports it; never invented.
@@ -272,6 +278,11 @@ enum Request {
         title: String,
         now_ms: i64,
         reply: SyncSender<Result<Workspace>>,
+    },
+    DeleteWorkspace {
+        id: String,
+        now_ms: i64,
+        reply: SyncSender<Result<bool>>,
     },
     CreateAsset {
         id: String,
@@ -537,7 +548,8 @@ impl Store {
         let conn = self.open_read_connection()?;
         let mut stmt = conn.prepare(
             "SELECT id, title, created_at, updated_at, \
-             (SELECT COUNT(*) FROM messages WHERE workspace_id = workspaces.id) \
+             (SELECT COUNT(*) FROM messages WHERE workspace_id = workspaces.id), \
+             (SELECT COUNT(*) FROM image_cards WHERE workspace_id = workspaces.id) \
              FROM workspaces ORDER BY created_at, id",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -547,6 +559,7 @@ impl Store {
                 created_at_ms: row.get(2)?,
                 updated_at_ms: row.get(3)?,
                 message_count: row.get(4)?,
+                image_card_count: row.get(5)?,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -572,11 +585,23 @@ impl Store {
         })
     }
 
+    /// Deletes one chat and everything in it: messages, brief, picture
+    /// cards and approvals, jobs, exports, usage rows, assets and their
+    /// versions, and the blobs no other chat's version still references
+    /// (rows and files). Returns false when the chat does not exist.
+    /// The caller cancels running jobs for the chat first.
+    pub fn delete_workspace(&self, id: &str) -> Result<bool> {
+        let now_ms = system_now_ms();
+        let id = id.to_string();
+        self.send(move |reply| Request::DeleteWorkspace { id, now_ms, reply })
+    }
+
     pub fn get_workspace(&self, id: &str) -> Result<Option<Workspace>> {
         let conn = self.open_read_connection()?;
         conn.query_row(
             "SELECT id, title, created_at, updated_at, \
-             (SELECT COUNT(*) FROM messages WHERE workspace_id = workspaces.id) \
+             (SELECT COUNT(*) FROM messages WHERE workspace_id = workspaces.id), \
+             (SELECT COUNT(*) FROM image_cards WHERE workspace_id = workspaces.id) \
              FROM workspaces WHERE id = ?1",
             params![id],
             |row| {
@@ -586,6 +611,7 @@ impl Store {
                     created_at_ms: row.get(2)?,
                     updated_at_ms: row.get(3)?,
                     message_count: row.get(4)?,
+                    image_card_count: row.get(5)?,
                 })
             },
         )
@@ -1627,6 +1653,8 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
         return;
     }
     let _ = ready.send(Ok(()));
+    // Blob files live under the store root, next to the database file.
+    let blob_root = db_path.parent().map(Path::to_path_buf).unwrap_or_default();
 
     while let Ok(request) = rx.recv() {
         match request {
@@ -1649,6 +1677,7 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                         created_at_ms: now_ms,
                         updated_at_ms: now_ms,
                         message_count: 0,
+                        image_card_count: 0,
                     })
                     .map_err(StoreError::from);
                 let _ = reply.send(result);
@@ -1672,13 +1701,21 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                         return Err(StoreError::NotFound(format!("workspace {id}")));
                     }
                     log_change(&tx, "workspace", &id, "rename", now_ms)?;
-                    let (created_at_ms, message_count): (i64, i64) = tx.query_row(
-                        "SELECT created_at, \
-                         (SELECT COUNT(*) FROM messages WHERE workspace_id = workspaces.id) \
-                         FROM workspaces WHERE id = ?1",
-                        params![id],
-                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-                    )?;
+                    let (created_at_ms, message_count, image_card_count): (i64, i64, i64) = tx
+                        .query_row(
+                            "SELECT created_at, \
+                             (SELECT COUNT(*) FROM messages WHERE workspace_id = workspaces.id), \
+                             (SELECT COUNT(*) FROM image_cards WHERE workspace_id = workspaces.id) \
+                             FROM workspaces WHERE id = ?1",
+                            params![id],
+                            |row| {
+                                Ok((
+                                    row.get::<_, i64>(0)?,
+                                    row.get::<_, i64>(1)?,
+                                    row.get::<_, i64>(2)?,
+                                ))
+                            },
+                        )?;
                     tx.commit()?;
                     Ok(Workspace {
                         id: id.clone(),
@@ -1686,7 +1723,87 @@ fn writer_loop(db_path: PathBuf, rx: Receiver<Request>, ready: SyncSender<Result
                         created_at_ms,
                         updated_at_ms: now_ms,
                         message_count,
+                        image_card_count,
                     })
+                })();
+                let _ = reply.send(result);
+            }
+            Request::DeleteWorkspace { id, now_ms, reply } => {
+                let result: Result<bool> = (|| -> Result<bool> {
+                    let mut removed_blobs: Vec<String> = Vec::new();
+                    let tx = conn.transaction()?;
+                    let exists: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM workspaces WHERE id = ?1",
+                        params![id],
+                        |row| row.get(0),
+                    )?;
+                    if exists == 0 {
+                        return Ok(false);
+                    }
+                    // Blob hashes this chat's versions use, checked after
+                    // the versions go: only those no other chat uses are
+                    // dropped (content-addressed blobs may be shared).
+                    let candidates: Vec<String> = {
+                        let mut stmt = tx.prepare(
+                            "SELECT DISTINCT blob_hash FROM asset_versions \
+                             WHERE workspace_id = ?1",
+                        )?;
+                        let rows = stmt.query_map(params![id], |row| row.get::<_, String>(0))?;
+                        rows.collect::<std::result::Result<Vec<_>, _>>()?
+                    };
+                    tx.execute(
+                        "DELETE FROM exports WHERE version_id IN \
+                         (SELECT id FROM asset_versions WHERE workspace_id = ?1)",
+                        params![id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM image_approvals WHERE workspace_id = ?1",
+                        params![id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM image_cards WHERE workspace_id = ?1",
+                        params![id],
+                    )?;
+                    tx.execute("DELETE FROM briefs WHERE workspace_id = ?1", params![id])?;
+                    tx.execute("DELETE FROM messages WHERE workspace_id = ?1", params![id])?;
+                    tx.execute("DELETE FROM usage WHERE workspace_id = ?1", params![id])?;
+                    tx.execute("DELETE FROM jobs WHERE workspace_id = ?1", params![id])?;
+                    // Versions point at their parent version: delete the
+                    // leaves first so the self-reference stays valid.
+                    loop {
+                        let deleted = tx.execute(
+                            "DELETE FROM asset_versions WHERE workspace_id = ?1 AND NOT EXISTS \
+                             (SELECT 1 FROM asset_versions child \
+                              WHERE child.parent_version_id = asset_versions.id)",
+                            params![id],
+                        )?;
+                        if deleted == 0 {
+                            break;
+                        }
+                    }
+                    tx.execute("DELETE FROM assets WHERE workspace_id = ?1", params![id])?;
+                    for hash in &candidates {
+                        let still_used: i64 = tx.query_row(
+                            "SELECT COUNT(*) FROM asset_versions WHERE blob_hash = ?1",
+                            params![hash],
+                            |row| row.get(0),
+                        )?;
+                        if still_used == 0 {
+                            tx.execute("DELETE FROM blobs WHERE hash = ?1", params![hash])?;
+                            removed_blobs.push(hash.clone());
+                        }
+                    }
+                    tx.execute("DELETE FROM workspaces WHERE id = ?1", params![id])?;
+                    log_change(&tx, "workspace", &id, "delete", now_ms)?;
+                    tx.commit()?;
+                    // Blob files are removed only after the rows commit:
+                    // a failed transaction never loses a file.
+                    for hash in &removed_blobs {
+                        let dir = blob_root.join("assets").join(hash);
+                        let _ = fs::remove_file(dir.join("blob.glb"));
+                        let _ = fs::remove_dir(&dir);
+                    }
+                    Ok(true)
                 })();
                 let _ = reply.send(result);
             }
@@ -2314,10 +2431,10 @@ mod tests {
     fn migrations_from_empty_are_idempotent() {
         let root = temp_root("migrations");
         let store = Store::open(root.clone()).expect("open fresh store");
-        assert_eq!(store.schema_version().expect("version"), 5);
+        assert_eq!(store.schema_version().expect("version"), 6);
         drop(store);
         let reopened = Store::open(root.clone()).expect("reopen store");
-        assert_eq!(reopened.schema_version().expect("version"), 5);
+        assert_eq!(reopened.schema_version().expect("version"), 6);
         drop(reopened);
         let _ = fs::remove_dir_all(&root);
     }
@@ -2954,6 +3071,48 @@ mod tests {
     }
 
     #[test]
+    fn workspace_image_card_count_tracks_imported_pictures() {
+        let root = temp_root("ws-image-counts");
+        let store = Store::open(root.clone()).expect("open store");
+        let workspace = store.create_workspace("New chat").expect("workspace");
+        assert_eq!(workspace.image_card_count, 0);
+        store
+            .upsert_image_card(&ImageCard {
+                id: "card-1".to_string(),
+                workspace_id: workspace.id.clone(),
+                asset_id: Some("asset-1".to_string()),
+                version_id: Some("version-1".to_string()),
+                state: "ready".to_string(),
+                stage: "Reference image ready".to_string(),
+                progress_percent: None,
+                prompt: String::new(),
+                error: None,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            })
+            .expect("card");
+        // A picture-only chat has no messages yet but still counts as
+        // started, so the sidebar keeps listing it.
+        let listed = store.list_workspaces().expect("list");
+        assert_eq!(listed[0].message_count, 0);
+        assert_eq!(listed[0].image_card_count, 1);
+        assert_eq!(
+            store
+                .get_workspace(&workspace.id)
+                .expect("get")
+                .expect("workspace")
+                .image_card_count,
+            1
+        );
+        let renamed = store
+            .rename_workspace(&workspace.id, "Dragon reference")
+            .expect("rename");
+        assert_eq!(renamed.image_card_count, 1);
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn reconcile_deletes_only_empty_assets() {
         let root = temp_root("reconcile");
         let store = Store::open(root.clone()).expect("open store");
@@ -2982,6 +3141,84 @@ mod tests {
         assert!(store.blob_exists(&orphan));
         assert_eq!(store.blob_count().expect("count"), 2);
 
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deleting_a_workspace_removes_its_data_and_keeps_other_chats() {
+        let root = temp_root("delete-workspace");
+        let store = Store::open(root.clone()).expect("open store");
+        let keep = store.create_workspace("Keep").expect("keep ws");
+        let gone = store.create_workspace("Gone").expect("gone ws");
+        store.insert_message(&gone.id, "user", "hi").expect("msg");
+        store
+            .insert_message(&keep.id, "user", "hello")
+            .expect("msg keep");
+        crate::agents::brief::save_brief(
+            &store,
+            &gone.id,
+            &crate::agents::brief::Brief {
+                title: "Chest".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("brief");
+
+        // Two chained versions in the deleted chat; the first blob is
+        // shared with the kept chat, the second is exclusive to it.
+        let shared = store.store_blob(b"shared-bytes").expect("shared blob");
+        let exclusive = store
+            .store_blob(b"exclusive-bytes")
+            .expect("exclusive blob");
+        let keep_asset = store.create_asset(&keep.id, "Kept").expect("keep asset");
+        store
+            .create_version(new_version(&keep_asset.id, &keep.id, &shared, 5))
+            .expect("keep version");
+        let gone_asset = store.create_asset(&gone.id, "Chest").expect("gone asset");
+        let v1 = store
+            .create_version(new_version(&gone_asset.id, &gone.id, &shared, 5))
+            .expect("v1");
+        let mut second = new_version(&gone_asset.id, &gone.id, &exclusive, 6);
+        second.parent_version_id = Some(v1.id.clone());
+        let v2 = store.create_version(second).expect("v2");
+        store
+            .approve_image_version(&gone.id, &v1.id)
+            .expect("approval");
+
+        assert!(store.delete_workspace(&gone.id).expect("delete"));
+        assert!(
+            !store.delete_workspace(&gone.id).expect("again"),
+            "deleting a missing chat reports false"
+        );
+        assert!(store.get_workspace(&gone.id).expect("get").is_none());
+        assert!(store.list_messages(&gone.id).expect("msgs").is_empty());
+        assert!(crate::agents::brief::load_brief(&store, &gone.id)
+            .expect("brief")
+            .is_none());
+        assert!(store
+            .list_assets_with_versions(&gone.id)
+            .expect("assets")
+            .is_empty());
+        assert!(store.get_version(&v1.id).expect("v1").is_none());
+        assert!(store.get_version(&v2.id).expect("v2").is_none());
+        // The shared blob stays (the kept chat uses it); the exclusive
+        // blob's row and file are gone.
+        assert!(store.blob_exists(&shared), "shared blob file kept");
+        assert_eq!(store.blob_count().expect("count"), 1);
+        assert!(
+            !store.blob_exists(&exclusive),
+            "exclusive blob file removed"
+        );
+        // The other chat is untouched.
+        assert!(store.get_workspace(&keep.id).expect("keep").is_some());
+        assert_eq!(store.list_messages(&keep.id).expect("msgs").len(), 1);
+        assert_eq!(
+            store.list_assets_with_versions(&keep.id).expect("assets")[0]
+                .versions
+                .len(),
+            1
+        );
         drop(store);
         let _ = fs::remove_dir_all(&root);
     }

@@ -9,9 +9,9 @@ import {
   catalogKeyFor,
   catalogNoteFor,
   connectionTestStatus,
-  defaultSlotIds,
   fetchedCatalogStatus,
   hydrateCardState,
+  nextSlotIds,
   profileBelongsToSlot,
   profileIdForForm,
   resolvePickerValue,
@@ -46,6 +46,8 @@ interface Props {
   /** A connection Molly just added in chat: show that card with
    *  this profile selected so its key can be entered here. */
   focusRequest?: { slot: Slot; profileId: string; nonce: number } | null;
+  /** Bumped when a connection changed outside this screen. */
+  reloadNonce?: number;
 }
 
 const SLOT_INFO: Record<
@@ -183,7 +185,11 @@ function SlotCard(props: SlotCardProps) {
         ? { text: "Needs attention", tone: "warning" }
         : !profile
           ? { text: "Not connected", tone: "muted" }
-          : { text: "Saved", tone: "success" };
+          : slot === "chat" && !modelId.trim()
+            ? // Saved but with no model chosen: Molly still cannot
+              // chat with it, so do not claim all is well.
+              { text: "Needs a model", tone: "warning" }
+            : { text: "Saved", tone: "success" };
 
   const pickerCatalog = showAll && allCatalog.length > 0 ? allCatalog : catalog;
   const modelOptions = buildModelOptions(modelId, pickerCatalog);
@@ -503,7 +509,12 @@ function SlotCard(props: SlotCardProps) {
  * backend. Each card owns its profiles: a connection saved on one
  * card never appears in, or is reused by, another card.
  */
-export default function ModelsSettings({ onOpenAppearance, onChanged, focusRequest }: Props) {
+export default function ModelsSettings({
+  onOpenAppearance,
+  onChanged,
+  focusRequest,
+  reloadNonce = 0,
+}: Props) {
   const [profiles, setProfiles] = useState<ProfileDto[]>([]);
   const [catalogs, setCatalogs] = useState<Record<string, CatalogModel[]>>({});
   const [allCatalogs, setAllCatalogs] = useState<Record<string, CatalogModel[]>>({});
@@ -541,22 +552,15 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
   const [budgetInput, setBudgetInput] = useState("");
   const [budgetStatus, setBudgetStatus] = useState("");
 
+  // The list as last read, to notice a connection switched in chat.
+  const lastListRef = useRef<ProfileDto[]>([]);
   const load = useCallback(async () => {
     try {
       const list = await invoke<ProfileDto[]>("list_profiles");
+      const before = lastListRef.current;
+      lastListRef.current = list;
       setProfiles(list);
-      setSelected((prev) => {
-        const next = { ...prev };
-        const defaults = defaultSlotIds(list);
-        (Object.keys(next) as Slot[]).forEach((slot) => {
-          const exists =
-            next[slot] !== "" &&
-            list.some((p) => p.id === next[slot] && profileBelongsToSlot(p, slot));
-          if (!exists) next[slot] = defaults[slot];
-          if (next[slot] === "" && defaults[slot]) next[slot] = defaults[slot];
-        });
-        return next;
-      });
+      setSelected((prev) => nextSlotIds(prev, before, list));
       const entries = await Promise.all(
         list.map(async (p) => {
             try {
@@ -588,6 +592,15 @@ export default function ModelsSettings({ onOpenAppearance, onChanged, focusReque
       })
       .catch(() => {});
   }, [load]);
+
+  // This screen stays open behind the others, so a connection added
+  // or switched in chat is read again here (typing is kept).
+  const seenReloadRef = useRef(reloadNonce);
+  useEffect(() => {
+    if (seenReloadRef.current === reloadNonce) return;
+    seenReloadRef.current = reloadNonce;
+    void load();
+  }, [reloadNonce, load]);
 
   // A connection Molly added in chat opens here selected, with
   // the one-step-left status on its card.

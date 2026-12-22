@@ -1,4 +1,11 @@
-import { Component, useState, type KeyboardEvent, type ReactNode } from "react";
+import {
+  Component,
+  memo,
+  useEffect,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import Viewer, { type ViewRequest } from "../viewer/Viewer";
 import { keyboardViewCommand, type ViewCommand } from "./camera";
 import {
@@ -35,12 +42,17 @@ interface PodiumProps {
 /** A GLB that fails to load must not blank the whole app: the
  * podium shows a plain message and keeps its other controls. */
 class ViewerBoundary extends Component<
-  { resetKey: string; children: ReactNode },
+  { resetKey: string; children: ReactNode; onFailed?: () => void },
   { failed: boolean }
 > {
   state = { failed: false };
   static getDerivedStateFromError() {
     return { failed: true };
+  }
+  componentDidCatch() {
+    // The parent stops its "opening" indicator: the model could not
+    // be shown, and the message below says so instead.
+    this.props.onFailed?.();
   }
   componentDidUpdate(prev: { resetKey: string }) {
     if (prev.resetKey !== this.props.resetKey && this.state.failed) {
@@ -72,7 +84,9 @@ class ViewerBoundary extends Component<
  * cleanup actions; those belong to later specs and are not built
  * here — the export row's layout leaves room for them.
  */
-export default function Podium(props: PodiumProps) {
+/** The podium panel. Memoized with stable handlers from the caller:
+ *  streaming chat text must not re-render the three.js canvas. */
+function Podium(props: PodiumProps) {
   const {
     bundles,
     selectedVersion,
@@ -100,6 +114,21 @@ export default function Podium(props: PodiumProps) {
   const [fitNonce, setFitNonce] = useState(0);
   const [viewRequest, setViewRequest] = useState<ViewRequest | null>(null);
   const [command, setCommand] = useState<{ command: ViewCommand; nonce: number } | null>(null);
+  // While a newly selected GLB is being read and parsed the stage
+  // would otherwise just be empty: say the model is opening until
+  // the viewer has measured it (or reports it cannot be shown).
+  const [readyUrl, setReadyUrl] = useState<string | null>(null);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  useEffect(() => {
+    setReadyUrl(null);
+    setFailedUrl(null);
+  }, [viewerUrl]);
+  const modelOpening =
+    viewerUrl !== null && readyUrl !== viewerUrl && failedUrl !== viewerUrl;
+  const handleTriangles = (n: number) => {
+    setReadyUrl(viewerUrl);
+    onTriangles(n);
+  };
 
   const resetView = () => {
     setViewRequest(null);
@@ -125,8 +154,18 @@ export default function Podium(props: PodiumProps) {
   const selectedBundle =
     bundles.find((b) => b.asset.id === selectedVersion?.assetId) ?? null;
   const assetName = selectedBundle?.asset.name ?? null;
+  // Only delivered versions are offered: rejected attempts and
+  // candidates of runs that never delivered them stay hidden. If
+  // nothing was ever delivered, the versions still show (a legacy
+  // store with no delivery markers).
   const versions = selectedBundle
-    ? [...selectedBundle.versions].sort((a, b) => a.versionNumber - b.versionNumber)
+    ? (() => {
+        const all = [...selectedBundle.versions].sort(
+          (a, b) => a.versionNumber - b.versionNumber,
+        );
+        const delivered = all.filter((v) => v.delivered !== false);
+        return delivered.length > 0 ? delivered : all;
+      })()
     : [];
   const isOriginal =
     selectedVersion !== null &&
@@ -136,7 +175,10 @@ export default function Podium(props: PodiumProps) {
   return (
     <aside className={full ? "podium podium-full" : "podium"} aria-label="Podium">
       <div className="podium-stage">
-        <ViewerBoundary resetKey={viewerUrl ?? ""}>
+        <ViewerBoundary
+          resetKey={viewerUrl ?? ""}
+          onFailed={() => setFailedUrl(viewerUrl)}
+        >
           <div
             className="viewer-host"
             tabIndex={viewerUrl ? 0 : -1}
@@ -157,11 +199,28 @@ export default function Podium(props: PodiumProps) {
               viewRequest={viewRequest}
               fitNonce={fitNonce}
               command={command}
-              onTriangles={onTriangles}
+              onTriangles={handleTriangles}
               onFps={onFps}
             />
           </div>
         </ViewerBoundary>
+        {modelOpening ? (
+          <div className="podium-empty">
+            <div className="podium-empty-card">
+              <span className="thinking-mark" aria-hidden="true">
+                <span className="thinking-dot" />
+                <span className="thinking-dot" />
+                <span className="thinking-dot" />
+              </span>
+              <p className="podium-empty-title" role="status">
+                Opening your model…
+              </p>
+              <p className="podium-empty-text">
+                A large model can take a moment to appear.
+              </p>
+            </div>
+          </div>
+        ) : null}
         {!viewerUrl ? (
           <div className="podium-empty">
             <div className="podium-empty-card">
@@ -313,3 +372,5 @@ export default function Podium(props: PodiumProps) {
     </aside>
   );
 }
+
+export default memo(Podium);

@@ -2,8 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   chatReducer,
   hasWorkInFlight,
+  imageCardState,
   initialChatState,
+  lastJobFellThrough,
+  liveReplyNeedsRestoring,
   orderForDisplay,
+  pictureInProgress,
   settledJobEvents,
   type Brief,
   type ChatState,
@@ -582,5 +586,351 @@ describe("test-night fixes", () => {
     expect(settledJobEvents(state, "ws", [
       { id: "job-1", status: "succeeded", resultVersionId: "m3" },
     ])).toHaveLength(0);
+  });
+});
+
+describe("question card", () => {
+  it("shows Molly's questions and clears them when the user replies", () => {
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "user_sent",
+      id: "u1",
+      text: "lets create an image",
+    });
+    state = chatReducer(state, { type: "token", text: "A couple of quick questions." });
+    state = chatReducer(state, { type: "reply_ended" });
+    state = chatReducer(state, {
+      type: "choices_proposed",
+      questions: [
+        {
+          question: "What are you picturing?",
+          options: ["A character", "An object"],
+          recommended: 0,
+        },
+        {
+          question: "What style?",
+          options: ["Cute cartoon", "Realistic"],
+          recommended: 1,
+        },
+      ],
+    });
+    const cards = state.items.filter((item) => item.type === "choices");
+    expect(cards).toHaveLength(1);
+    const card = cards[0];
+    expect(card?.type === "choices" && card.questions).toHaveLength(2);
+    expect(card?.type === "choices" && card.questions[0].question).toBe("What are you picturing?");
+    expect(card?.type === "choices" && card.questions[1].recommended).toBe(1);
+
+    // A newer set replaces the old card instead of stacking cards.
+    state = chatReducer(state, {
+      type: "choices_proposed",
+      questions: [{ question: "Only?", options: ["A", "B"], recommended: null }],
+    });
+    expect(state.items.filter((item) => item.type === "choices")).toHaveLength(1);
+
+    // Answering (sending the answers or typing your own) clears it.
+    state = chatReducer(state, { type: "user_sent", id: "u2", text: "A character; Cute cartoon" });
+    expect(state.items.some((item) => item.type === "choices")).toBe(false);
+
+    // A turn with no questions clears any card still shown.
+    state = chatReducer(state, {
+      type: "choices_proposed",
+      questions: [{ question: null, options: ["X", "Y"], recommended: 0 }],
+    });
+    state = chatReducer(state, { type: "choices_proposed", questions: [] });
+    expect(state.items.some((item) => item.type === "choices")).toBe(false);
+  });
+
+  it("keeps the brief pinned last below the question card", () => {
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "user_sent",
+      id: "u1",
+      text: "hi",
+    });
+    state = chatReducer(state, { type: "token", text: "What style?" });
+    state = chatReducer(state, { type: "reply_ended" });
+    state = chatReducer(state, {
+      type: "choices_proposed",
+      questions: [{ question: "What style?", options: ["A", "B"], recommended: 0 }],
+    });
+    state = chatReducer(state, {
+      type: "brief_proposed",
+      brief: {
+        title: "Cat",
+        intendedUse: "",
+        mustHaves: [],
+        preferences: [],
+        style: "",
+        materials: [],
+        polygonTarget: null,
+      },
+    });
+    const order = orderForDisplay(state.items).map((item) => item.type);
+    expect(order[order.length - 1]).toBe("brief");
+    expect(order.indexOf("choices")).toBeLessThan(order.length - 1);
+  });
+});
+
+describe("job history, cancellation and time ordering", () => {
+  it("shows a cancelled job neutrally, never as a red failure", () => {
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "delivery",
+      event: {
+        conversationId: "ws",
+        jobId: "job-1",
+        kind: { kind: "jobStarted", stage: "3D generation running in background" },
+      },
+    });
+    state = chatReducer(state, {
+      type: "delivery",
+      event: {
+        conversationId: "ws",
+        jobId: "job-1",
+        kind: {
+          kind: "error",
+          message: "That generation was cancelled, so nothing from it will appear later.",
+        },
+      },
+    });
+    const job = state.items.find((item) => item.type === "job");
+    expect(job?.type === "job" && job.cancelled).toBe(true);
+    expect(job?.type === "job" && job.error).toBeNull();
+    expect(job?.type === "job" && job.done).toBe(true);
+  });
+
+  it("marks an interrupted job so the card can say so and offer a retry", () => {
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "delivery",
+      event: {
+        conversationId: "ws",
+        jobId: "job-2",
+        kind: { kind: "jobStarted", stage: "Generation interrupted" },
+      },
+    });
+    state = chatReducer(state, {
+      type: "delivery",
+      event: {
+        conversationId: "ws",
+        jobId: "job-2",
+        kind: {
+          kind: "error",
+          message:
+            "That model was interrupted when Molly closed, so nothing from it was saved. Press Make it again to retry.",
+        },
+      },
+    });
+    const job = state.items.find((item) => item.type === "job");
+    expect(job?.type === "job" && job.interrupted).toBe(true);
+    expect(job?.type === "job" && job.cancelled).toBeUndefined();
+    expect(job?.type === "job" && job.error).toBeNull();
+  });
+
+  it("places restored picture cards where they were made, not all after the messages", () => {
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "history_loaded",
+      messages: [
+        { id: "m1", role: "user", content: "first", createdAtMs: 1000 },
+        { id: "m2", role: "assistant", content: "reply", createdAtMs: 2000 },
+        { id: "m3", role: "user", content: "second", createdAtMs: 4000 },
+        { id: "m4", role: "assistant", content: "later reply", createdAtMs: 5000 },
+      ],
+    });
+    state = chatReducer(state, {
+      type: "cards_loaded",
+      cards: [
+        {
+          cardId: "card-1",
+          versionId: "v1",
+          state: "ready",
+          stage: "Reference image ready",
+          percent: null,
+          versions: ["v1"],
+          approvedVersionId: null,
+          error: null,
+          createdAtMs: 3000,
+        },
+      ],
+    });
+    const order = state.items.map((item) => {
+      if (item.type === "imageCard") return "card";
+      if (item.type === "user") return `u:${item.text}`;
+      if (item.type === "assistant") return `a:${item.text}`;
+      return item.type;
+    });
+    expect(order).toEqual(["u:first", "a:reply", "card", "u:second", "a:later reply"]);
+  });
+
+  it("restores a streaming reply and keeps appending to the same bubble", () => {
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "live_reply_restored",
+      text: "The chest has a domed lid and ",
+    });
+    expect(state.replyStreaming).toBe(true);
+    state = chatReducer(state, { type: "token", text: "brass corners." });
+    const replies = state.items.filter((item) => item.type === "assistant");
+    expect(replies).toHaveLength(1);
+    expect(replies[0]?.type === "assistant" && replies[0].text).toBe(
+      "The chest has a domed lid and brass corners.",
+    );
+  });
+
+  it("dismisses the question card when asked to clear it", () => {
+    let state: ChatState = chatReducer(initialChatState, {
+      type: "choices_proposed",
+      questions: [{ question: "Size?", options: ["Small", "Large"], recommended: 1 }],
+    });
+    expect(state.items.some((item) => item.type === "choices")).toBe(true);
+    state = chatReducer(state, { type: "choices_cleared" });
+    expect(state.items.some((item) => item.type === "choices")).toBe(false);
+  });
+});
+
+describe("cancelling a picture", () => {
+  const creating = (versionId?: string) => {
+    let s = initialChatState;
+    if (versionId) {
+      s = chatReducer(s, {
+        type: "delivery",
+        event: { conversationId: "w", cardId: "c", kind: { kind: "cardMoved", versionId } },
+        imageDataUrl: "data:old",
+      });
+      s = chatReducer(s, { type: "image_approved", versionId });
+    }
+    return chatReducer(s, {
+      type: "delivery",
+      event: { conversationId: "w", cardId: "c", kind: { kind: "cardStarted", stage: "Making" } },
+    });
+  };
+  const cardOf = (s: typeof initialChatState) => {
+    const item = s.items.find((i) => i.type === "imageCard");
+    if (item?.type !== "imageCard") throw new Error("no card");
+    return item.card;
+  };
+
+  it("settles a first picture as cancelled, not failed", () => {
+    const s = chatReducer(creating(), {
+      type: "image_cancelled",
+      card: { id: "c", state: "cancelled", stage: "Picture cancelled", versionId: null },
+    });
+    expect(cardOf(s)).toMatchObject({ state: "cancelled", error: null, versionId: null });
+    expect(hasWorkInFlight(s)).toBe(false);
+  });
+
+  it("goes back to the earlier picture and keeps its approval", () => {
+    const s = chatReducer(creating("v1"), {
+      type: "image_cancelled",
+      card: { id: "c", state: "ready", stage: "Change cancelled", versionId: "v1" },
+    });
+    expect(cardOf(s)).toMatchObject({
+      state: "ready",
+      versionId: "v1",
+      approvedVersionId: "v1",
+      imageDataUrl: "data:old",
+    });
+  });
+
+  it("leaves a picture that finished first to its own delivery", () => {
+    const before = creating("v1");
+    const s = chatReducer(before, {
+      type: "image_cancelled",
+      card: { id: "c", state: "ready", stage: "Reference image ready", versionId: "v2" },
+    });
+    expect(cardOf(s)).toEqual(cardOf(before));
+  });
+
+  it("ignores progress and older store reads that arrive afterwards", () => {
+    const start = creating();
+    const readSeq = start.eventSeq;
+    let s = chatReducer(start, {
+      type: "image_cancelled",
+      card: { id: "c", state: "cancelled", stage: "Picture cancelled", versionId: null },
+    });
+    s = chatReducer(s, {
+      type: "delivery",
+      event: { conversationId: "w", cardId: "c", kind: { kind: "progress", stage: "Late", percent: 80 } },
+    });
+    s = chatReducer(s, {
+      type: "cards_synced",
+      readSeq,
+      cards: [
+        {
+          cardId: "c", versionId: null, state: "creating", stage: "Making", percent: 10,
+          versions: [], approvedVersionId: null, error: null,
+        },
+      ],
+    });
+    expect(cardOf(s)).toMatchObject({ state: "cancelled", stage: "Picture cancelled" });
+  });
+
+  it("reads every stored card state, and treats an unknown one as in progress", () => {
+    expect(["ready", "failed", "cancelled", "creating", "odd"].map(imageCardState)).toEqual([
+      "ready", "failed", "cancelled", "creating", "creating",
+    ]);
+  });
+});
+
+describe("reopening a chat", () => {
+  it("shows Molly thinking, not an empty bubble, before her first word", () => {
+    const s = chatReducer(initialChatState, { type: "live_reply_restored", text: "" });
+    expect(s).toMatchObject({ replyStreaming: true, activeReplyId: null, items: [] });
+    const next = chatReducer(s, { type: "token", text: "Hello" });
+    expect(next.items).toHaveLength(1);
+  });
+
+  it("puts restored model cards where they happened", () => {
+    let s = chatReducer(initialChatState, {
+      type: "history_loaded",
+      messages: [
+        { id: "m1", role: "user", content: "one", createdAtMs: 1 },
+        { id: "m2", role: "user", content: "two", createdAtMs: 9 },
+      ],
+    });
+    for (const jobId of ["late", "early"]) {
+      s = chatReducer(s, {
+        type: "delivery",
+        event: { conversationId: "w", jobId, kind: { kind: "jobStarted", stage: "x" } },
+      });
+    }
+    s = chatReducer(s, { type: "jobs_placed", createdAt: { late: 10, early: 5 } });
+    expect(s.items.map((i) => ("id" in i ? i.id : ""))).toEqual(["m1", "early", "m2", "late"]);
+  });
+
+  it("knows whether the newest model attempt still stands", () => {
+    const job = (s: typeof initialChatState, jobId: string) =>
+      chatReducer(s, {
+        type: "delivery",
+        event: { conversationId: "w", jobId, kind: { kind: "jobStarted", stage: "x" } },
+      });
+    const failed = chatReducer(job(initialChatState, "a"), {
+      type: "delivery",
+      event: { conversationId: "w", jobId: "a", kind: { kind: "error", message: "That service was busy." } },
+    });
+    expect(lastJobFellThrough(failed.items)).toBe(true);
+    expect(lastJobFellThrough(job(failed, "b").items)).toBe(false);
+    expect(lastJobFellThrough([])).toBe(false);
+  });
+});
+
+describe("a reply finished while its chat was away", () => {
+  const user = { role: "user", content: "q" };
+  const reply = (content: string) => ({ role: "assistant", content });
+  it("is restored only when the store does not have it yet", () => {
+    expect(liveReplyNeedsRestoring({ text: "half", streaming: true }, [user])).toBe(true);
+    expect(liveReplyNeedsRestoring({ text: "done", streaming: false }, [user])).toBe(true);
+    expect(liveReplyNeedsRestoring({ text: "done", streaming: false }, [user, reply("done")])).toBe(false);
+    expect(liveReplyNeedsRestoring({ text: "", streaming: false }, [user])).toBe(false);
+    // The previous turn happened to say the same words.
+    expect(liveReplyNeedsRestoring({ text: "Hi!", streaming: true }, [user, reply("Hi!"), user])).toBe(true);
+    // Not a word yet: Molly is still thinking.
+    expect(liveReplyNeedsRestoring({ text: "", streaming: true }, [user])).toBe(true);
+  });
+});
+
+describe("pictureInProgress", () => {
+  it("is true from the moment a picture card starts until it is ready", () => {
+    expect(pictureInProgress(initialChatState.items)).toBe(false);
+    const started = chatReducer(initialChatState, { type: "delivery", event: cardStarted("c1") });
+    expect(pictureInProgress(started.items)).toBe(true);
+    const ready = chatReducer(started, { type: "delivery", event: cardMoved("c1", "v1") });
+    expect(pictureInProgress(ready.items)).toBe(false);
   });
 });

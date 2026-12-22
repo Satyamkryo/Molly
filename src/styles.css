@@ -147,6 +147,20 @@ button:disabled {
   color: var(--ink);
 }
 
+/* A hidden panel (Settings kept mounted to preserve unsaved typing)
+   takes no space and is invisible to layout and assistive tech. */
+.main-panel[hidden] {
+  display: none;
+}
+/* Each Settings tab keeps its place (and its typing) while the other
+   one shows; the wrapper itself takes no part in the layout. */
+.settings-tab {
+  display: contents;
+}
+.settings-tab[hidden] {
+  display: none;
+}
+
 .main-panel {
   flex: 1 1 0;
   /* The chat never gets crushed by the podium or the sidebar:
@@ -458,7 +472,8 @@ body.panel-resizing * {
   color: var(--ink-muted);
 }
 
-.chat-rename-btn {
+.chat-rename-btn,
+.chat-delete-btn {
   width: 0;
   height: 28px;
   flex: none;
@@ -467,9 +482,31 @@ body.panel-resizing * {
   overflow: hidden;
 }
 .chat-row:hover .chat-rename-btn,
-.chat-row:focus-within .chat-rename-btn {
+.chat-row:focus-within .chat-rename-btn,
+.chat-row:hover .chat-delete-btn,
+.chat-row:focus-within .chat-delete-btn {
   width: 28px;
   opacity: 1;
+}
+.chat-delete-btn:hover:not(:disabled) {
+  color: var(--danger);
+}
+.chat-delete-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-confirm-btn {
+  flex: none;
+  min-height: 0;
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: var(--radius-sm);
 }
 
 .chat-rename-input {
@@ -669,6 +706,11 @@ body.panel-resizing * {
   order: 3;
   flex: 1;
 }
+/* While a file is dragged over the composer, the card takes on the
+   accent tone: the drop target is obvious without any border. */
+.composer-card.composer-drop {
+  background: var(--accent-soft);
+}
 /* No focus highlight around the composer card: clicking into it
    shows no outline or ring; the text caret is the indicator. */
 
@@ -775,6 +817,23 @@ body.panel-resizing * {
 }
 .conversation-composer .composer-shell {
   width: min(760px, 100%);
+}
+
+/* The question card is docked to the composer: attached directly on
+   top of the composer card, same width, square meeting corners, so it
+   reads as one panel with the input below. A typed answer goes in the
+   composer. */
+.composer-dock {
+  width: min(760px, 100%);
+  display: flex;
+  flex-direction: column;
+}
+.question-card-docked {
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  box-shadow: none;
+}
+.conversation-composer.dock-open .composer-card {
+  border-radius: 0 0 var(--radius-xl) var(--radius-xl);
 }
 
 /* Conversation */
@@ -1065,6 +1124,11 @@ body.panel-resizing * {
 .job-body {
   flex: 1;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.job-cancelled {
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1974,7 +2038,9 @@ body.panel-resizing * {
 .modal-overlay {
   position: fixed;
   inset: 0;
-  background: var(--podium);
+  /* Dims the app instead of covering it, so it stays in view behind
+     the picture; works for light and dark themes without a colour. */
+  backdrop-filter: brightness(0.7);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2349,7 +2415,8 @@ body.panel-resizing * {
   .rail-btn,
   .chat-row,
   .pill-tab,
-  .theme-card {
+  .theme-card,
+  .question-option {
     transition: background-color 120ms ease-in-out, color 120ms ease-in-out;
   }
 }
@@ -2362,4 +2429,149 @@ body.panel-resizing * {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* Transient status sentence (export result, a chat that would not
+   open, a folder that would not open). Tone and spacing only — no
+   border, per the design rules. */
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: var(--space-5);
+  transform: translateX(-50%);
+  z-index: 70;
+  max-width: min(560px, calc(100vw - 2 * var(--space-6)));
+  background: var(--surface-raised);
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 21px;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-modal);
+  animation: molly-fade-in 200ms ease-out;
+}
+
+/* Molly's question card (Claude/ChatGPT-style ask-user card): the
+   question on top, selectable answers with a radio mark (recommended
+   tagged), then a typed answer with Next. Surface and tone only — no
+   borders. */
+.question-card {
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4) 18px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  box-shadow: var(--shadow-card);
+}
+.question-step {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+.question-card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 22px;
+  color: var(--ink);
+}
+.question-options {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.question-option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 20px;
+  cursor: pointer;
+}
+.question-option:hover {
+  background: var(--surface-raised);
+}
+.question-option.selected {
+  background: var(--accent-soft);
+}
+.question-radio {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-pill);
+  background: var(--line);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.question-option.selected .question-radio {
+  background: var(--accent);
+}
+.question-option.selected .question-radio::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-ink);
+}
+.question-option-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.question-option-label {
+  font-weight: 600;
+}
+.question-option-note {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ink-muted);
+}
+.question-option-key {
+  flex: none;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.question-option.selected .question-option-key {
+  background: var(--surface);
+}
+.question-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+.question-next {
+  min-height: 40px;
+}
+.question-option:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* Shown while Molly works out the brief and prompt after a reply's
+   words finish: the same breathing mark as the thinking row, with
+   cycling labels ("Thinking", "Curating", "Refining the prompt"...). */
+.working-row {
+  min-height: 18px;
+  font-size: 13px;
 }

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { followScrollTarget, isFollowing, isNearBottom, THINKING_LABELS } from "./Conversation";
+import {
+  followScrollTarget,
+  isFollowing,
+  isNearBottom,
+  THINKING_LABELS,
+  WORKING_LABELS,
+} from "./Conversation";
 
 describe("transcript auto-scroll", () => {
   it("follows new content only while the reader is at the latest message", () => {
@@ -18,6 +24,18 @@ describe("thinking indicator", () => {
   it("cycles through plain labels", () => {
     expect(THINKING_LABELS.length).toBeGreaterThan(1);
     for (const label of THINKING_LABELS) {
+      expect(label.trim()).toBe(label);
+      expect(label.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("has short working labels for the background brief step", () => {
+    expect(WORKING_LABELS.length).toBeGreaterThan(1);
+    expect(WORKING_LABELS).toContain("Thinking");
+    expect(WORKING_LABELS).toContain("Curating");
+    // Prompt work is named on the picture / job card stages, not here.
+    expect(WORKING_LABELS.some((label) => /prompt/i.test(label))).toBe(false);
+    for (const label of WORKING_LABELS) {
       expect(label.trim()).toBe(label);
       expect(label.length).toBeGreaterThan(0);
     }

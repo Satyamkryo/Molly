@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The data-folder lock this process holds for its whole run (see
 /// `Store::claim_instance_lock`).
@@ -61,8 +61,9 @@ use tokio::sync::mpsc;
 use agents::brief::Brief;
 use agents::chat_stream::{ChatMessage, ChatStreamProvider};
 use agents::conversation::{
-    ConfirmOutcome, ConversationCore, DeliverySink, ModelBackend, ProtocolModelBackend, Region,
-    TokenSink, SETTINGS_ACTION,
+    BriefUpdate, ConfirmOutcome, ConversationCore, DeliverySink, ModelBackend,
+    ProtocolModelBackend, Region, StageCallback, StartedGeneration, TokenSink,
+    CANCELLED_GENERATION_MESSAGE, SETTINGS_ACTION,
 };
 use agents::delivery::{DeliveryEvent, DeliveryKind};
 use agents::openai::OpenAiCompatibleProvider;
@@ -126,6 +127,9 @@ pub struct JobDto {
     pub attempt: i64,
     pub result_version_id: Option<String>,
     pub last_error: Option<String>,
+    /// When the job was created, so a reopened chat can show its card
+    /// where it happened.
+    pub created_at_ms: i64,
 }
 
 impl From<&jobs::Job> for JobDto {
@@ -138,6 +142,7 @@ impl From<&jobs::Job> for JobDto {
             attempt: job.attempt,
             result_version_id: job.result_version_id.clone(),
             last_error: job.last_error.clone(),
+            created_at_ms: job.created_at_ms,
         }
     }
 }
@@ -176,12 +181,23 @@ pub struct ProfileDto {
     /// persisted `chat_profile_id` choice), so the UI can name the
     /// connection actually in use.
     pub active_chat: bool,
+    /// True for the connection the app would use to make reference
+    /// pictures right now (the saved picture choice, else fallback).
+    pub active_image: bool,
+    /// True for the connection the app would use to make 3D models.
+    pub active_model: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
 
 impl ProfileDto {
-    fn from_profile(profile: &ConnectionProfile, has_key: bool, active_chat: bool) -> Self {
+    fn from_profile(
+        profile: &ConnectionProfile,
+        has_key: bool,
+        active_chat: bool,
+        active_image: bool,
+        active_model: bool,
+    ) -> Self {
         ProfileDto {
             id: profile.id.clone(),
             label: profile.label.clone(),
@@ -192,6 +208,8 @@ impl ProfileDto {
             options_json: profile.options_json.clone(),
             has_key,
             active_chat,
+            active_image,
+            active_model,
             created_at_ms: profile.created_at_ms,
             updated_at_ms: profile.updated_at_ms,
         }
@@ -322,17 +340,48 @@ impl From<&agents::conversation::ResolvedAppAction> for AppActionDto {
 #[serde(rename_all = "camelCase")]
 pub struct TurnDto {
     pub reply: String,
+    /// 1-based turn number within this chat; matches the `turn` on
+    /// the `molly-brief` event for this turn.
+    pub turn: u64,
+    pub secret_removed: bool,
+    pub stopped: bool,
+    pub tokens: i64,
+    /// True when a background brief/app-action proposal will follow;
+    /// false for small talk, which is answered straight.
+    pub proposal_pending: bool,
+}
+
+/// The background proposal for one turn, emitted on the
+/// `molly-brief` window event once the second Main Chat call
+/// finishes (after the reply's words are already on screen).
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefUpdateDto {
+    pub workspace_id: String,
+    pub turn: u64,
     pub brief: Option<Brief>,
     pub brief_rejected: bool,
     pub refused_tool_request: Option<String>,
     pub app_action: Option<AppActionDto>,
-    /// Plain-words explanation when a consented app action could
-    /// not be done as asked (or the Settings path for a chat-model
-    /// switch request). Shown as an in-conversation notice.
     pub app_action_notice: Option<String>,
-    pub secret_removed: bool,
-    pub stopped: bool,
-    pub tokens: i64,
+    /// The questions the reply asked, each with suggested answers,
+    /// when any (answered on one question card, one step each).
+    pub choices: Option<Vec<agents::roles::QuestionChoices>>,
+}
+
+impl From<BriefUpdate> for BriefUpdateDto {
+    fn from(update: BriefUpdate) -> Self {
+        BriefUpdateDto {
+            workspace_id: update.workspace_id,
+            turn: update.turn,
+            brief: update.brief,
+            brief_rejected: update.brief_rejected,
+            refused_tool_request: update.refused_tool_request,
+            app_action: update.app_action.as_ref().map(AppActionDto::from),
+            app_action_notice: update.app_action_notice,
+            choices: update.choices,
+        }
+    }
 }
 
 /// Outcome of the explicit Make-it confirmation. `started` means a
@@ -431,6 +480,14 @@ async fn generation_backend(
     }
     let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?
         .with_model(profile.model_id.clone());
+    let cache_key = caps_cache_key(profile);
+    if let Ok(cache) = state.caps_cache.lock() {
+        if let Some((caps, at)) = cache.get(&cache_key) {
+            if at.elapsed() < CAPS_CACHE_TTL {
+                return Ok((Arc::new(ProtocolModelBackend { client }), caps.clone()));
+            }
+        }
+    }
     let caps = client.capabilities().await.map_err(|e| e.to_string())?;
     // Shared with the provider's own pre-submit check: a service
     // that explicitly advertises no GLB output is rejected here,
@@ -446,6 +503,9 @@ async fn generation_backend(
              Connect a service that makes GLB models in Settings → Models."
             .to_string());
     }
+    if let Ok(mut cache) = state.caps_cache.lock() {
+        cache.insert(cache_key, (caps.clone(), Instant::now()));
+    }
     Ok((Arc::new(ProtocolModelBackend { client }), caps))
 }
 
@@ -459,9 +519,26 @@ struct AppState {
     engine: JobEngine,
     secrets: Arc<dyn SecretStore>,
     cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// Last known capabilities of each generation profile (keyed by
+    /// id + base URL + model), so repeated Make-it runs skip the
+    /// probe while the entry is fresh.
+    caps_cache: Arc<Mutex<HashMap<String, (service_protocol::ServiceCapabilities, Instant)>>>,
     /// Milestone 3 conversation core: brief, roles, scheduler and
     /// the delivery queue shared by chat and background jobs.
     core: Arc<ConversationCore>,
+}
+
+/// How long a cached capability answer is trusted before the service
+/// is asked again.
+const CAPS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn caps_cache_key(profile: &ConnectionProfile) -> String {
+    format!(
+        "{}|{}|{}",
+        profile.id,
+        profile.base_url,
+        profile.model_id.as_deref().unwrap_or("")
+    )
 }
 
 const RENDER_WIDTH: u32 = 512;
@@ -754,6 +831,36 @@ async fn rename_workspace(
         .map_err(|e| e.to_string())
 }
 
+/// Deletes one chat and everything in it: its messages, brief,
+/// picture cards and approvals, jobs, exports, assets and versions,
+/// and the blobs no other chat still uses. Any job still running for
+/// the chat is cancelled first, so nothing late can land in it.
+#[tauri::command]
+async fn delete_workspace(
+    state: tauri::State<'_, AppState>,
+    workspace_id: String,
+) -> Result<bool, String> {
+    if let Ok(jobs) = state.store.list_jobs_by_workspace(&workspace_id) {
+        for job in jobs {
+            if job.status == "running" || job.status == "pending" {
+                if let Ok(flags) = state.cancel_flags.lock() {
+                    if let Some(flag) = flags.get(&job.id) {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
+                let _ = state.engine.cancel(&job.id);
+            }
+        }
+    }
+    // Pictures too: a late one must not write into a deleted chat.
+    let _ = state.core.cancel_workspace_pictures(&workspace_id);
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.delete_workspace(&workspace_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
 /// Everything the Gallery shows, from the one store: every asset
 /// with its versions and every reference-image card, across all
 /// workspaces.
@@ -800,6 +907,7 @@ fn list_jobs(
             attempt: job.attempt,
             result_version_id: job.result_version_id.clone(),
             last_error: job.last_error.clone(),
+            created_at_ms: job.created_at_ms,
         })
         .collect())
 }
@@ -1147,21 +1255,52 @@ fn resolved_active_chat_id(state: &AppState, profiles: &[ConnectionProfile]) -> 
     pick_chat_profile(profiles, preferred.as_deref()).map(|p| p.id.clone())
 }
 
-fn profile_dto(state: &AppState, profile: &ConnectionProfile, active_chat: bool) -> ProfileDto {
+fn profile_dto(
+    state: &AppState,
+    profile: &ConnectionProfile,
+    active_chat: bool,
+    active_image: bool,
+    active_model: bool,
+) -> ProfileDto {
     ProfileDto::from_profile(
         profile,
         models::profiles::profile_has_key(state.secrets.as_ref(), &profile.id),
         active_chat,
+        active_image,
+        active_model,
     )
+}
+
+/// The generation profile ids the resolvers would actually pick right
+/// now, so the Settings cards can show the connection in use.
+fn resolved_active_generation_ids(state: &AppState) -> (Option<String>, Option<String>) {
+    let image = models::profiles::resolve_image_profile(&state.store)
+        .ok()
+        .flatten()
+        .map(|p| p.id);
+    let model = models::profiles::resolve_model_profile(&state.store)
+        .ok()
+        .flatten()
+        .map(|p| p.id);
+    (image, model)
 }
 
 #[tauri::command]
 fn list_profiles(state: tauri::State<'_, AppState>) -> Result<Vec<ProfileDto>, String> {
     let profiles = state.store.list_profiles().map_err(|e| e.to_string())?;
     let active_id = resolved_active_chat_id(&state, &profiles);
+    let (active_image, active_model) = resolved_active_generation_ids(&state);
     Ok(profiles
         .iter()
-        .map(|p| profile_dto(&state, p, active_id.as_deref() == Some(p.id.as_str())))
+        .map(|p| {
+            profile_dto(
+                &state,
+                p,
+                active_id.as_deref() == Some(p.id.as_str()),
+                active_image.as_deref() == Some(p.id.as_str()),
+                active_model.as_deref() == Some(p.id.as_str()),
+            )
+        })
         .collect())
 }
 
@@ -1198,12 +1337,63 @@ fn save_profile(
             .set_setting("chat_profile_id", &saved.id)
             .map_err(|e| e.to_string())?;
     }
+    // Saving a generation connection makes it the active one for the
+    // card it belongs to, so choosing another connection in Settings
+    // actually switches Molly to it (the resolvers read these keys).
+    if saved.kind == models::profiles::KIND_GENERATION {
+        match models::profiles::profile_role(&saved).as_deref() {
+            Some("image") => {
+                state
+                    .store
+                    .set_setting(models::profiles::IMAGE_PROFILE_SETTING, &saved.id)
+                    .map_err(|e| e.to_string())?;
+            }
+            Some("model") => {
+                state
+                    .store
+                    .set_setting(models::profiles::MODEL_PROFILE_SETTING, &saved.id)
+                    .map_err(|e| e.to_string())?;
+            }
+            Some("both") => {
+                state
+                    .store
+                    .set_setting(models::profiles::IMAGE_PROFILE_SETTING, &saved.id)
+                    .map_err(|e| e.to_string())?;
+                state
+                    .store
+                    .set_setting(models::profiles::MODEL_PROFILE_SETTING, &saved.id)
+                    .map_err(|e| e.to_string())?;
+            }
+            _ => {
+                // Legacy profile with no role answers for both, except
+                // a workflow profile, which only makes 3D models.
+                if saved.adapter == models::profiles::ADAPTER_WORKFLOW {
+                    state
+                        .store
+                        .set_setting(models::profiles::MODEL_PROFILE_SETTING, &saved.id)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    state
+                        .store
+                        .set_setting(models::profiles::IMAGE_PROFILE_SETTING, &saved.id)
+                        .map_err(|e| e.to_string())?;
+                    state
+                        .store
+                        .set_setting(models::profiles::MODEL_PROFILE_SETTING, &saved.id)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
     let profiles = state.store.list_profiles().map_err(|e| e.to_string())?;
     let active_id = resolved_active_chat_id(&state, &profiles);
+    let (active_image, active_model) = resolved_active_generation_ids(&state);
     Ok(profile_dto(
         &state,
         &saved,
         active_id.as_deref() == Some(saved.id.as_str()),
+        active_image.as_deref() == Some(saved.id.as_str()),
+        active_model.as_deref() == Some(saved.id.as_str()),
     ))
 }
 
@@ -1854,7 +2044,13 @@ async fn service_capabilities(
     }
     let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
     let client = service_protocol::MollyServiceClient::new(&profile.base_url, key)?;
-    client.capabilities().await.map_err(|e| e.to_string())
+    let caps = client.capabilities().await.map_err(|e| e.to_string())?;
+    // A fresh answer from the service also refreshes what Make-it
+    // trusts for the next few minutes.
+    if let Ok(mut cache) = state.caps_cache.lock() {
+        cache.insert(caps_cache_key(&profile), (caps.clone(), Instant::now()));
+    }
+    Ok(caps)
 }
 
 /// Cancels a running job: flips its cancellation flag (the running
@@ -1918,14 +2114,11 @@ async fn send_message(
         .await?;
     Ok(TurnDto {
         reply: outcome.reply_text,
-        brief: outcome.brief,
-        brief_rejected: outcome.brief_rejected,
-        refused_tool_request: outcome.refused_tool_request,
-        app_action: outcome.app_action.as_ref().map(AppActionDto::from),
-        app_action_notice: outcome.app_action_notice,
+        turn: outcome.turn,
         secret_removed: outcome.secret_removed,
         stopped: outcome.stopped,
         tokens: outcome.tokens,
+        proposal_pending: outcome.proposal_pending,
     })
 }
 
@@ -1965,10 +2158,150 @@ fn update_brief(
     agents::brief::save_brief(&state.store, &workspace_id, &brief)
 }
 
-/// The explicit confirmation action — the only chat path that can
-/// start a generation. Freezes the brief, asks Creator for the
-/// prompt, routes by the service's real capabilities, and runs the
-/// job in the background, feeding the delivery queue. A missing
+/// Maps a refused confirmation to the UI's DTO (the brief is
+/// preserved in every case and nothing is started).
+fn refusal_dto(outcome: ConfirmOutcome) -> ConfirmDto {
+    let outcome_name = match &outcome {
+        ConfirmOutcome::Started(_) | ConfirmOutcome::Prepared(_) => "started",
+        ConfirmOutcome::MissingService { .. } => "missingService",
+        ConfirmOutcome::MissingBrief { .. } => "missingBrief",
+        ConfirmOutcome::NeedsReferenceImage { .. } => "needsReferenceImage",
+        ConfirmOutcome::NeedsApproval { .. } => "needsApproval",
+        ConfirmOutcome::AlreadyRunning { .. } => "alreadyRunning",
+    };
+    ConfirmDto {
+        outcome: outcome_name.to_string(),
+        message: outcome.message().map(str::to_string),
+        settings_action: match &outcome {
+            ConfirmOutcome::MissingService { .. } => Some(SETTINGS_ACTION.to_string()),
+            _ => None,
+        },
+        path: None,
+    }
+}
+
+/// Keeps a job's cancel flag registered for the whole background run
+/// (preparation and execution) and removes it when the task ends.
+struct CancelFlagGuard {
+    registry: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    job_id: String,
+}
+
+impl Drop for CancelFlagGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.registry.lock() {
+            map.remove(&self.job_id);
+        }
+    }
+}
+
+/// Runs a generation whose job row and "Preparing your model" card
+/// already exist: probes the service, asks Creator for the prompt,
+/// then runs the job. Any failure before the first attempt settles
+/// the job and reaches its card as one plain error sentence.
+#[allow(clippy::too_many_arguments)]
+async fn run_started_generation(
+    state: &AppState,
+    profile: &ConnectionProfile,
+    core: Arc<ConversationCore>,
+    engine: JobEngine,
+    started: StartedGeneration,
+    cancelled: Arc<AtomicBool>,
+    sink: DeliverySink,
+) {
+    let fail = |message: &str| {
+        core.fail_started_generation(&started, &engine, message, &sink);
+    };
+    // Stage updates for the job card ("Curating the prompt",
+    // "Refining the prompt", "Sending to your 3D service") update the
+    // existing card in place, like the service's own progress.
+    let on_stage: StageCallback = {
+        let core = core.clone();
+        let sink = sink.clone();
+        let workspace_id = started.workspace_id.clone();
+        let job_id = started.job_id.clone();
+        Arc::new(move |stage: &str| {
+            core.deliver_event(
+                DeliveryEvent::for_job(
+                    &workspace_id,
+                    &job_id,
+                    DeliveryKind::Progress {
+                        stage: stage.to_string(),
+                        percent: None,
+                    },
+                ),
+                &sink,
+            );
+        })
+    };
+    if cancelled.load(Ordering::SeqCst) {
+        fail(CANCELLED_GENERATION_MESSAGE);
+        return;
+    }
+    // Connected but not answering: Molly says so in plain words (the
+    // raw error stays out of the conversation).
+    let (backend, caps) = match generation_backend(state, profile).await {
+        Ok(pair) => pair,
+        Err(_message) => {
+            fail(agents::conversation::UNREACHABLE_3D_SERVICE_MESSAGE);
+            return;
+        }
+    };
+    if cancelled.load(Ordering::SeqCst) {
+        fail(CANCELLED_GENERATION_MESSAGE);
+        return;
+    }
+    let prepared = match core.prepare_started(&started, &caps, &on_stage).await {
+        Ok(ConfirmOutcome::Prepared(prepared)) => prepared,
+        Ok(other) => {
+            let message = other
+                .message()
+                .unwrap_or(agents::conversation::UNREACHABLE_3D_SERVICE_MESSAGE);
+            fail(message);
+            return;
+        }
+        Err(message) => {
+            fail(&message);
+            return;
+        }
+    };
+    if cancelled.load(Ordering::SeqCst) {
+        fail(CANCELLED_GENERATION_MESSAGE);
+        return;
+    }
+    on_stage("Sending to your 3D service");
+    // Errors reach the user as delivery events; the spawn result
+    // itself has nowhere useful to go. With a chat model configured,
+    // Creator reviews each candidate (Milestone 4); without one, the
+    // single-attempt path runs and the delivered model is honestly
+    // unchecked.
+    let reviewer = core.available_reviewer();
+    let renderer: Option<Arc<dyn agents::review::ViewRenderer>> =
+        Some(Arc::new(agents::review::WgpuViewRenderer::default()));
+    let _ = core
+        .run_generation_reviewed(
+            &prepared,
+            &engine,
+            &started.job_id,
+            &started.lease_token,
+            backend.as_ref(),
+            &cancelled,
+            &sink,
+            reviewer,
+            renderer,
+        )
+        .await;
+}
+
+/// How long "Make it" may wait to learn what the 3D service takes
+/// before the job card is shown anyway.
+const CONFIRM_PROBE_LIMIT: Duration = Duration::from_secs(2);
+
+/// The explicit confirmation action - the only chat path that can
+/// start a generation. Local checks run here (brief present, approved
+/// picture valid, and a short look at what the service takes); then
+/// the durable job is created and its card appears. The Creator prompt
+/// and the run itself continue in the background, feeding the delivery queue. A missing
 /// service (or a missing approved picture) preserves the brief,
 /// starts nothing, and offers the relevant Settings action.
 #[tauri::command]
@@ -1989,89 +2322,68 @@ async fn confirm_generation(
             path: None,
         });
     };
-    let (backend, caps) = match generation_backend(&state, &profile).await {
-        Ok(pair) => pair,
-        Err(_message) => {
-            // Connected but not answering: Molly says so in plain
-            // words (the raw error stays out of the conversation).
-            return Ok(ConfirmDto {
-                outcome: "missingService".to_string(),
-                message: Some(agents::conversation::UNREACHABLE_3D_SERVICE_MESSAGE.to_string()),
-                settings_action: Some(SETTINGS_ACTION.to_string()),
-                path: None,
-            });
+    // A reachable service that cannot start from this confirmation
+    // (an image-only service with no approved picture) is refused
+    // here, before a job card ever appears — never as a failed job.
+    // An unreachable or slow service keeps the old path: the job
+    // starts and its card carries the outcome, so pressing Make it
+    // never sits waiting on the network.
+    if let Ok(Ok((_, caps))) =
+        tokio::time::timeout(CONFIRM_PROBE_LIMIT, generation_backend(&state, &profile)).await
+    {
+        if let Err(message) =
+            agents::roles::select_generation_path(&caps, approved_image_version_id.is_some())
+        {
+            let outcome = if message.contains("reference picture") {
+                ConfirmOutcome::NeedsReferenceImage { message }
+            } else {
+                ConfirmOutcome::MissingService { message }
+            };
+            return Ok(refusal_dto(outcome));
         }
-    };
-    let outcome = state
-        .core
-        .prepare_generation(
-            &workspace_id,
-            approved_image_version_id.as_deref(),
-            Some(&caps),
-        )
-        .await?;
-    match outcome {
-        ConfirmOutcome::Prepared(prepared) => {
-            let path = prepared.path.name().to_string();
-            let core = state.core.clone();
-            let engine = state.engine.clone();
-            let cancels = state.cancel_flags.clone();
-            let sink = delivery_sink(app);
-            tokio::spawn(async move {
-                let cancelled = Arc::new(AtomicBool::new(false));
-                // Errors reach the user as delivery events; the spawn
-                // result itself has nowhere useful to go. With a chat
-                // model configured, Creator reviews each candidate
-                // (Milestone 4); without one, the single-attempt path
-                // runs and the delivered model is honestly unchecked.
-                let reviewer = core.available_reviewer();
-                let renderer: Option<Arc<dyn agents::review::ViewRenderer>> =
-                    Some(Arc::new(agents::review::WgpuViewRenderer::default()));
-                let _ = core
-                    .execute_generation_reviewed(
-                        &prepared,
-                        &engine,
-                        backend.as_ref(),
-                        &cancelled,
-                        Some(cancels),
-                        &sink,
-                        reviewer,
-                        renderer,
-                    )
-                    .await;
-            });
-            Ok(ConfirmDto {
-                outcome: "started".to_string(),
-                message: None,
-                settings_action: None,
-                path: Some(path),
-            })
-        }
-        ConfirmOutcome::MissingService { message } => Ok(ConfirmDto {
-            outcome: "missingService".to_string(),
-            message: Some(message),
-            settings_action: Some(SETTINGS_ACTION.to_string()),
-            path: None,
-        }),
-        ConfirmOutcome::MissingBrief { message } => Ok(ConfirmDto {
-            outcome: "missingBrief".to_string(),
-            message: Some(message),
-            settings_action: None,
-            path: None,
-        }),
-        ConfirmOutcome::NeedsReferenceImage { message } => Ok(ConfirmDto {
-            outcome: "needsReferenceImage".to_string(),
-            message: Some(message),
-            settings_action: None,
-            path: None,
-        }),
-        ConfirmOutcome::NeedsApproval { message } => Ok(ConfirmDto {
-            outcome: "needsApproval".to_string(),
-            message: Some(message),
-            settings_action: None,
-            path: None,
-        }),
     }
+    let started = match state.core.begin_generation(
+        &workspace_id,
+        approved_image_version_id.as_deref(),
+        &state.engine,
+    )? {
+        ConfirmOutcome::Started(started) => *started,
+        other => return Ok(refusal_dto(other)),
+    };
+    let sink = delivery_sink(app);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    if let Ok(mut flags) = state.cancel_flags.lock() {
+        flags.insert(started.job_id.clone(), cancelled.clone());
+    }
+    let guard = CancelFlagGuard {
+        registry: state.cancel_flags.clone(),
+        job_id: started.job_id.clone(),
+    };
+    // The card is on screen before any network call or model call:
+    // everything slow runs behind it.
+    state.core.deliver_event(
+        DeliveryEvent::for_job(
+            &workspace_id,
+            &started.job_id,
+            DeliveryKind::JobStarted {
+                stage: "Thinking about your idea".to_string(),
+            },
+        ),
+        &sink,
+    );
+    let app_state = state.inner().clone();
+    let core = state.core.clone();
+    let engine = state.engine.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        run_started_generation(&app_state, &profile, core, engine, started, cancelled, sink).await;
+    });
+    Ok(ConfirmDto {
+        outcome: "started".to_string(),
+        message: None,
+        settings_action: None,
+        path: None,
+    })
 }
 
 /// Builds the reference-picture service for one profile: the
@@ -2121,14 +2433,14 @@ async fn start_reference_image(
         .unwrap_or_else(|| "a reference picture for this workspace".to_string());
     let card = state
         .core
-        .begin_image_card(&workspace_id, "Creating reference image")?;
+        .begin_image_card(&workspace_id, "Thinking about your idea")?;
     let sink = delivery_sink(app);
     state.core.deliver_event(
         DeliveryEvent::for_card(
             &workspace_id,
             &card.id,
             DeliveryKind::CardStarted {
-                stage: "Creating reference image".to_string(),
+                stage: "Thinking about your idea".to_string(),
                 percent: None,
             },
         ),
@@ -2194,7 +2506,7 @@ async fn comment_on_image(
     let key = models::profiles::profile_key(state.secrets.as_ref(), &profile.id);
     let service = image_service_for(&profile, key)?;
     let sink = delivery_sink(app);
-    let stage = "Creating revised reference picture";
+    let stage = "Thinking about your change";
     // Persisted first, then announced: see `begin_image_revision`.
     let card = state.core.begin_image_revision(&card, stage)?;
     state.core.deliver_event(
@@ -2223,6 +2535,21 @@ async fn comment_on_image(
             .await;
     });
     Ok(card)
+}
+
+/// Stops a picture (or a change to one) that is still being made and
+/// returns the card as it now stands. A cancelled change goes back to
+/// the earlier picture; nothing late can appear afterwards.
+#[tauri::command]
+async fn cancel_reference_image(
+    state: tauri::State<'_, AppState>,
+    workspace_id: String,
+    card_id: String,
+) -> Result<ImageCard, String> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || core.cancel_image_card(&workspace_id, &card_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Approves one exact image version for Creator to receive.
@@ -2261,7 +2588,7 @@ fn get_image_data(state: tauri::State<'_, AppState>, version_id: String) -> Resu
 /// unapproved. Approval lives in its own table, not on the card.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ImageCardDto {
+pub struct ImageCardDto {
     #[serde(flatten)]
     card: ImageCard,
     approved_version_id: Option<String>,
@@ -2337,6 +2664,105 @@ fn list_messages(
         .store
         .list_messages(&workspace_id)
         .map_err(|e| e.to_string())
+}
+
+/// One read of everything the open chat shows: messages, brief,
+/// assets, picture cards (with each card's version ids) and jobs.
+/// Opening a chat and the background resync each use one call, so a
+/// refresh is one IPC round trip and one consistent store pass
+/// instead of a chain of separate reads that can interleave.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSnapshotDto {
+    pub messages: Vec<Message>,
+    pub brief: Option<Brief>,
+    pub assets: Vec<AssetWithVersions>,
+    pub image_cards: Vec<ImageCardDto>,
+    /// Version ids per card id, oldest first.
+    pub card_versions: HashMap<String, Vec<String>>,
+    pub jobs: Vec<JobDto>,
+}
+
+#[tauri::command]
+async fn workspace_snapshot(
+    state: tauri::State<'_, AppState>,
+    workspace_id: String,
+) -> Result<WorkspaceSnapshotDto, String> {
+    state.core.save_pending_card_failures();
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<WorkspaceSnapshotDto, String> {
+        let messages = store
+            .list_messages(&workspace_id)
+            .map_err(|e| e.to_string())?;
+        let brief = agents::brief::load_brief(&store, &workspace_id)?;
+        let assets = store
+            .list_assets_with_versions(&workspace_id)
+            .map_err(|e| e.to_string())?;
+        let cards = store
+            .list_image_cards(&workspace_id)
+            .map_err(|e| e.to_string())?;
+        let mut image_cards = Vec::with_capacity(cards.len());
+        let mut card_versions = HashMap::new();
+        for card in cards {
+            let versions = match &card.asset_id {
+                Some(asset_id) => store.list_versions(asset_id).map_err(|e| e.to_string())?,
+                None => Vec::new(),
+            };
+            let approved_version_id = card.asset_id.as_ref().and_then(|_| {
+                let approved: Vec<&str> = versions
+                    .iter()
+                    .filter(|version| {
+                        version.kind == "image"
+                            && store.is_image_approved(&version.id).unwrap_or(false)
+                    })
+                    .map(|version| version.id.as_str())
+                    .collect();
+                match &card.version_id {
+                    Some(current) if approved.contains(&current.as_str()) => Some(current.clone()),
+                    _ => approved.first().map(|id| id.to_string()),
+                }
+            });
+            let version_ids: Vec<String> = if versions.is_empty() {
+                card.version_id.clone().into_iter().collect()
+            } else {
+                versions
+                    .into_iter()
+                    .filter(|v| v.kind == "image")
+                    .map(|v| v.id)
+                    .collect()
+            };
+            card_versions.insert(card.id.clone(), version_ids);
+            image_cards.push(ImageCardDto {
+                card,
+                approved_version_id,
+            });
+        }
+        let jobs = store
+            .list_jobs_by_workspace(&workspace_id)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(|job| JobDto {
+                id: job.id.clone(),
+                workspace_id: job.workspace_id.clone(),
+                tool_id: job.tool_id.clone(),
+                status: job.status.clone(),
+                attempt: job.attempt,
+                result_version_id: job.result_version_id.clone(),
+                last_error: job.last_error.clone(),
+                created_at_ms: job.created_at_ms,
+            })
+            .collect();
+        Ok(WorkspaceSnapshotDto {
+            messages,
+            brief,
+            assets,
+            image_cards,
+            card_versions,
+            jobs,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Sets the per-conversation LLM token budget (0 clears it). The
@@ -2506,6 +2932,13 @@ pub fn run() {
                     secrets_for_status.as_ref(),
                 )
             }));
+            // The background brief update and app actions for each
+            // turn reach the UI on their own event, after the reply's
+            // words are already on screen.
+            let app_for_brief = app.handle().clone();
+            core.set_proposal_sink(Arc::new(move |update: BriefUpdate| {
+                let _ = app_for_brief.emit("molly-brief", BriefUpdateDto::from(update));
+            }));
             let core = Arc::new(core);
             app.manage(AppState {
                 store,
@@ -2513,6 +2946,7 @@ pub fn run() {
                 engine,
                 secrets,
                 cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+                caps_cache: Arc::new(Mutex::new(HashMap::new())),
                 core,
             });
             Ok(())
@@ -2528,6 +2962,7 @@ pub fn run() {
             list_workspaces,
             create_workspace,
             rename_workspace,
+            delete_workspace,
             suggest_chat_title,
             list_gallery,
             list_jobs,
@@ -2557,11 +2992,13 @@ pub fn run() {
             confirm_generation,
             start_reference_image,
             comment_on_image,
+            cancel_reference_image,
             approve_image,
             get_image_data,
             list_image_cards,
             list_image_card_versions,
             list_messages,
+            workspace_snapshot,
             set_llm_token_budget,
             get_llm_token_budget
         ])
@@ -3250,5 +3687,80 @@ mod tests {
             "{\"role\":\"model\"}",
         );
         eprintln!("seeded showcase workspace {}", chest_ws.id);
+    }
+
+    /// Manual end-to-end seed (not a CI test): points the three
+    /// connection cards at the local mock stack
+    /// (`scripts/mock_openai_server.py` and `deploy/reference_server.py`
+    /// with `MOLLY_DEMO_CUBE=1`) so the real app can run the whole
+    /// workflow without any live service or API key. Ignored by
+    /// default; run with `--ignored` and the env vars set (see
+    /// `scripts/run-mock-e2e.ps1`).
+    #[test]
+    #[ignore = "manual seed: needs MOLLY_HOME, MOLLY_MOCK_OPENAI_URL and MOLLY_MOCK_3D_URL"]
+    fn seed_mock_stack_profiles() {
+        let home = std::env::var("MOLLY_HOME").expect("MOLLY_HOME must be set");
+        let openai_url =
+            std::env::var("MOLLY_MOCK_OPENAI_URL").expect("MOLLY_MOCK_OPENAI_URL must be set");
+        let three_d_url =
+            std::env::var("MOLLY_MOCK_3D_URL").expect("MOLLY_MOCK_3D_URL must be set");
+        let store = Store::open(PathBuf::from(&home)).expect("open seed store");
+        let now = crate::clock::system_now_ms();
+        let save = |label: &str,
+                    kind: &str,
+                    base_url: &str,
+                    model: Option<&str>,
+                    adapter: &str,
+                    options_json: &str| {
+            store
+                .upsert_profile(ConnectionProfile {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    label: label.to_string(),
+                    kind: kind.to_string(),
+                    base_url: base_url.to_string(),
+                    model_id: model.map(str::to_string),
+                    adapter: adapter.to_string(),
+                    options_json: options_json.to_string(),
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                })
+                .expect("profile")
+        };
+        let chat = save(
+            "Mock chat",
+            "chat",
+            &openai_url,
+            Some("vision-a"),
+            "protocol",
+            "{\"connectionType\":\"openai-compatible\"}",
+        );
+        store
+            .upsert_catalog_model(CatalogModel {
+                profile_id: chat.id.clone(),
+                model_id: "vision-a".to_string(),
+                vision_capable: true,
+                source: "manual".to_string(),
+            })
+            .expect("chat catalog");
+        save(
+            "Mock pictures",
+            "generation",
+            &openai_url,
+            Some("muse-image-1.0"),
+            "openai",
+            "{\"role\":\"image\",\"connectionType\":\"openai\"}",
+        );
+        save(
+            "Mock 3D",
+            "generation",
+            &three_d_url,
+            Some("demo-cube"),
+            "protocol",
+            "{\"role\":\"model\",\"connectionType\":\"protocol\"}",
+        );
+        eprintln!(
+            "seeded mock-stack profiles at {} (chat+pictures {openai_url}, 3D {three_d_url})",
+            home
+        );
     }
 }

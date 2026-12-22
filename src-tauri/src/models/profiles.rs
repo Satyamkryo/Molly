@@ -441,15 +441,48 @@ pub fn profile_role(profile: &ConnectionProfile) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The profile that makes reference pictures: the one saved on the
-/// Image generation card, otherwise the first direct (protocol)
-/// generation service, which is the kind that can make pictures.
+/// Settings keys that remember which connection each generation
+/// card last saved as active (set by `save_profile`), so choosing a
+/// different connection in Settings actually switches to it.
+pub const IMAGE_PROFILE_SETTING: &str = "image_profile_id";
+pub const MODEL_PROFILE_SETTING: &str = "model_profile_id";
+
+/// Whether a generation profile may answer for the picture card.
+fn fits_image_slot(profile: &ConnectionProfile) -> bool {
+    match profile_role(profile).as_deref() {
+        Some("image") | Some("both") => true,
+        None => profile.adapter != ADAPTER_WORKFLOW,
+        _ => false,
+    }
+}
+
+/// Whether a generation profile may answer for the 3D model card.
+fn fits_model_slot(profile: &ConnectionProfile) -> bool {
+    matches!(
+        profile_role(profile).as_deref(),
+        Some("model") | Some("both") | None
+    )
+}
+
+/// The profile that makes reference pictures: the connection saved
+/// as the active picture choice in Settings, otherwise the one saved
+/// on the Image generation card, otherwise the first direct
+/// (protocol) generation service, which is the kind that can make
+/// pictures.
 pub fn resolve_image_profile(store: &Store) -> Result<Option<ConnectionProfile>, String> {
     let profiles = store.list_profiles().map_err(|e| e.to_string())?;
     let generation: Vec<&ConnectionProfile> = profiles
         .iter()
         .filter(|p| p.kind == KIND_GENERATION)
         .collect();
+    if let Ok(Some(preferred)) = store.get_setting(IMAGE_PROFILE_SETTING) {
+        if let Some(found) = generation
+            .iter()
+            .find(|p| p.id == preferred && fits_image_slot(p))
+        {
+            return Ok(Some((*found).clone()));
+        }
+    }
     // Each card owns its profiles: a profile saved for 3D models
     // (role "model") is never silently reused for pictures.
     // Legacy profiles with no role (or a not-yet-split "both")
@@ -1147,14 +1180,24 @@ pub fn switch_generation_model_to(
     }
 }
 
-/// The profile that makes 3D models: the one saved on the 3D asset
-/// generation card, otherwise the first saved generation profile.
+/// The profile that makes 3D models: the connection saved as the
+/// active 3D choice in Settings, otherwise the one saved on the 3D
+/// asset generation card, otherwise the first saved generation
+/// profile.
 pub fn resolve_model_profile(store: &Store) -> Result<Option<ConnectionProfile>, String> {
     let profiles = store.list_profiles().map_err(|e| e.to_string())?;
     let generation: Vec<&ConnectionProfile> = profiles
         .iter()
         .filter(|p| p.kind == KIND_GENERATION)
         .collect();
+    if let Ok(Some(preferred)) = store.get_setting(MODEL_PROFILE_SETTING) {
+        if let Some(found) = generation
+            .iter()
+            .find(|p| p.id == preferred && fits_model_slot(p))
+        {
+            return Ok(Some((*found).clone()));
+        }
+    }
     // Mirror of [`resolve_image_profile`]: role "image" profiles
     // are never silently reused for 3D models.
     if let Some(found) = generation
@@ -1325,6 +1368,82 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn saved_active_generation_choice_wins_over_the_earliest_saved() {
+        let (store, secrets, root) = setup();
+        let save = |label: &str, adapter: &str, role: &str| {
+            save_profile(
+                &store,
+                &secrets,
+                &SaveProfileInput {
+                    label: label.to_string(),
+                    kind: KIND_GENERATION.to_string(),
+                    base_url: "http://localhost:8000".to_string(),
+                    adapter: Some(adapter.to_string()),
+                    options_json: Some(format!("{{\"role\":\"{role}\"}}")),
+                    ..Default::default()
+                },
+            )
+            .expect("save")
+        };
+        let first_image = save("Pictures one", ADAPTER_PROTOCOL, "image");
+        let second_image = save("Pictures two", ADAPTER_PROTOCOL, "image");
+        let first_model = save("Models one", ADAPTER_PROTOCOL, "model");
+        let second_model = save("Models two", ADAPTER_PROTOCOL, "model");
+
+        // Before any choice is saved, the earliest profile wins.
+        assert_eq!(
+            resolve_image_profile(&store)
+                .expect("image")
+                .expect("found")
+                .id,
+            first_image.id
+        );
+        assert_eq!(
+            resolve_model_profile(&store)
+                .expect("model")
+                .expect("found")
+                .id,
+            first_model.id
+        );
+
+        // Saving a choice switches the resolver to it.
+        store
+            .set_setting(IMAGE_PROFILE_SETTING, &second_image.id)
+            .expect("setting");
+        store
+            .set_setting(MODEL_PROFILE_SETTING, &second_model.id)
+            .expect("setting");
+        assert_eq!(
+            resolve_image_profile(&store)
+                .expect("image")
+                .expect("found")
+                .id,
+            second_image.id
+        );
+        assert_eq!(
+            resolve_model_profile(&store)
+                .expect("model")
+                .expect("found")
+                .id,
+            second_model.id
+        );
+
+        // A choice naming a connection that cannot fill the slot (a
+        // deleted or wrong-role profile) falls back to the normal pick.
+        store
+            .set_setting(IMAGE_PROFILE_SETTING, &second_model.id)
+            .expect("setting");
+        assert_eq!(
+            resolve_image_profile(&store)
+                .expect("image")
+                .expect("found")
+                .id,
+            first_image.id
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

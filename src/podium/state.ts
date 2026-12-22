@@ -3,8 +3,8 @@
  *
  * The podium is the right-hand viewer panel. Its rules come from
  * the spec: it opens automatically when a finished model is
- * delivered (and when a workspace with assets is loaded, so a
- * reopened workspace shows its selected asset), ordinary progress
+ * delivered; opening a chat selects its asset but leaves the panel
+ * open or collapsed as the user had it, ordinary progress
  * updates never reopen it once the user has collapsed it,
  * collapsing stops all drawing (the panel unmounts the viewer),
  * and while a generation job runs the viewer is capped at 30 fps.

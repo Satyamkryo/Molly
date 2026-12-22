@@ -5,6 +5,14 @@ interface Props {
   brief: Brief;
   confirmed: boolean;
   confirmPending?: boolean;
+  /** A reference picture is already being requested. */
+  referencePending?: boolean;
+  /** A picture is being drawn in this chat: a second one would only
+   *  be a duplicate, so that button waits for it. */
+  pictureRunning?: boolean;
+  /** A model is already being made in this chat: a second "Make it"
+   *  would only start a duplicate run, so the button is disabled. */
+  jobRunning?: boolean;
   onSave: (brief: Brief) => Promise<void> | void;
   onConfirm: (brief: Brief) => void;
   onReference: (brief: Brief) => void;
@@ -30,7 +38,7 @@ function splitCommas(text: string): string[] {
  * opening the same fields the core validates. "Make it" is the
  * explicit confirmation action: ordinary chat never starts a job.
  */
-export default function BriefCard({ brief, confirmed, confirmPending = false, onSave, onConfirm, onReference }: Props) {
+export default function BriefCard({ brief, confirmed, confirmPending = false, referencePending = false, pictureRunning = false, jobRunning = false, onSave, onConfirm, onReference }: Props) {
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(brief.title);
   const [intendedUse, setIntendedUse] = useState(brief.intendedUse);
@@ -102,20 +110,29 @@ export default function BriefCard({ brief, confirmed, confirmPending = false, on
           <p className="brief-cell">Tell Molly a little more and she will fill this in.</p>
         )}
         <div className="brief-actions">
+          {/* Confirming runs a capability check and the Creator
+              prompt before the job card appears; the button says
+              so instead of just going quiet. */}
           <button
             type="button"
             className="btn btn-primary"
-            disabled={confirmPending}
+            disabled={confirmPending || referencePending || jobRunning}
             onClick={() => onConfirm(brief)}
           >
-            Make it
+            {confirmPending ? "Starting…" : jobRunning ? "Making…" : "Make it"}
           </button>
-          <button type="button" className="btn" onClick={() => onReference(brief)}>
-            Create a reference picture first
+          <button
+            type="button"
+            className="btn"
+            disabled={confirmPending || referencePending || pictureRunning}
+            onClick={() => onReference(brief)}
+          >
+            {referencePending || pictureRunning ? "Creating picture…" : "Create a reference picture first"}
           </button>
           <button
             type="button"
             className="btn btn-ghost"
+            disabled={confirmPending}
             onClick={() => {
               resetFromBrief();
               setEditing(true);
@@ -213,8 +230,13 @@ export default function BriefCard({ brief, confirmed, confirmPending = false, on
         >
           Save brief
         </button>
-        <button type="button" className="btn" onClick={() => onReference(form())}>
-          Create a reference picture first
+        <button
+          type="button"
+          className="btn"
+          disabled={referencePending || pictureRunning || confirmPending}
+          onClick={() => onReference(form())}
+        >
+          {referencePending || pictureRunning ? "Creating picture…" : "Create a reference picture first"}
         </button>
         <button
           type="button"
